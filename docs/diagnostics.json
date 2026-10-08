@@ -1,0 +1,13 @@
+[
+  {
+    "code": "BUSBAR-busbar-transport-ws-7160",
+    "number": 7160,
+    "plugin": "busbar-transport-ws",
+    "slug": "ws-settings-refused",
+    "title": "WebSocket transport settings refused",
+    "summary": "The ws transport's settings were refused when they were checked or opened: an unknown key, or a limits.request_body_max_bytes that is not an unsigned integer of at least 1 (null is refused too). On a reload or an admin install the previous instance keeps serving. The reason is in the line.",
+    "action": "Fix the named transport's settings. The only setting is the optional limits.request_body_max_bytes, the largest message in bytes the transport reads or writes (default 33554432).",
+    "since": "1.6.0",
+    "retired": false
+  }
+]

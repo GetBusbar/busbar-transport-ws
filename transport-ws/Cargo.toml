@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-transport-ws"
+version = "1.6.0"
+publish = false            # a first-party plugin crate; shipped linked into busbar or as a signed tarball
+edition = "2021"
+rust-version.workspace = true
+description = "The WebSocket transport: duplex message frames over an HTTP upgrade, as a kind:transport plugin on the MIN-3 interface."
+license = "Apache-2.0"
+
+[lib]
+name = "busbar_transport_ws"
+path = "src/lib.rs"
+# rlib: the LINKED plugin, which a busbar build registers as a compiled-in row (`PLUGIN`). The dropped-in
+# image is the sibling `busbar-transport-ws-plugin` cdylib, which exports this same `PLUGIN` as its one
+# symbol; this crate exports none.
+crate-type = ["rlib"]
+
+[features]
+# TEST HARNESS ONLY: a dial's handshake key is fixed and a dialled end's frames carry the all-zero mask, so the
+# published conformance suite's scripted dial reads the same bytes every run. The plugin crate's
+# dev-dependency enables it, and cargo unifies it onto every test build of the workspace; no shipped build has
+# it (RFC 6455 section 5.3). It touches only a DIALLED session: the fixed key goes into the request
+# `Session::open_request` writes, and the zero mask is the one the dialled session's mask stock holds (every frame's mask otherwise comes from `Host::random_into` through the tungstenite fork's `MaskSource`).
+# An accepted conn's bytes are the same with it on or off. It is listed in `[workspace.metadata.busbar]
+# test-only-features` (the workspace Cargo.toml), so the suite library core admits never has it.
+test-seeded = []
+# TEST HARNESS ONLY: the SDK host side, which the wire golden recorder (the plugin crate's tests/golden) drives
+# this image through its real entries with. Enabled by the plugin crate's dev-dependency and listed in
+# `[workspace.metadata.busbar] test-only-features`; no shipped build has it.
+golden = ["busbar-plugin-sdk/host"]
+
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else; third-party crates come
+# from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. A transport opens no
+# socket, dials nothing and does no TLS (core's), and states no endpoint. JSON is the SDK json seam, base64 its codec. The SHA-1 of the
+# handshake and its random key come from the host (`Host::digest`, `Host::random`), never a crate here.
+[dependencies]
+busbar-plugin-sdk = { workspace = true, features = ["codec", "http1", "json"] }
+# The protocol machine the session drives over its in-memory pipe (`tungstenite`, sync; no runtime). The
+# handshake is this crate's own (`handshake.rs`), so the library's handshake machines are not built.
+tungstenite = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true
+
+
