@@ -26,16 +26,16 @@ name = "ws-conformance-reference"
 path = "src/reference.rs"
 
 [dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "abdd24b44179441f0a527c2920e068393300811a" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "89aec79f907864623f2c44c20ec9e63988e79a3e" }
 busbar-transport-ws = { workspace = true }
 # The carrier the ws door frames over (TRANSPORT-STACK (2): every connection rides a carrier).
 busbar-transport-tcp = { workspace = true }
 # The root's transport doors (`crates/busbar/src/root/doors.rs`, mounted by path): the ws door
 # admitted through the one dispatcher, opened, and handed to the connector as its framer table.
-busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "abdd24b44179441f0a527c2920e068393300811a" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "abdd24b44179441f0a527c2920e068393300811a" }
+busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "89aec79f907864623f2c44c20ec9e63988e79a3e" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "89aec79f907864623f2c44c20ec9e63988e79a3e" }
 # The mounted doors module lends the dispatcher the kernel's seal (`busbar_kernel::seal::lend()`, #1021).
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "abdd24b44179441f0a527c2920e068393300811a", default-features = false }
+busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "89aec79f907864623f2c44c20ec9e63988e79a3e", default-features = false }
 # The mounted doors module builds each door's typed settings into the JSON object its `open` reads.
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
