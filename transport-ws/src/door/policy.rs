@@ -9,8 +9,9 @@ use busbar_contract::abi::host::service::{
 };
 use busbar_contract::abi::mechanism::ticket::{CompletionHandle, Ticket};
 use busbar_contract::abi::sdk::services::{HeadViewArgs, RefusalCopy, Services};
-use busbar_contract::abi::transport::guest_policy::Policy;
-use busbar_contract::abi::transport::route::RouteView;
+use busbar_contract::abi::transport::guest_policy::{GuestLine, Policy};
+use busbar_contract::abi::transport::route::{field_holds, method_bit, path_matches, METHOD_ANY};
+use std::io::Write as _;
 use tungstenite::handshake::machine::TryParse;
 use tungstenite::handshake::server::Request;
 use zeroize::Zeroizing;
@@ -20,6 +21,8 @@ pub(super) struct Admission {
     selected: Option<Arc<Policy>>,
     unit: UnitRef,
     opening: Zeroizing<Vec<u8>>,
+    /// A kept buffer the repeated Connection fields are joined into.
+    joined: Vec<u8>,
     head_end: Option<usize>,
     line_has_content: bool,
     has_request_line: bool,
@@ -37,8 +40,25 @@ enum Progress {
 /// The library's 64 KiB handshake limit on an opening.
 const OPENING_MAX: usize = 65536;
 
+/// The most field lines the library parses from one opening head (its `MAX_HEADERS`).
+const MAX_FIELDS: usize = 124;
+
+/// An unused slot of the head's field view.
+const NO_FIELD: (&str, &[u8]) = ("", &[]);
+
+/// Whether every field predicate of `line` holds over the head's field lines.
+fn fields_hold(line: &GuestLine, heads: &[(&str, &[u8])]) -> bool {
+    line.fields
+        .iter()
+        .all(|(op, name, value)| field_holds(*op, name, value, heads))
+}
+
 fn upgrade_required() -> Progress {
-    Progress::Refused(RefusalCopy {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the host's refusal type owns its field copies; built only when an upgrade is refused"
+    )]
+    let refusal = RefusalCopy {
         status: 426,
         fields: vec![
             ("sec-websocket-version".into(), b"13".to_vec()),
@@ -46,15 +66,21 @@ fn upgrade_required() -> Progress {
             ("connection".into(), b"Upgrade, close".to_vec()),
         ],
         body: Vec::new(),
-    })
+    };
+    Progress::Refused(refusal)
 }
 
 fn invalid_opening() -> Progress {
-    Progress::Refused(RefusalCopy {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the host's refusal type owns its field copies; built only when an upgrade is refused"
+    )]
+    let refusal = RefusalCopy {
         status: 400,
         fields: vec![("connection".into(), b"close".to_vec())],
         body: Vec::new(),
-    })
+    };
+    Progress::Refused(refusal)
 }
 
 impl Admission {
@@ -64,6 +90,7 @@ impl Admission {
             selected: None,
             unit: UnitRef::NONE,
             opening: Zeroizing::new(Vec::new()),
+            joined: Vec::new(),
             head_end: None,
             line_has_content: false,
             has_request_line: false,
@@ -120,11 +147,19 @@ impl Admission {
             .selected
             .as_ref()
             .expect("a selected loan precedes admission");
-        let fields: Vec<_> = request
-            .headers()
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_bytes()))
-            .collect();
+        // The library parses at most `MAX_FIELDS` fields: the head's view sits on the stack.
+        let mut lines = [NO_FIELD; MAX_FIELDS];
+        let mut count = 0_usize;
+        for (name, value) in request.headers().iter() {
+            let Some(slot) = lines.get_mut(count) else {
+                return Err(Refusal::failed(
+                    "ingest: the upgrade carries too many fields",
+                ));
+            };
+            *slot = (name.as_str(), value.as_bytes());
+            count += 1;
+        }
+        let fields = &lines[..count];
         let view = HeadViewArgs {
             method: request.method().as_str(),
             target: request.uri().path(),
@@ -139,31 +174,23 @@ impl Admission {
                 tungstenite::http::uri::Authority::as_str,
             ),
             query: request.uri().query(),
-            fields: &fields,
+            fields,
             scheme: self.scheme,
         };
         let mut method_miss = None;
-        let matched = selected.lines.iter().find(|line| {
-            let route = RouteView {
-                methods: line.methods,
-                path_form: line.path_form,
-                path: &line.path,
-                fields: line
-                    .fields
-                    .iter()
-                    .map(|(op, name, value)| (*op, name.as_str(), value.as_slice()))
-                    .collect(),
-                rung: line.rung,
-            };
-            if !route.path_and_fields_match(view.target, view.fields) {
-                return false;
+        let mut matched = None;
+        for line in &selected.lines {
+            if !path_matches(line.path_form, &line.path, view.target)
+                || !fields_hold(line, view.fields)
+            {
+                continue;
             }
-            if route.admits(view.method) {
-                return true;
+            if line.methods == METHOD_ANY || line.methods & method_bit(view.method) != 0 {
+                matched = Some(line);
+                break;
             }
             method_miss.get_or_insert(line.line);
-            false
-        });
+        }
         let handle = |seq| CompletionHandle {
             ticket,
             seq,
@@ -263,12 +290,16 @@ pub(super) fn ingest(
         if head_len > OPENING_MAX || !crate::transport::valid_opening_fields(&request) {
             return Ok(invalid_opening());
         }
-        match crate::transport::opening_refusal(&request) {
+        match crate::transport::opening_refusal(&request, &mut admission.joined) {
             Some(false) => return Ok(invalid_opening()),
             Some(true) => return Ok(upgrade_required()),
             None => {}
         }
         admission.ticket = Some(ticket);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal names the loan error; built only when the loan is refused"
+        )]
         let selected = admission
             .loans
             .open(
@@ -297,18 +328,18 @@ pub(super) fn ingest(
             admission.failed = true;
             admission.opening.zeroize();
             inst.framer.forget(input.framing);
-            let wire = match refusal_wire(refusal) {
-                Ok(wire) => wire,
-                Err(error) => {
-                    owed.ended = true;
-                    return Some(out.fail(error));
-                }
-            };
+            let mut wire = owed.buffer(&[]);
+            if let Err(error) = refusal_wire(refusal, &mut wire) {
+                owed.ended = true;
+                return Some(out.fail(error));
+            }
             owed.push(&wire, false);
+            owed.recycle(wire);
             owed.ended = true;
+            let text = owed.buffer(b"the upgrade was refused");
             owed.pieces.push_back(Piece {
                 failed: true,
-                ..Piece::plain(0, b"the upgrade was refused".to_vec(), true)
+                ..Piece::plain(0, text, true)
             });
             fill(&mut owed, input.field(|x| &x.sink), out);
             Some(Outcome::Ready)
@@ -349,19 +380,25 @@ pub(super) fn ingest(
     }
 }
 
-fn refusal_wire(refusal: RefusalCopy) -> Result<Vec<u8>, Refusal> {
+/// The refusal's HTTP response, written into `wire` (the caller's reused buffer).
+fn refusal_wire(refusal: RefusalCopy, wire: &mut Vec<u8>) -> Result<(), Refusal> {
     use tungstenite::http::{HeaderName, HeaderValue, StatusCode};
     let status = u16::try_from(refusal.status)
         .ok()
         .filter(|status| (200..=599).contains(status))
         .and_then(|status| StatusCode::from_u16(status).ok())
         .ok_or_else(|| Refusal::failed("ingest: the host refusal has an invalid status"))?;
-    let mut wire = format!(
-        "HTTP/1.1 {} {}\r\n",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("")
-    )
-    .into_bytes();
+    // A status is 200..=599 here: three digits, written without formatting.
+    let number = status.as_u16();
+    wire.extend_from_slice(b"HTTP/1.1 ");
+    wire.extend_from_slice(&[
+        b'0' + (number / 100) as u8,
+        b'0' + (number / 10 % 10) as u8,
+        b'0' + (number % 10) as u8,
+        b' ',
+    ]);
+    wire.extend_from_slice(status.canonical_reason().unwrap_or("").as_bytes());
+    wire.extend_from_slice(b"\r\n");
     let mut length = false;
     for (name, value) in refusal.fields {
         let name = HeaderName::from_bytes(name.as_bytes())
@@ -376,13 +413,14 @@ fn refusal_wire(refusal: RefusalCopy) -> Result<Vec<u8>, Refusal> {
     }
     let bodiless = matches!(status.as_u16(), 204 | 304);
     if !length && !bodiless {
-        wire.extend_from_slice(format!("content-length: {}\r\n", refusal.body.len()).as_bytes());
+        write!(wire, "content-length: {}\r\n", refusal.body.len())
+            .map_err(|_| Refusal::failed("ingest: the host refusal could not be framed"))?;
     }
     wire.extend_from_slice(b"\r\n");
     if !bodiless {
         wire.extend_from_slice(&refusal.body);
     }
-    Ok(wire)
+    Ok(())
 }
 
 pub(super) struct Cancel;
@@ -398,43 +436,57 @@ impl SafeSlot for Cancel {
         input: Lent<'_, CancelIn>,
         mut out: Out<'_, CancelOut>,
     ) -> Outcome {
-        let mut cancelled = Vec::new();
+        let mut cancelled = 0_usize;
         let mut busy = false;
         if let Some(inst) = p.get().map(Held::life) {
-            let queues: Vec<_> = inst
-                .queues()
-                .iter()
-                .map(|(token, queue)| (*token, Arc::clone(queue)))
-                .collect();
-            for (token, queue) in queues {
-                let mut owed = match queue.try_lock() {
-                    Ok(owed) => owed,
-                    Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        busy = true;
-                        continue;
+            // The framings are snapshotted into a kept buffer (the map's lock is not held while
+            // a framing is cancelled); cancels serialise on it.
+            let mut queues = inst
+                .cancel_scratch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            queues.clear();
+            queues.extend(
+                inst.queues()
+                    .iter()
+                    .map(|(token, queue)| (*token, Arc::clone(queue))),
+            );
+            while let Some((token, queue)) = queues.pop() {
+                let hit = {
+                    let mut owed = match queue.try_lock() {
+                        Ok(owed) => owed,
+                        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            busy = true;
+                            continue;
+                        }
+                    };
+                    if let Some(admission) = &mut owed.policy {
+                        if admission.ticket == Some(input.ticket) && !admission.admitted() {
+                            admission.loans.cancel(input.ticket);
+                            admission.failed = true;
+                            admission.opening.zeroize();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
                 };
-                if let Some(admission) = &mut owed.policy {
-                    if admission.ticket == Some(input.ticket) && !admission.admitted() {
-                        admission.loans.cancel(input.ticket);
-                        admission.failed = true;
-                        admission.opening.zeroize();
-                        cancelled.push(token);
-                    }
+                if hit {
+                    inst.queues().remove(&token);
+                    inst.framer.forget(token);
+                    cancelled += 1;
                 }
             }
-            for token in &cancelled {
-                inst.queues().remove(token);
-                inst.framer.forget(*token);
-            }
         }
-        if busy && cancelled.is_empty() {
+        if busy && cancelled == 0 {
             return out.fail(Refusal::failed("cancel: framing busy"));
         }
         out.set(
             |value| &value.disposition,
-            if cancelled.is_empty() {
+            if cancelled == 0 {
                 CANCEL_NOTHING_MOVED
             } else {
                 CANCEL_PARTIAL

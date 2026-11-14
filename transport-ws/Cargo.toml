@@ -36,6 +36,8 @@ tungstenite = { workspace = true, features = ["handshake"] }
 zeroize = { workspace = true }
 # The HTTP-date a refused upgrade's Retry-After states, read by the protocol library.
 httpdate = { workspace = true }
+# The request path's hash maps and sets: the fleet's shared foldhash aliases, not SipHash.
+foldhash = { workspace = true }
 
 [lints]
 workspace = true
