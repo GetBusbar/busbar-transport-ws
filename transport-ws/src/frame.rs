@@ -21,12 +21,13 @@ pub(crate) enum Side {
 /// bytes to be secured, and the name a presented certificate is checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Located {
-    /// The carrier authority, `host:port`.
-    pub(crate) authority: String,
-    /// The target asks for the bytes to be secured before they leave this node.
+    /// The host, an IPv6 literal unbracketed.
+    pub(crate) host: String,
+    /// The port the carrier connects to.
+    pub(crate) port: u16,
+    /// The target asks for the bytes to be secured before they leave this node; the host is then
+    /// the name a presented certificate is checked against.
     pub(crate) secure: bool,
-    /// The name a presented certificate is checked against, where the target names one.
-    pub(crate) server_name: Option<String>,
 }
 
 /// One piece of a frame the framer completed.

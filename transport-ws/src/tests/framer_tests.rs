@@ -20,6 +20,8 @@ struct Out {
     frames: Vec<Vec<u8>>,
     /// Per frame in `frames`: the status it stated, and its class.
     statuses: Vec<Option<(u32, Option<WireStatusClass>)>>,
+    /// Per frame in `frames`: the reason phrase it stated.
+    reasons: Vec<Option<Vec<u8>>>,
     /// The frames ended (`end`).
     ended: bool,
 }
@@ -32,6 +34,7 @@ impl FramerOut for Out {
         self.frames.push(piece.bytes.to_vec());
         self.statuses
             .push(piece.status_code.map(|code| (code, piece.status)));
+        self.reasons.push(piece.reason.map(<[u8]>::to_vec));
     }
     fn end(&mut self) {
         self.ended = true;
@@ -351,20 +354,28 @@ fn a_refused_upgrade_hands_up_its_body_and_its_reason() {
     let mut first = answer.into_bytes();
     first.extend_from_slice(&body[..5]);
     let mut heard = Out::default();
-    let reason = framer
+    framer
         .ingest_head(state, &first, false, &mut heard)
         .expect("the far end answered");
     assert_eq!(
         heard.statuses[0],
         Some((401, Some(WireStatusClass::CallerFault)))
     );
-    assert_eq!(reason.as_deref(), Some(&b"Unauthorized"[..]));
+    assert_eq!(
+        heard
+            .reasons
+            .iter()
+            .flatten()
+            .next_back()
+            .map(Vec::as_slice),
+        Some(&b"Unauthorized"[..])
+    );
     let mut rest = Out::default();
-    let reason = framer
+    framer
         .ingest_head(state, &body[5..], false, &mut rest)
         .expect("the rest of the body");
-    assert_eq!(
-        reason, None,
+    assert!(
+        rest.reasons.iter().all(Option::is_none),
         "only the call that handed the head up states it"
     );
     let mut got: Vec<u8> = heard.frames[1..].concat();
@@ -680,7 +691,7 @@ fn a_bodiless_refusal_ends_at_its_head() {
 fn a_reason_phrase_is_read_off_a_whole_status_line() {
     assert_eq!(
         reason_phrase(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"),
-        Some(b"Switching Protocols".to_vec())
+        Some(&b"Switching Protocols"[..])
     );
     assert_eq!(
         reason_phrase(b"HTTP/1.1 401 Unauthorized"),
@@ -818,7 +829,7 @@ fn a_refusal_is_not_glued_onto_a_gathered_partial_message() {
 fn a_bare_lf_response_head_is_read_whole() {
     assert_eq!(
         reason_phrase(b"HTTP/1.1 401 Unauthorized\nX-A: b\n\n"),
-        Some(b"Unauthorized".to_vec())
+        Some(&b"Unauthorized"[..])
     );
     let framer = WsFramer::new(0);
     let mut out = Out::default();

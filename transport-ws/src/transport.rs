@@ -4,7 +4,7 @@
 //! The `ws` framer the door drives (`crate::door`, the memory-ABI framer door, linked into a
 //! busbar build or exported by the sibling `busbar-transport-ws-plugin` cdylib).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -14,6 +14,7 @@ use busbar_contract::ids::StreamId;
 use busbar_contract::transport::wire::{CloseReason, TransportError, WireStatusClass};
 
 use crate::frame::{Framed, FramerOut, Located, Side};
+use foldhash::HashMap;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::error::ProtocolError;
 use tungstenite::handshake::client::{ClientHandshake, Response as UpgradeResponse};
@@ -42,7 +43,10 @@ pub(crate) struct Pipe {
     /// Consumed informational heads, compacted once per crossing rather than once per head.
     head_at: usize,
     /// Original Connection values when only the library's response validator needed normalization.
-    response_connection: Option<Vec<HeaderValue>>,
+    response_connection: Vec<HeaderValue>,
+    /// A kept buffer for what one call builds before it is framed or read on (a normalized head,
+    /// a field block, a joined value, a refused answer's body piece).
+    scratch: Vec<u8>,
     /// Capture only the accepted request parser's bounded reads, including its read-ahead tail.
     record_request: bool,
     /// The test harness's seed is on for this dialled end (`test-seeded`): its frames go out under
@@ -229,9 +233,14 @@ impl Drop for Pipe {
     fn drop(&mut self) {
         self.seen.zeroize();
         // Consumed bytes stay in the ring's spare capacity: wipe the whole allocation.
-        let mut inbound: Vec<u8> = std::mem::take(&mut self.inbound).into();
-        inbound.zeroize();
+        let capacity = self.inbound.capacity();
+        self.inbound.clear();
+        self.inbound.resize(capacity, 0);
+        let (front, back) = self.inbound.as_mut_slices();
+        front.zeroize();
+        back.zeroize();
         self.outbound.zeroize();
+        self.scratch.zeroize();
     }
 }
 
@@ -412,13 +421,16 @@ fn read_error(e: &WsError) -> TransportError {
 /// `upgrade`, which the handshake writes itself, and `content-length` and `transfer-encoding`,
 /// which the machine never writes and which would frame a body the upgrade request does not
 /// have (a plane's `Content-Length` must not ride it).
-const HANDSHAKE_FIELDS: &[&str] = &[
-    "host",
-    "connection",
-    "upgrade",
-    "content-length",
-    "transfer-encoding",
-];
+fn is_handshake_field(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+}
+
+/// The prefix of the `sec-websocket-*` fields the handshake owns.
+const SEC_WEBSOCKET: &str = "sec-websocket-";
 
 /// The one `sec-websocket-*` field that is the layer above's and not this hop's: the subprotocols.
 const SUBPROTOCOL: &str = "sec-websocket-protocol";
@@ -426,9 +438,12 @@ const SUBPROTOCOL: &str = "sec-websocket-protocol";
 /// Whether a field rides between this hop and the layer above: an opening field onto the
 /// upgrade request, or an answer's field into the head handed up ([`head_block`]).
 fn rides_upgrade(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    !HANDSHAKE_FIELDS.contains(&lower.as_str())
-        && (lower == SUBPROTOCOL || !lower.starts_with("sec-websocket-"))
+    !is_handshake_field(name)
+        && (name.eq_ignore_ascii_case(SUBPROTOCOL)
+            || !name
+                .as_bytes()
+                .get(..SEC_WEBSOCKET.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(SEC_WEBSOCKET.as_bytes())))
 }
 
 /// Whether every opening field that rides the upgrade request ([`rides_upgrade`]) can be
@@ -454,19 +469,14 @@ pub(crate) fn asks_extension(fields: &[(String, Vec<u8>)]) -> bool {
 }
 
 /// The answer's validated head as a field block, in its original wire order.
-fn head_block(headers: &HeaderMap, seen: &[u8]) -> Result<Vec<u8>, TransportError> {
-    let nominated: Vec<&[u8]> = headers
-        .get_all("connection")
-        .iter()
-        .map(HeaderValue::as_bytes)
-        .collect();
+fn head_block(headers: &HeaderMap, seen: &[u8], block: &mut Vec<u8>) -> Result<(), TransportError> {
+    block.clear();
     let head = status_line_start(seen);
     let first_line = head
         .iter()
         .position(|byte| *byte == b'\n')
         .ok_or(TransportError::HandshakeFailed)?;
-    let mut occurrences = HashMap::<HeaderName, usize>::new();
-    let mut block = Vec::new();
+    let mut occurrences = HashMap::<HeaderName, usize>::default();
     for line in head[first_line + 1..].split(|byte| *byte == b'\n') {
         if line.is_empty() || line == b"\r" {
             break;
@@ -485,7 +495,15 @@ fn head_block(headers: &HeaderMap, seen: &[u8]) -> Result<Vec<u8>, TransportErro
             .ok_or(TransportError::HandshakeFailed)?;
         *occurrence += 1;
         let name = name.as_str();
-        if !rides_upgrade(name) || hop_by_hop(name, nominated.iter().copied()) {
+        if !rides_upgrade(name)
+            || hop_by_hop(
+                name,
+                headers
+                    .get_all("connection")
+                    .iter()
+                    .map(HeaderValue::as_bytes),
+            )
+        {
             continue;
         }
         block.extend_from_slice(name.as_bytes());
@@ -493,7 +511,7 @@ fn head_block(headers: &HeaderMap, seen: &[u8]) -> Result<Vec<u8>, TransportErro
         block.extend_from_slice(value.as_bytes());
         block.extend_from_slice(LINE_END);
     }
-    Ok(block)
+    Ok(())
 }
 
 /// One message as the protocol machine sends it.
@@ -671,14 +689,14 @@ fn content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
 /// A dialled head's REASON PHRASE (HEAD-FIELDS: the dialled side fills `reason`, HTTP/1 as sent):
 /// the status line's text after its code, once the line is whole (`HTTP/1.1 401 Unauthorized` →
 /// `Unauthorized`); `None` before the line ends, or for a line with no phrase.
-pub(crate) fn reason_phrase(seen: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn reason_phrase(seen: &[u8]) -> Option<&[u8]> {
     let seen = status_line_start(seen);
     let end = seen.iter().position(|b| *b == b'\n')?;
     let line = &seen[..end];
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut parts = line.splitn(3, |b| *b == b' ');
     let (_version, _code) = (parts.next()?, parts.next()?);
-    parts.next().filter(|r| !r.is_empty()).map(<[u8]>::to_vec)
+    parts.next().filter(|r| !r.is_empty())
 }
 
 /// httparse accepts leading empty lines before a response's status line.
@@ -712,10 +730,13 @@ fn head_end(seen: &[u8]) -> Option<usize> {
 }
 
 /// The library currently compares the whole Connection value with Upgrade.
-fn normalized_response(response: &UpgradeResponse, seen: &[u8]) -> Option<Vec<u8>> {
-    let values: Vec<_> = response.headers().get_all("connection").iter().collect();
-    if values.len() == 1 && values[0].as_bytes().eq_ignore_ascii_case(b"Upgrade") {
-        return None;
+fn normalized_response(response: &UpgradeResponse, seen: &[u8], normalized: &mut Vec<u8>) -> bool {
+    let values = response.headers().get_all("connection");
+    let mut each = values.iter();
+    if let (Some(only), None) = (each.next(), each.next()) {
+        if only.as_bytes().eq_ignore_ascii_case(b"Upgrade") {
+            return false;
+        }
     }
     if !values.iter().any(|value| {
         value
@@ -723,11 +744,17 @@ fn normalized_response(response: &UpgradeResponse, seen: &[u8]) -> Option<Vec<u8
             .split(|byte| *byte == b',')
             .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"Upgrade"))
     }) {
-        return None;
+        return false;
     }
     let start = status_line_start(seen);
-    let line = start.get(..start.iter().position(|byte| *byte == b'\n')?)?;
-    let mut normalized = Vec::with_capacity(seen.len());
+    let Some(line) = start
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .and_then(|end| start.get(..end))
+    else {
+        return false;
+    };
+    normalized.clear();
     normalized.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
     normalized.extend_from_slice(b"\r\nConnection: Upgrade\r\n");
     for (name, value) in response.headers() {
@@ -740,28 +767,34 @@ fn normalized_response(response: &UpgradeResponse, seen: &[u8]) -> Option<Vec<u8
         normalized.extend_from_slice(b"\r\n");
     }
     normalized.extend_from_slice(b"\r\n");
-    normalized.extend_from_slice(seen.get(head_end(seen)?..)?);
-    Some(normalized)
+    let Some(rest) = head_end(seen).and_then(|end| seen.get(end..)) else {
+        return false;
+    };
+    normalized.extend_from_slice(rest);
+    true
 }
 
-/// The values of a repeated field joined with `, ` in order (RFC 9110 5.3); `None` unless the field
-/// appears at least twice.
-fn joined_values(headers: &HeaderMap, name: &str) -> Option<Vec<u8>> {
-    let mut values = headers.get_all(name).iter();
-    let first = values.next()?;
-    let second = values.next()?;
-    let mut joined = first.as_bytes().to_vec();
-    for value in [second].into_iter().chain(values) {
-        joined.extend_from_slice(b", ");
-        joined.extend_from_slice(value.as_bytes());
+/// Whether the field `name` appears at least twice.
+fn repeated(headers: &HeaderMap, name: &str) -> bool {
+    headers.get_all(name).iter().nth(1).is_some()
+}
+
+/// Append the values of the field `name` to `out` joined with `, ` in order (RFC 9110 5.3).
+fn append_joined(headers: &HeaderMap, name: &str, out: &mut Vec<u8>) {
+    for (at, value) in headers.get_all(name).iter().enumerate() {
+        if at != 0 {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(value.as_bytes());
     }
-    Some(joined)
 }
 
 /// RFC 9110 combines repeated Connection fields into one ordered token list.
-fn normalized_request(request: &UpgradeRequest, seen: &[u8]) -> Option<Vec<u8>> {
-    let joined = joined_values(request.headers(), "connection")?;
-    let mut normalized = Vec::with_capacity(seen.len());
+fn normalized_request(request: &UpgradeRequest, seen: &[u8], normalized: &mut Vec<u8>) -> bool {
+    if !repeated(request.headers(), "connection") {
+        return false;
+    }
+    normalized.clear();
     let mut inserted = false;
     for line in seen.split_inclusive(|byte| *byte == b'\n') {
         if line
@@ -771,7 +804,7 @@ fn normalized_request(request: &UpgradeRequest, seen: &[u8]) -> Option<Vec<u8>> 
         {
             if !inserted {
                 normalized.extend_from_slice(b"Connection: ");
-                normalized.extend_from_slice(&joined);
+                append_joined(request.headers(), "connection", normalized);
                 normalized.extend_from_slice(b"\r\n");
                 inserted = true;
             }
@@ -779,7 +812,7 @@ fn normalized_request(request: &UpgradeRequest, seen: &[u8]) -> Option<Vec<u8>> 
             normalized.extend_from_slice(line);
         }
     }
-    Some(normalized)
+    true
 }
 
 /// Validate required opening fields that the protocol library only checks for presence.
@@ -809,10 +842,12 @@ pub(crate) fn valid_opening_fields(request: &UpgradeRequest) -> bool {
 /// The refusal the accept path would give an opening after admission: `None` when acceptable,
 /// `Some(true)` for the 426 (unsupported version), `Some(false)` for any other 400. It runs the
 /// same checks the legacy path does: repeated Connection fields joined, then the library's.
-pub(crate) fn opening_refusal(request: &UpgradeRequest) -> Option<bool> {
+pub(crate) fn opening_refusal(request: &UpgradeRequest, joined: &mut Vec<u8>) -> Option<bool> {
     let mut copy = request.clone();
-    if let Some(joined) = joined_values(request.headers(), "connection") {
-        let joined = HeaderValue::from_bytes(&joined).ok()?;
+    if repeated(request.headers(), "connection") {
+        joined.clear();
+        append_joined(request.headers(), "connection", joined);
+        let joined = HeaderValue::from_bytes(joined).ok()?;
         copy.headers_mut().insert("connection", joined);
     }
     match tungstenite::handshake::server::create_response(&copy) {
@@ -824,9 +859,9 @@ pub(crate) fn opening_refusal(request: &UpgradeRequest) -> Option<bool> {
 
 /// Answer a malformed accepted upgrade with the same refusal as the server handshake machine.
 fn refused_upgrade(
-    error: WsError,
+    error: &WsError,
     out: &mut dyn FramerOut,
-) -> Result<(Phase, bool, Option<Vec<u8>>), TransportError> {
+) -> Result<(Phase, bool), TransportError> {
     if matches!(
         error,
         WsError::Protocol(ProtocolError::HandshakeIncomplete) | WsError::Io(_)
@@ -842,17 +877,14 @@ fn refused_upgrade(
     ))
 }
 
-fn refused_opening(
-    unsupported_version: bool,
-    out: &mut dyn FramerOut,
-) -> (Phase, bool, Option<Vec<u8>>) {
+fn refused_opening(unsupported_version: bool, out: &mut dyn FramerOut) -> (Phase, bool) {
     let answer: &[u8] = if unsupported_version {
         b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\nContent-Length: 0\r\n\r\n"
     } else {
         b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     };
     out.send(answer);
-    (Phase::Refused(Pipe::default()), true, None)
+    (Phase::Refused(Pipe::default()), true)
 }
 
 /// A refused upgrade's BODY: frame what the pipe holds, decoded by its transfer coding when it
@@ -877,14 +909,15 @@ fn answered_body(
         return (phase, first);
     }
     if let Some(mut decoder) = chunked {
-        let mut bytes = Vec::new();
-        let fed = decoder.feed(&mut pipe.inbound, &mut bytes);
+        pipe.scratch.clear();
+        let fed = decoder.feed(&mut pipe.inbound, &mut pipe.scratch);
         let ended = fed.is_some() || (pipe.ended && pipe.inbound.is_empty());
 
         let short = ended && fed != Some(true);
-        if !bytes.is_empty() || ended {
-            out.frame(Framed::plain(StreamId(0), &bytes, ended));
+        if !pipe.scratch.is_empty() || ended {
+            out.frame(Framed::plain(StreamId(0), &pipe.scratch, ended));
         }
+        pipe.scratch.clear();
         if ended {
             pipe.inbound.clear();
         }
@@ -900,12 +933,14 @@ fn answered_body(
     let take = left.map_or(avail, |l| {
         usize::try_from(l).map_or(avail, |l| l.min(avail))
     });
-    let bytes: Vec<u8> = pipe.inbound.drain(..take).collect();
+    pipe.scratch.clear();
+    pipe.scratch.extend(pipe.inbound.drain(..take));
     let left = left.map(|l| l - take as u64);
     let ended = left == Some(0) || (pipe.ended && pipe.inbound.is_empty());
-    if !bytes.is_empty() || ended {
-        out.frame(Framed::plain(StreamId(0), &bytes, ended));
+    if !pipe.scratch.is_empty() || ended {
+        out.frame(Framed::plain(StreamId(0), &pipe.scratch, ended));
     }
+    pipe.scratch.clear();
     if ended {
         pipe.inbound.clear();
     }
@@ -1054,7 +1089,7 @@ impl WsFramer {
     #[must_use]
     pub(crate) fn new(max_message_bytes: usize) -> Self {
         Self {
-            states: Mutex::new(HashMap::new()),
+            states: Mutex::new(HashMap::default()),
             next: AtomicU64::new(1),
             max_message_bytes: AtomicUsize::new(max_message_bytes),
             #[cfg(feature = "test-seeded")]
@@ -1246,11 +1281,17 @@ impl WsFramer {
     /// A dial's upgrade request, built and written into its pipe and not yet handed out:
     /// the protocol machine's handshake lines, then `fields` ([`rides_upgrade`]'s).
     fn dial(&self, target: &str, fields: &[(String, Vec<u8>)]) -> Result<Phase, TransportError> {
-        let url = request_url(target)?;
-        let mut request = url
-            .as_str()
+        let mut pipe = Pipe::default();
+        #[cfg(feature = "test-seeded")]
+        {
+            pipe.seeded = self.seeded;
+        }
+        request_url(target, &mut pipe.scratch)?;
+        let mut request = std::str::from_utf8(&pipe.scratch)
+            .map_err(|_| TransportError::AddressRefused)?
             .into_client_request()
             .map_err(|_| TransportError::AddressRefused)?;
+        pipe.scratch.clear();
         for (name, value) in fields.iter().filter(|(n, _)| rides_upgrade(n)) {
             let (Ok(name), Ok(value)) = (
                 HeaderName::from_bytes(name.as_bytes()),
@@ -1261,17 +1302,16 @@ impl WsFramer {
             request.headers_mut().append(name, value);
         }
 
-        let protocols: Vec<_> = request.headers().get_all(SUBPROTOCOL).iter().collect();
-        if protocols.len() > 1 {
-            let mut joined = Vec::new();
-            for value in protocols {
-                if !joined.is_empty() {
-                    joined.extend_from_slice(b", ");
+        if repeated(request.headers(), SUBPROTOCOL) {
+            for value in request.headers().get_all(SUBPROTOCOL) {
+                if !pipe.scratch.is_empty() {
+                    pipe.scratch.extend_from_slice(b", ");
                 }
-                joined.extend_from_slice(value.as_bytes());
+                pipe.scratch.extend_from_slice(value.as_bytes());
             }
-            let joined =
-                HeaderValue::from_bytes(&joined).map_err(|_| TransportError::HandshakeFailed)?;
+            let joined = HeaderValue::from_bytes(&pipe.scratch)
+                .map_err(|_| TransportError::HandshakeFailed)?;
+            pipe.scratch.clear();
             request.headers_mut().insert(SUBPROTOCOL, joined);
         }
         #[cfg(feature = "test-seeded")]
@@ -1285,19 +1325,7 @@ impl WsFramer {
             .as_ref()
             .and_then(|c| c.max_message_size)
             .unwrap_or(0);
-        match tungstenite::client::client_with_config(
-            request,
-            {
-                #[allow(unused_mut)]
-                let mut pipe = Pipe::default();
-                #[cfg(feature = "test-seeded")]
-                {
-                    pipe.seeded = self.seeded;
-                }
-                pipe
-            },
-            config,
-        ) {
+        match tungstenite::client::client_with_config(request, pipe, config) {
             Err(HandshakeError::Interrupted(mid)) => Ok(Phase::Dialling {
                 mid,
                 response: Some(HandshakeMachine::start_read(Pipe::default())),
@@ -1341,29 +1369,29 @@ impl WsFramer {
                         {
                             return Err(TransportError::HandshakeFailed);
                         }
-                        let normalized = (code == 101)
-                            .then(|| normalized_response(&result, &stream.seen))
-                            .flatten();
                         let pipe = mid.get_mut().get_mut();
-                        pipe.response_connection = normalized.as_ref().map(|_| {
-                            result
-                                .headers()
-                                .get_all("connection")
-                                .iter()
-                                .cloned()
-                                .collect()
+                        let normalized = code == 101
+                            && normalized_response(&result, &stream.seen, &mut pipe.scratch);
+                        if normalized {
+                            pipe.response_connection
+                                .extend(result.headers().get_all("connection").iter().cloned());
+                        }
+                        pipe.inbound.clear();
+                        pipe.inbound.extend(if normalized {
+                            pipe.scratch.as_slice()
+                        } else {
+                            stream.seen.as_slice()
                         });
-                        pipe.inbound = normalized
-                            .as_deref()
-                            .unwrap_or(&stream.seen)
-                            .iter()
-                            .copied()
-                            .collect();
+                        pipe.scratch.zeroize();
                         pipe.seen = std::mem::take(&mut stream.seen);
                         pipe.ended = stream.ended;
                         return Ok(true);
                     }
-                    let block = head_block(result.headers(), &stream.seen[stream.head_at..])?;
+                    head_block(
+                        result.headers(),
+                        &stream.seen[stream.head_at..],
+                        &mut stream.scratch,
+                    )?;
                     let reason = reason_phrase(
                         stream
                             .seen
@@ -1373,9 +1401,10 @@ impl WsFramer {
                     out.frame(Framed {
                         status: Some(status_class(code)),
                         status_code: Some(u32::from(code)),
-                        reason: reason.as_deref(),
-                        ..Framed::plain(StreamId(0), &block, true)
+                        reason,
+                        ..Framed::plain(StreamId(0), &stream.scratch, true)
                     });
+                    stream.scratch.clear();
 
                     stream.head_at = stream
                         .seen
@@ -1396,10 +1425,7 @@ impl WsFramer {
 
     /// Drive `phase` over what its pipe holds: finish the handshake if it can, then hand
     /// every message it completes up as a frame.
-    fn drive(
-        phase: Phase,
-        out: &mut dyn FramerOut,
-    ) -> Result<(Phase, bool, Option<Vec<u8>>), TransportError> {
+    fn drive(phase: Phase, out: &mut dyn FramerOut) -> Result<(Phase, bool), TransportError> {
         let mut phase = match phase {
             Phase::Answered {
                 pipe,
@@ -1408,20 +1434,18 @@ impl WsFramer {
                 ..
             } => {
                 let (phase, ended) = answered_body(pipe, left, chunked, false, out);
-                return Ok((phase, ended, None));
+                return Ok((phase, ended));
             }
 
             Phase::Refused(mut pipe) => {
                 pipe.inbound.clear();
-                return Ok((Phase::Refused(pipe), false, None));
+                return Ok((Phase::Refused(pipe), false));
             }
             phase => phase,
         };
         if !Self::response_heads(&mut phase, out)? {
-            return Ok((phase, false, None));
+            return Ok((phase, false));
         }
-        let shaking = !matches!(phase, Phase::Open { .. });
-
         let shaken = match &mut phase {
             Phase::Dialling { mid, .. } => {
                 let pipe = mid.get_mut().get_mut();
@@ -1430,14 +1454,13 @@ impl WsFramer {
             _ => None,
         };
 
-        let mut reason = None;
         let mut phase = match phase {
             Phase::Accepting {
                 mut mid,
                 mut request,
                 max,
             } => {
-                let mut unread = VecDeque::new();
+                let mut unread: Option<VecDeque<u8>> = None;
                 if let Some(mut parser) = request.take() {
                     loop {
                         match parser.single_round::<UpgradeRequest>() {
@@ -1450,7 +1473,6 @@ impl WsFramer {
                                         max,
                                     },
                                     false,
-                                    None,
                                 ));
                             }
                             Ok(RoundResult::StageFinished(StageResult::DoneReading {
@@ -1461,7 +1483,7 @@ impl WsFramer {
                                 if !tail.is_empty() {
                                     stream.seen.zeroize();
                                     return refused_upgrade(
-                                        WsError::Protocol(ProtocolError::JunkAfterRequest),
+                                        &WsError::Protocol(ProtocolError::JunkAfterRequest),
                                         out,
                                     );
                                 }
@@ -1469,29 +1491,33 @@ impl WsFramer {
                                     stream.seen.zeroize();
                                     return Ok(refused_opening(false, out));
                                 }
-                                let mut normalized = normalized_request(&result, &stream.seen);
                                 let pipe = mid.get_mut().get_mut();
-                                pipe.inbound
-                                    .extend(normalized.as_deref().unwrap_or(&stream.seen));
+                                let normalized =
+                                    normalized_request(&result, &stream.seen, &mut pipe.scratch);
+                                pipe.inbound.extend(if normalized {
+                                    pipe.scratch.as_slice()
+                                } else {
+                                    stream.seen.as_slice()
+                                });
+                                pipe.scratch.zeroize();
                                 pipe.ended = stream.ended;
-                                unread = std::mem::take(&mut stream.inbound);
+                                unread = Some(std::mem::take(&mut stream.inbound));
                                 stream.seen.zeroize();
-                                if let Some(bytes) = normalized.as_mut() {
-                                    bytes.zeroize();
-                                }
                                 break;
                             }
                             Ok(RoundResult::StageFinished(StageResult::DoneWriting(_))) => {
                                 return Err(TransportError::HandshakeFailed);
                             }
-                            Err(error) => return refused_upgrade(error, out),
+                            Err(error) => return refused_upgrade(&error, out),
                         }
                     }
                 }
                 match mid.handshake() {
                     Ok(mut ws) => {
                         let pipe = ws.get_mut();
-                        pipe.inbound.append(&mut unread);
+                        if let Some(mut held_back) = unread.take() {
+                            pipe.inbound.append(&mut held_back);
+                        }
                         pipe.seen = Vec::new();
                         let mut scan = TextScan {
                             masked: true,
@@ -1504,7 +1530,9 @@ impl WsFramer {
                         Phase::open(ws, Vec::new(), max)
                     }
                     Err(HandshakeError::Interrupted(mut mid)) => {
-                        mid.get_mut().get_mut().inbound.append(&mut unread);
+                        if let Some(mut held_back) = unread.take() {
+                            mid.get_mut().get_mut().inbound.append(&mut held_back);
+                        }
                         return Ok((
                             Phase::Accepting {
                                 mid,
@@ -1512,10 +1540,9 @@ impl WsFramer {
                                 max,
                             },
                             false,
-                            None,
                         ));
                     }
-                    Err(HandshakeError::Failure(error)) => return refused_upgrade(error, out),
+                    Err(HandshakeError::Failure(error)) => return refused_upgrade(&error, out),
                 }
             }
             Phase::Dialling {
@@ -1526,23 +1553,27 @@ impl WsFramer {
                 max,
             } => match mid.handshake() {
                 Ok((mut ws, mut response)) => {
-                    if let Some(original) = ws.get_mut().response_connection.take() {
+                    let original = std::mem::take(&mut ws.get_mut().response_connection);
+                    if !original.is_empty() {
                         response.headers_mut().remove("connection");
                         for value in original {
                             response.headers_mut().append("connection", value);
                         }
                     }
 
-                    let block = head_block(
+                    let pipe = ws.get_mut();
+                    head_block(
                         response.headers(),
                         shaken.as_ref().map_or(&[][..], |(seen, _)| seen.as_slice()),
+                        &mut pipe.scratch,
                     )?;
                     out.frame(Framed {
                         status: Some(WireStatusClass::Success),
                         status_code: Some(u32::from(response.status().as_u16())),
-                        ..Framed::plain(StreamId(0), &block, true)
+                        reason: shaken.as_ref().and_then(|(seen, _)| reason_phrase(seen)),
+                        ..Framed::plain(StreamId(0), &pipe.scratch, true)
                     });
-                    reason = shaken.as_ref().and_then(|(seen, _)| reason_phrase(seen));
+                    pipe.scratch.clear();
                     for m in held {
                         ws.write(m).map_err(|e| read_error(&e))?;
                     }
@@ -1568,12 +1599,10 @@ impl WsFramer {
                             max,
                         },
                         false,
-                        None,
                     ));
                 }
 
                 Err(HandshakeError::Failure(WsError::Http(response))) => {
-                    let reason = shaken.as_ref().and_then(|(seen, _)| reason_phrase(seen));
                     let code = response.status().as_u16();
                     let bodiless = matches!(code, 100..=199 | 204 | 304);
                     let chunked = if bodiless {
@@ -1581,23 +1610,26 @@ impl WsFramer {
                     } else {
                         transfer_chunked(response.headers())?.then(Box::<Dechunk>::default)
                     };
-                    let block = head_block(
+                    let mut pipe = Pipe::default();
+                    head_block(
                         response.headers(),
                         shaken.as_ref().map_or(&[][..], |(seen, _)| seen.as_slice()),
+                        &mut pipe.scratch,
                     )?;
                     out.frame(Framed {
                         status: Some(status_class(code)),
                         status_code: Some(u32::from(code)),
+                        reason: shaken.as_ref().and_then(|(seen, _)| reason_phrase(seen)),
                         retry_after_secs: retry_after(
                             response.headers(),
                             out.now().unix_nanos / 1_000_000_000,
                         ),
-                        ..Framed::plain(StreamId(0), &block, true)
+                        ..Framed::plain(StreamId(0), &pipe.scratch, true)
                     });
+                    pipe.scratch.clear();
                     let (seen, carrier_ended) = shaken.unwrap_or_default();
                     let at = head_end(&seen).unwrap_or(seen.len());
-                    let mut pipe = Pipe::default();
-                    pipe.inbound = seen[at..].iter().copied().collect();
+                    pipe.inbound.extend(&seen[at..]);
                     pipe.ended = carrier_ended;
 
                     let declared = if bodiless {
@@ -1619,10 +1651,10 @@ impl WsFramer {
                             chunked: None,
                             short: true,
                         };
-                        return Ok((phase, true, reason));
+                        return Ok((phase, true));
                     };
                     let (phase, ended) = answered_body(pipe, declared, chunked, true, out);
-                    return Ok((phase, ended, reason));
+                    return Ok((phase, ended));
                 }
                 Err(HandshakeError::Failure(_)) => return Err(TransportError::HandshakeFailed),
             },
@@ -1632,10 +1664,9 @@ impl WsFramer {
             unreachable!("every other phase returned above");
         };
 
-        let reason = if shaking { reason } else { None };
         if failed.is_some() {
             ws.get_mut().inbound.clear();
-            return Ok((phase, false, None));
+            return Ok((phase, false));
         }
         let mut ended = false;
         loop {
@@ -1699,7 +1730,7 @@ impl WsFramer {
         }
         let pipe = ws.get_mut();
         ended |= pipe.ended && pipe.inbound.is_empty();
-        Ok((phase, ended, reason))
+        Ok((phase, ended))
     }
 
     /// Run `op` on the open state `state`, handing what it wrote to core.
@@ -1750,28 +1781,48 @@ pub(crate) fn split_ws_url(url: &str) -> Result<(bool, String, u16, String), Tra
 }
 
 /// A host as an authority spells it: an IPv6 literal in its brackets (RFC 3986 section 3.2.2).
-fn authority_host(host: &str) -> String {
-    if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
+pub(crate) fn bracketed(host: &str) -> bool {
+    host.contains(':')
+}
+
+/// A port's decimal digits, written into `buf`.
+pub(crate) fn port_digits(port: u16, buf: &mut [u8; 5]) -> &[u8] {
+    let mut at = buf.len();
+    let mut rest = port;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
     }
+    &buf[at..]
 }
 
 /// The upgrade request's URL for a dial to `url`: its scheme, host (an IPv6 literal bracketed),
 /// port only where the target spelled one, and path, so the request's `Host` is the target's
 /// authority as written.
-fn request_url(url: &str) -> Result<String, TransportError> {
+fn request_url(url: &str, wire: &mut Vec<u8>) -> Result<(), TransportError> {
     let (secure, host, _, path) = split_ws_url(url)?;
     let port = busbar_contract::net::parse_url(url)
         .map_err(|_| TransportError::AddressRefused)?
         .port;
-    Ok(format!(
-        "{}://{}{}{path}",
-        if secure { "wss" } else { "ws" },
-        authority_host(&host),
-        port.map(|p| format!(":{p}")).unwrap_or_default()
-    ))
+    wire.clear();
+    wire.extend_from_slice(if secure { b"wss://" } else { b"ws://" });
+    if bracketed(&host) {
+        wire.push(b'[');
+        wire.extend_from_slice(host.as_bytes());
+        wire.push(b']');
+    } else {
+        wire.extend_from_slice(host.as_bytes());
+    }
+    if let Some(port) = port {
+        wire.push(b':');
+        wire.extend_from_slice(port_digits(port, &mut [0; 5]));
+    }
+    wire.extend_from_slice(path.as_bytes());
+    Ok(())
 }
 
 impl WsFramer {
@@ -1812,11 +1863,7 @@ impl WsFramer {
     /// be secured before they leave, and names the host its certificate is checked against.
     pub(crate) fn locate(&self, target: &str) -> Result<Located, TransportError> {
         let (secure, host, port, _path) = split_ws_url(target)?;
-        Ok(Located {
-            authority: format!("{}:{port}", authority_host(&host)),
-            secure,
-            server_name: secure.then_some(host),
-        })
+        Ok(Located { host, port, secure })
     }
 
     pub(crate) fn open(
@@ -1835,18 +1882,18 @@ impl WsFramer {
         end: bool,
         out: &mut dyn FramerOut,
     ) -> Result<(), TransportError> {
-        self.ingest_head(state, bytes, end, out).map(drop)
+        self.ingest_head(state, bytes, end, out)
     }
 
-    /// [`WsFramer::ingest`], answering the reason phrase of the head this call handed up (a
-    /// dialled framing's, HTTP/1 as sent) for the door's head slots.
+    /// [`WsFramer::ingest`]: a dialled head's reason phrase (HTTP/1 as sent) rides the head's
+    /// frame piece ([`Framed::reason`]).
     pub(crate) fn ingest_head(
         &self,
         state: u64,
         bytes: &[u8],
         end: bool,
         out: &mut dyn FramerOut,
-    ) -> Result<Option<Vec<u8>>, TransportError> {
+    ) -> Result<(), TransportError> {
         let conn = self.conn(state)?;
         let mut held = Self::enter(&conn)?;
         let mut phase = held.take().ok_or(TransportError::Closed)?;
@@ -1863,13 +1910,13 @@ impl WsFramer {
             pipe.seen.extend_from_slice(bytes);
         }
         match Self::drive(phase, out) {
-            Ok((mut phase, ended, reason)) => {
+            Ok((mut phase, ended)) => {
                 drain(&mut phase, out);
                 if ended {
                     out.end();
                 }
                 *held = Some(phase);
-                Ok(reason)
+                Ok(())
             }
 
             Err(e) => {

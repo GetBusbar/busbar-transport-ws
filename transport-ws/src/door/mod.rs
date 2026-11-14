@@ -7,8 +7,11 @@
 
 mod policy;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::io::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use foldhash::HashMap;
 
 use zeroize::Zeroize;
 
@@ -292,22 +295,28 @@ struct HttpAnswer {
 
 type AnswerField<'a> = (&'a [u8], &'a [u8]);
 
-fn answer_fields(block: &[u8]) -> Result<Vec<AnswerField<'_>>, TransportError> {
+fn answer_fields(block: &[u8]) -> Result<impl Iterator<Item = AnswerField<'_>>, TransportError> {
     use tungstenite::http::{HeaderName, HeaderValue};
-    let fields: Vec<_> = busbar_contract::abi::transport::fields::lines(block).collect();
-    let parsed: usize = fields.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
-    if parsed != block.len() {
-        return Err(TransportError::Framing);
-    }
-    for (name, value) in &fields {
+    let mut parsed = 0_usize;
+    for (name, value) in busbar_contract::abi::transport::fields::lines(block) {
+        parsed += name.len() + value.len() + 4;
         HeaderName::from_bytes(name).map_err(|_| TransportError::Framing)?;
         HeaderValue::from_bytes(value).map_err(|_| TransportError::Framing)?;
     }
-    Ok(fields)
+    if parsed != block.len() {
+        return Err(TransportError::Framing);
+    }
+    Ok(busbar_contract::abi::transport::fields::lines(block))
 }
 
 impl HttpAnswer {
-    fn head(status: u32, block: &[u8], end: bool) -> Result<(Self, Vec<u8>), TransportError> {
+    /// The answer's head, written into `wire` (the caller's reused buffer).
+    fn head(
+        status: u32,
+        block: &[u8],
+        end: bool,
+        wire: &mut Vec<u8>,
+    ) -> Result<Self, TransportError> {
         use tungstenite::http::StatusCode;
         let code = u16::try_from(status)
             .ok()
@@ -360,12 +369,17 @@ impl HttpAnswer {
         if end && !bodyless && remaining.is_some_and(|count| count != 0) {
             return Err(TransportError::Framing);
         }
-        let mut wire = format!(
-            "HTTP/1.1 {} {}\r\n",
-            code.as_u16(),
-            code.canonical_reason().unwrap_or("")
-        )
-        .into_bytes();
+        // A status is 200..=999 here: three digits, written without formatting.
+        let number = code.as_u16();
+        wire.extend_from_slice(b"HTTP/1.1 ");
+        wire.extend_from_slice(&[
+            b'0' + (number / 100) as u8,
+            b'0' + (number / 10 % 10) as u8,
+            b'0' + (number % 10) as u8,
+            b' ',
+        ]);
+        wire.extend_from_slice(code.canonical_reason().unwrap_or("").as_bytes());
+        wire.extend_from_slice(b"\r\n");
         wire.extend_from_slice(block);
         if trailers && !chunked && !bodyless {
             wire.extend_from_slice(b"transfer-encoding: chunked\r\n");
@@ -375,20 +389,24 @@ impl HttpAnswer {
         if end && chunked && !bodyless {
             wire.extend_from_slice(b"0\r\n\r\n");
         }
-        Ok((
-            Self {
-                remaining,
-                chunked,
-                bodyless,
-            },
-            wire,
-        ))
+        Ok(Self {
+            remaining,
+            chunked,
+            bodyless,
+        })
     }
 
-    fn body(&mut self, bytes: &[u8], end: bool, trailers: bool) -> Result<Vec<u8>, TransportError> {
+    /// The answer's body bytes, framed as it declared, written into `wire` (the caller's reused buffer).
+    fn body(
+        &mut self,
+        bytes: &[u8],
+        end: bool,
+        trailers: bool,
+        wire: &mut Vec<u8>,
+    ) -> Result<(), TransportError> {
         if self.bodyless {
             return if bytes.is_empty() && !trailers {
-                Ok(Vec::new())
+                Ok(())
             } else {
                 Err(TransportError::Framing)
             };
@@ -406,7 +424,10 @@ impl HttpAnswer {
                     return Err(TransportError::Framing);
                 }
             }
-            return Ok([b"0\r\n".as_slice(), bytes, b"\r\n"].concat());
+            wire.extend_from_slice(b"0\r\n");
+            wire.extend_from_slice(bytes);
+            wire.extend_from_slice(b"\r\n");
+            return Ok(());
         }
         let remaining = self
             .remaining
@@ -420,18 +441,18 @@ impl HttpAnswer {
         }
         self.remaining = remaining;
         if !self.chunked {
-            return Ok(bytes.to_vec());
+            wire.extend_from_slice(bytes);
+            return Ok(());
         }
-        let mut wire = Vec::new();
         if !bytes.is_empty() {
-            wire.extend_from_slice(format!("{:x}\r\n", bytes.len()).as_bytes());
+            write!(wire, "{:x}\r\n", bytes.len()).map_err(|_| TransportError::Framing)?;
             wire.extend_from_slice(bytes);
             wire.extend_from_slice(b"\r\n");
         }
         if end {
             wire.extend_from_slice(b"0\r\n\r\n");
         }
-        Ok(wire)
+        Ok(())
     }
 }
 
@@ -501,8 +522,11 @@ impl Owed {
             if status != 0 || flags & EMIT_TEXT != 0 || self.ended && (!bytes.is_empty() || end) {
                 return Err(TransportError::Framing);
             }
-            let wire = answer.body(bytes, end, flags & EMIT_TRAILERS != 0)?;
+            let mut wire = self.spare.pop().unwrap_or_default();
+            wire.clear();
+            answer.body(bytes, end, flags & EMIT_TRAILERS != 0, &mut wire)?;
             self.push(&wire, false);
+            self.recycle(wire);
             self.ended |= end;
             return Ok(true);
         }
@@ -522,11 +546,13 @@ impl Owed {
             if !matches!(self.prewire, Prewire::Awaiting) || flags != 0 {
                 return Err(TransportError::Framing);
             }
-            let (answer, wire) = HttpAnswer::head(status, bytes, end)?;
+            let mut wire = self.buffer(&[]);
+            let answer = HttpAnswer::head(status, bytes, end, &mut wire)?;
             self.discard_prewire();
             framer.forget(token);
             self.prewire = Prewire::Http(answer);
             self.push(&wire, false);
+            self.recycle(wire);
             self.ended = end;
             return Ok(true);
         }
@@ -552,13 +578,15 @@ impl Owed {
     fn push(&mut self, bytes: &[u8], secret: bool) {
         if self.wire.capacity() - self.wire.len() < bytes.len() {
             let owed = self.wire.len() - self.wire_at;
-            let mut grown = Vec::with_capacity(2 * (owed + bytes.len()));
+            let mut grown = self.buffer(&[]);
+            grown.reserve(2 * (owed + bytes.len()));
             grown.extend_from_slice(&self.wire[self.wire_at..]);
             if self.secret > self.wire_at {
                 self.wire.zeroize();
             }
             self.secret = self.secret.saturating_sub(self.wire_at);
-            self.wire = grown;
+            let outgrown = std::mem::replace(&mut self.wire, grown);
+            self.recycle(outgrown);
             self.wire_at = 0;
         }
         self.wire.extend_from_slice(bytes);
@@ -615,6 +643,10 @@ type OwedSlot = Arc<Mutex<Owed>>;
 pub struct Ws {
     framer: WsFramer,
     owed: Mutex<HashMap<u64, OwedSlot>>,
+    /// Opening-field vectors kept (wiped) between dials, so a dial's `begin` reuses their buffers.
+    fields: FieldPool,
+    /// The framings a `cancel` snapshots, kept between cancels.
+    cancel_scratch: Mutex<Vec<(u64, OwedSlot)>>,
 }
 
 impl Ws {
@@ -663,6 +695,8 @@ impl Life for Ws {
         read_settings(settings).map(|max| Ws {
             framer: WsFramer::new(max),
             owed: Mutex::default(),
+            fields: Mutex::default(),
+            cancel_scratch: Mutex::default(),
         })
     }
 
@@ -707,6 +741,7 @@ impl frame::FramerOut for Collect<'_> {
     fn frame(&mut self, piece: Framed<'_>) {
         let head = piece.status_code.is_some();
         let bytes = self.owed.buffer(piece.bytes);
+        let reason = piece.reason.map(|reason| self.owed.buffer(reason));
         self.owed.pieces.push_back(Piece {
             text: piece.text && !head,
             fields: head,
@@ -717,7 +752,7 @@ impl frame::FramerOut for Collect<'_> {
                 .status_code
                 .map(|code| (code, class_code(piece.status))),
             retry_after: piece.retry_after_secs.filter(|_| head),
-            reason: piece.reason.map(<[u8]>::to_vec),
+            reason,
             ..Piece::plain(piece.stream.0, bytes, piece.end_of_frame)
         });
     }
@@ -735,33 +770,59 @@ impl frame::FramerOut for Collect<'_> {
     }
 }
 
-/// A dial's opening head fields (`BeginIn::fields`), owned for the one `begin` call: they may
-/// carry the binding's credential (its `Authorization` line), so every byte of this copy is
-/// wiped when it drops, refused or not.
-struct OpeningFields(Vec<(String, Vec<u8>)>);
+/// Opening-field vectors kept for reuse: each pair's buffers keep their capacity, never their bytes.
+type FieldPool = Mutex<Vec<Vec<(String, Vec<u8>)>>>;
 
-impl Drop for OpeningFields {
+/// A dial's opening head fields (`BeginIn::fields`), held for the one `begin` call in a reused
+/// vector: they may carry the binding's credential (its `Authorization` line), so every byte of
+/// this copy is wiped when it drops, refused or not, before the buffers go back to the pool.
+struct OpeningFields<'a> {
+    pool: &'a FieldPool,
+    pairs: Vec<(String, Vec<u8>)>,
+    len: usize,
+}
+
+impl OpeningFields<'_> {
+    /// The fields of this dial, in order.
+    fn fields(&self) -> &[(String, Vec<u8>)] {
+        &self.pairs[..self.len]
+    }
+}
+
+impl Drop for OpeningFields<'_> {
     fn drop(&mut self) {
-        for (name, value) in &mut self.0 {
+        for (name, value) in &mut self.pairs {
             name.zeroize();
             value.zeroize();
+        }
+        let pairs = std::mem::take(&mut self.pairs);
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < SPARE_MAX {
+            pool.push(pairs);
         }
     }
 }
 
-/// A dial's opening head fields, copied out of the host's lent ones.
-fn opening_fields(i: Lent<'_, BeginIn>) -> OpeningFields {
-    OpeningFields(
-        i.fields()
-            .iter()
-            .map(|f| {
-                (
-                    String::from_utf8_lossy(f.field(|x| &x.name).bytes()).into_owned(),
-                    f.field(|x| &x.value).bytes().to_vec(),
-                )
-            })
-            .collect(),
-    )
+/// A dial's opening head fields, copied out of the host's lent ones into a pooled vector.
+fn opening_fields<'a>(pool: &'a FieldPool, i: Lent<'_, BeginIn>) -> OpeningFields<'a> {
+    let mut pairs = pool
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop()
+        .unwrap_or_default();
+    let mut len = 0_usize;
+    for f in i.fields().iter() {
+        if len == pairs.len() {
+            pairs.push((String::new(), Vec::new()));
+        }
+        let (name, value) = &mut pairs[len];
+        name.clear();
+        name.push_str(&String::from_utf8_lossy(f.field(|x| &x.name).bytes()));
+        value.clear();
+        value.extend_from_slice(f.field(|x| &x.value).bytes());
+        len += 1;
+    }
+    OpeningFields { pool, pairs, len }
 }
 
 fn time(sink: &FramerSink) -> HostTime {
@@ -876,13 +937,22 @@ op!(
             });
             return Outcome::Failed;
         };
-        let name = at.server_name.as_deref().unwrap_or_default();
+        let host = at.host.as_bytes();
+        let name: &[u8] = if at.secure { host } else { &[] };
         let offer: &[u8] = if at.secure { OFFER } else { &[] };
         o.set(|x| &x.secure, u32::from(at.secure));
-        o.set(|x| &x.has_name, u32::from(at.server_name.is_some()));
+        o.set(|x| &x.has_name, u32::from(at.secure));
         let (mut a, mut n, mut l) = (i.authority_buf(), i.name_buf(), i.alpn_buf());
-        a.extend(at.authority.as_bytes());
-        n.extend(name.as_bytes());
+        if crate::transport::bracketed(&at.host) {
+            a.extend(b"[");
+            a.extend(host);
+            a.extend(b"]");
+        } else {
+            a.extend(host);
+        }
+        a.extend(b":");
+        a.extend(crate::transport::port_digits(at.port, &mut [0; 5]));
+        n.extend(name);
         l.extend(offer);
         let short = !(a.fits() && n.fits() && l.fits());
         let (aw, and) = a.settle(short);
@@ -1050,7 +1120,7 @@ fn opening(
 }
 
 /// Input identity checked before a call changes the framing's protocol state.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct FramingInput {
     /// New input, rather than a re-call that only drains.
     fresh: bool,
@@ -1115,9 +1185,10 @@ fn framing(
         }
 
         if !owed.ended {
+            let bytes = owed.buffer(refused(&e).as_bytes());
             owed.pieces.push_back(Piece {
                 failed: true,
-                ..Piece::plain(0, refused(&e).as_bytes().to_vec(), true)
+                ..Piece::plain(0, bytes, true)
             });
             owed.ended = true;
         }
@@ -1129,10 +1200,10 @@ fn framing(
 op!(
     /// `begin`.
     Begin(BeginIn => FramerOut) |p, i, o| {
-        if p.get().is_none() {
+        let Some(inst) = p.get().map(Held::life) else {
             o.error(BEGIN.no_instance);
             return Outcome::Failed;
-        }
+        };
         let Some(side) = side_of(i.side) else {
             o.error("begin: the side is neither accept nor dial");
             return Outcome::Failed;
@@ -1145,27 +1216,34 @@ op!(
             o.error(BEGIN.userinfo);
             return Outcome::Failed;
         }
-        let fields = opening_fields(i);
+        let fields = opening_fields(&inst.fields, i);
         let policy = if matches!(side, Side::Accept) {
             match Loans::from_initial(i.field(|x| &x.head.extensions).bytes()) {
                 Ok(loans) => loans.map(|loans| policy::Admission::new(loans, i.scheme)),
-                Err(error) => return o.fail(Refusal::failed(format!("begin: {error}"))),
+                Err(error) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the refusal names the loan error; built only when a begin is refused"
+                    )]
+                    let text = format!("begin: {error}");
+                    return o.fail(Refusal::failed(text));
+                }
             }
         } else { None };
         // Only a dial's request carries its opening fields, and a target that is no ws URL is
         // refused for that first (by the open below), whatever the fields.
         if matches!(side, Side::Dial) && crate::transport::split_ws_url(target).is_ok() {
-            if crate::transport::asks_extension(&fields.0) {
+            if crate::transport::asks_extension(fields.fields()) {
                 o.error(BEGIN_EXTENSION);
                 return Outcome::Failed;
             }
-            if !crate::transport::carries_all(&fields.0) {
+            if !crate::transport::carries_all(fields.fields()) {
                 o.error(BEGIN_UNCARRIABLE);
                 return Outcome::Failed;
             }
         }
         opening(&p, &BEGIN, None, policy, i.field(|x| &x.sink), &mut o, |f, c| {
-            f.open_with(side, target, &fields.0, c)
+            f.open_with(side, target, fields.fields(), c)
         })
     }
 );
@@ -1232,12 +1310,8 @@ op!(
                     return Ok(());
                 }
                 let ended_before = c.owed.ended;
-                // The dialled head's reason phrase rides the head piece this call queued.
-                if let Some(reason) = f.ingest_head(token, bytes, end, c)? {
-                    if let Some(head) = c.owed.pieces.iter_mut().rev().find(|p| p.fields) {
-                        head.reason = Some(reason);
-                    }
-                }
+                // The dialled head's reason phrase rides the head piece this call queues.
+                f.ingest_head(token, bytes, end, c)?;
                 end_failed(f, token, c.owed, ended_before);
                 c.owed.accepted_marker(f, token);
                 Ok(())
@@ -1307,8 +1381,13 @@ op!(
                 if bodyless && !bytes.is_empty() {
                     return Err(TransportError::Framing);
                 }
-                let fields = if bodyless { String::new() } else { format!("content-length: {}\r\n", bytes.len()) };
-                c.owed.prewire_emit(f, token, status, fields.as_bytes(), bytes.is_empty(), 0)?;
+                let mut fields = c.owed.buffer(&[]);
+                if !bodyless {
+                    write!(fields, "content-length: {}\r\n", bytes.len())
+                        .map_err(|_| TransportError::Framing)?;
+                }
+                c.owed.prewire_emit(f, token, status, &fields, bytes.is_empty(), 0)?;
+                c.owed.recycle(fields);
                 if !bytes.is_empty() {
                     c.owed.prewire_emit(f, token, 0, bytes, true, 0)?;
                 }

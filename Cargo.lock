@@ -190,6 +190,7 @@ name = "busbar-transport-ws"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
+ "foldhash",
  "httpdate",
  "jsonschema",
  "serde_json",

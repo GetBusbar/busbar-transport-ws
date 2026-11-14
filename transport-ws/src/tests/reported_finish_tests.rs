@@ -30,15 +30,20 @@ fn leading_empty_lines_never_become_a_refused_upgrades_body_or_reason() {
         for split in 0..=wire.len() {
             let (framer, state, _) = dial(&[]);
             let mut heard = Out::default();
-            let first = framer
+            framer
                 .ingest_head(state, &wire[..split], false, &mut heard)
                 .unwrap();
-            let second = framer
+            framer
                 .ingest_head(state, &wire[split..], false, &mut heard)
                 .unwrap();
             assert_eq!(
-                first.or(second),
-                Some(b"Unauthorized".to_vec()),
+                heard
+                    .reasons
+                    .iter()
+                    .flatten()
+                    .next_back()
+                    .map(Vec::as_slice),
+                Some(&b"Unauthorized"[..]),
                 "split {split}"
             );
             let body: Vec<u8> = heard
@@ -63,7 +68,7 @@ fn leading_empty_lines_never_become_a_refused_upgrades_body_or_reason() {
     }
     assert_eq!(
         reason_phrase(b"\r\n\nHTTP/1.1 401 Unauthorized\r\n\r\n"),
-        Some(b"Unauthorized".to_vec())
+        Some(&b"Unauthorized"[..])
     );
 }
 
@@ -81,9 +86,15 @@ fn coalesced_informational_heads_preserve_the_validated_upgrade_and_all_followin
     wire.extend(response(&request, "Upgrade", ""));
     wire.extend_from_slice(b"\x81\x02ok");
     let mut heard = Out::default();
+    framer.ingest_head(state, &wire, false, &mut heard).unwrap();
     assert_eq!(
-        framer.ingest_head(state, &wire, false, &mut heard).unwrap(),
-        Some(b"Switching Protocols".to_vec())
+        heard
+            .reasons
+            .iter()
+            .flatten()
+            .next_back()
+            .map(Vec::as_slice),
+        Some(&b"Switching Protocols"[..])
     );
     assert_eq!(
         heard

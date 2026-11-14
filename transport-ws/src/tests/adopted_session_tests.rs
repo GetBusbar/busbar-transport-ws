@@ -865,6 +865,36 @@ fn awaiting() -> Owed {
     owed
 }
 
+/// `HttpAnswer::head` with its wire collected into a fresh buffer, for assertions.
+fn head_vec(status: u32, block: &[u8], end: bool) -> Result<(HttpAnswer, Vec<u8>), TransportError> {
+    let mut wire = Vec::new();
+    let answer = HttpAnswer::head(status, block, end, &mut wire)?;
+    Ok((answer, wire))
+}
+
+/// `HttpAnswer::body` with its wire collected into a fresh buffer, for assertions.
+trait BodyVec {
+    fn body_vec(
+        &mut self,
+        bytes: &[u8],
+        end: bool,
+        trailers: bool,
+    ) -> Result<Vec<u8>, TransportError>;
+}
+
+impl BodyVec for HttpAnswer {
+    fn body_vec(
+        &mut self,
+        bytes: &[u8],
+        end: bool,
+        trailers: bool,
+    ) -> Result<Vec<u8>, TransportError> {
+        let mut wire = Vec::new();
+        self.body(bytes, end, trailers, &mut wire)?;
+        Ok(wire)
+    }
+}
+
 fn is_framing<T>(result: Result<T, TransportError>) -> bool {
     matches!(result, Err(TransportError::Framing))
 }
@@ -893,7 +923,7 @@ fn an_http_answer_head_refuses_every_framing_it_cannot_state() {
         (200, b"content-length: 3\r\n", true),
     ] {
         assert!(
-            is_framing(HttpAnswer::head(status, block, end)),
+            is_framing(head_vec(status, block, end)),
             "{status} {:?}",
             String::from_utf8_lossy(block)
         );
@@ -902,16 +932,16 @@ fn an_http_answer_head_refuses_every_framing_it_cannot_state() {
 
 #[test]
 fn an_http_answer_head_states_chunking_and_ends_it_with_the_head() {
-    let (answer, wire) = HttpAnswer::head(200, b"transfer-encoding: chunked\r\n", true).unwrap();
+    let (answer, wire) = head_vec(200, b"transfer-encoding: chunked\r\n", true).unwrap();
     assert!(answer.chunked);
     assert_eq!(
         wire,
         b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
     );
-    let (answer, wire) = HttpAnswer::head(429, b"trailer: x-final\r\n", false).unwrap();
+    let (answer, wire) = head_vec(429, b"trailer: x-final\r\n", false).unwrap();
     assert!(answer.chunked);
     assert!(wire.ends_with(b"trailer: x-final\r\ntransfer-encoding: chunked\r\n\r\n"));
-    let (answer, wire) = HttpAnswer::head(304, b"content-length: 7\r\n", true).unwrap();
+    let (answer, wire) = head_vec(304, b"content-length: 7\r\n", true).unwrap();
     assert!(answer.bodyless);
     assert_eq!(
         wire,
@@ -921,51 +951,51 @@ fn an_http_answer_head_states_chunking_and_ends_it_with_the_head() {
 
 #[test]
 fn an_http_answer_body_keeps_to_its_declared_framing() {
-    let (mut bodyless, _) = HttpAnswer::head(304, b"", false).unwrap();
-    assert_eq!(bodyless.body(b"", false, false).unwrap(), b"");
-    assert!(is_framing(bodyless.body(b"x", false, false)));
-    assert!(is_framing(bodyless.body(b"", true, true)));
+    let (mut bodyless, _) = head_vec(304, b"", false).unwrap();
+    assert_eq!(bodyless.body_vec(b"", false, false).unwrap(), b"");
+    assert!(is_framing(bodyless.body_vec(b"x", false, false)));
+    assert!(is_framing(bodyless.body_vec(b"", true, true)));
 
-    let (mut plain, _) = HttpAnswer::head(200, b"content-length: 3\r\n", false).unwrap();
+    let (mut plain, _) = head_vec(200, b"content-length: 3\r\n", false).unwrap();
     assert!(
-        is_framing(plain.body(b"", true, true)),
+        is_framing(plain.body_vec(b"", true, true)),
         "trailers need chunking"
     );
     assert!(
-        is_framing(plain.body(b"four", false, false)),
+        is_framing(plain.body_vec(b"four", false, false)),
         "past its length"
     );
-    assert_eq!(plain.body(b"ab", false, false).unwrap(), b"ab");
-    assert!(is_framing(plain.body(b"", true, false)), "ended short");
-    assert_eq!(plain.body(b"c", true, false).unwrap(), b"c");
+    assert_eq!(plain.body_vec(b"ab", false, false).unwrap(), b"ab");
+    assert!(is_framing(plain.body_vec(b"", true, false)), "ended short");
+    assert_eq!(plain.body_vec(b"c", true, false).unwrap(), b"c");
 
-    let (mut chunked, _) = HttpAnswer::head(200, b"transfer-encoding: chunked\r\n", false).unwrap();
+    let (mut chunked, _) = head_vec(200, b"transfer-encoding: chunked\r\n", false).unwrap();
     assert!(
-        is_framing(chunked.body(b"x: y\r\n", false, true)),
+        is_framing(chunked.body_vec(b"x: y\r\n", false, true)),
         "not at the end"
     );
-    assert!(is_framing(chunked.body(
+    assert!(is_framing(chunked.body_vec(
         b"connection: close\r\n",
         true,
         true
     )));
-    assert!(is_framing(chunked.body(
+    assert!(is_framing(chunked.body_vec(
         b"Content-Length: 1\r\n",
         true,
         true
     )));
     assert!(
-        is_framing(chunked.body(b"bad", true, true)),
+        is_framing(chunked.body_vec(b"bad", true, true)),
         "not a field block"
     );
-    assert_eq!(chunked.body(b"", false, false).unwrap(), b"");
+    assert_eq!(chunked.body_vec(b"", false, false).unwrap(), b"");
     assert_eq!(
-        chunked.body(b"slow", true, false).unwrap(),
+        chunked.body_vec(b"slow", true, false).unwrap(),
         b"4\r\nslow\r\n0\r\n\r\n"
     );
-    assert_eq!(chunked.body(b"", true, false).unwrap(), b"0\r\n\r\n");
+    assert_eq!(chunked.body_vec(b"", true, false).unwrap(), b"0\r\n\r\n");
     assert_eq!(
-        chunked.body(b"x-final: 1\r\n", true, true).unwrap(),
+        chunked.body_vec(b"x-final: 1\r\n", true, true).unwrap(),
         b"0\r\nx-final: 1\r\n\r\n"
     );
 }
