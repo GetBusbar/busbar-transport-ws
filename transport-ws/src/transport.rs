@@ -345,10 +345,13 @@ impl Drop for Pipe {
     /// buffered bytes beside it, however the machine holding this pipe ends.
     fn drop(&mut self) {
         wipe_bytes(&mut self.seen);
-        // Consumed bytes stay in the ring's spare capacity: wipe the whole allocation (the ring
-        // becomes a Vec over the same block, no reallocation).
-        let mut inbound = Vec::from(std::mem::take(&mut self.inbound));
-        wipe_bytes(&mut inbound);
+        // Consumed bytes stay in the ring's spare capacity: zero every slot of the allocation (a
+        // resize to the capacity writes each one, no reallocation), and keep the stores observable
+        // so they are not dropped as dead before the free.
+        let capacity = self.inbound.capacity();
+        self.inbound.clear();
+        self.inbound.resize(capacity, 0);
+        std::hint::black_box(&mut self.inbound);
         wipe_bytes(&mut self.outbound);
         wipe_bytes(&mut self.scratch);
     }
