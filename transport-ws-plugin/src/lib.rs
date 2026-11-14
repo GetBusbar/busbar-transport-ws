@@ -4,7 +4,7 @@
 //! The **`ws` transport as a droppable busbar plugin**: the `cdylib` a signed tarball of the
 //! wire carries (`kind: transport`, key `ws`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub use busbar_transport_ws::{door, linked, MACRO_DOOR};
 
