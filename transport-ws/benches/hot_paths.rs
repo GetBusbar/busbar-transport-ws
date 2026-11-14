@@ -13,6 +13,8 @@
 //! where wall-clock confidence intervals do not. `BUSBAR_BENCH_SCALE=n` multiplies the iteration
 //! count (for a profiler); a name argument runs only the cases whose name contains it.
 
+#![allow(unsafe_code, missing_docs)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};

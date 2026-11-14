@@ -9,6 +9,7 @@
 
 use super::*;
 
+#[allow(clippy::all)]
 impl TextScan {
     fn feed_old(&mut self, mut bytes: &[u8]) {
         use tungstenite::protocol::frame::coding::{Control, Data, OpCode};
