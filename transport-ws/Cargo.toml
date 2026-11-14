@@ -48,3 +48,9 @@ busbar-contract = { workspace = true, features = ["test-seal"] }
 [package.metadata.busbar.test-contexts]
 listener_session = [{ path = "tests/root/listener_session.rs" }]
 boot_session_locate = [{ path = "tests/root/boot_locate.rs" }]
+
+# The hot-path bench (no criterion: it reports allocations and thread CPU per op itself, which a
+# loaded machine reproduces where wall time does not). `cargo bench -p busbar-transport-ws`.
+[[bench]]
+name = "hot_paths"
+harness = false
