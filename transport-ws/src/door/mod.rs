@@ -51,14 +51,14 @@ use crate::meta;
 use crate::transport::WsFramer;
 
 /// The setting this transport reads: the message ceiling.
-pub const BODY_MAX_BYTES: &str = "limits.request_body_max_bytes";
+pub(crate) const BODY_MAX_BYTES: &str = "limits.request_body_max_bytes";
 
 /// The transport's own key (`meta.rs`).
 const KEY: &str = meta::KEY;
 
 /// The secured form of the scheme: a `wss` target is a `ws` one whose bytes the connector
 /// secures before they leave (`ws` claims `ws` and `wss`).
-pub const SECURE_KEY: &str = "wss";
+pub(crate) const SECURE_KEY: &str = "wss";
 
 /// The schemes `ws` claims, by name: the Statement's `claims`, the one place they are stated.
 const CLAIM_NAMES: &[AbiStr] = &[abi_str(KEY), abi_str(SECURE_KEY)];
