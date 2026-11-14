@@ -319,6 +319,7 @@ pub(super) fn ingest(
                 owed: &mut owed,
                 now: time(&input.field(|x| &x.sink)),
                 opening: false,
+                direct: None,
             };
             let result =
                 inst.framer

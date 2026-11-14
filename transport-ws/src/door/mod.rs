@@ -7,7 +7,7 @@
 
 mod policy;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroize;
@@ -23,7 +23,7 @@ use busbar_contract::abi::sdk::transport::sink::field_cut;
 use busbar_contract::abi::sdk::transport::{
     form_codes, setting_decls, settings_reading, SettingRow, DEFAULT_BODY_MAX,
 };
-use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
+use busbar_contract::abi::sdk::{HostBuf, Instance, Lent, Out, Safe, SafeSlot};
 use busbar_contract::abi::transport::adopted_session::{
     AdoptedSession, EXT_ADOPTED_SESSION, EXT_PREWIRE_SESSION, SUPPORT_ADOPTED_SESSION,
     SUPPORT_PREWIRE_SESSION,
@@ -45,7 +45,7 @@ use busbar_contract::ids::StreamId;
 use busbar_contract::transport::registry::DEFAULT_REQUEST_BODY_MAX_BYTES;
 use busbar_contract::transport::wire::{CloseReason, TransportError, WireStatusClass};
 
-use crate::frame::{self, Framed, HostTime, Side};
+use crate::frame::{self, Framed, HostTime, Side, TokenMap};
 use crate::meta;
 
 use crate::transport::WsFramer;
@@ -614,12 +614,12 @@ type OwedSlot = Arc<Mutex<Owed>>;
 /// THE INSTANCE: the framer and what each framing owes.
 pub struct Ws {
     framer: WsFramer,
-    owed: Mutex<HashMap<u64, OwedSlot>>,
+    owed: Mutex<TokenMap<OwedSlot>>,
 }
 
 impl Ws {
     /// The map of queues; a poisoned map is read as it stands (no op runs under its lock).
-    fn queues(&self) -> MutexGuard<'_, HashMap<u64, OwedSlot>> {
+    fn queues(&self) -> MutexGuard<'_, TokenMap<OwedSlot>> {
         self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -693,19 +693,96 @@ impl SafeSlot for Refresh {
 }
 
 /// The framer's output for one op, collected before it goes to the sink.
-struct Collect<'a> {
+struct Collect<'a, 's> {
     owed: &'a mut Owed,
     now: HostTime,
     /// What is sent is the framing's opening (a dialled upgrade request may carry credentials).
     opening: bool,
+    /// The sink's frame and piece buffers, when this op may write a message straight into them
+    /// ([`Direct`]); `None` queues every piece.
+    direct: Option<Direct<'s>>,
 }
 
-impl frame::FramerOut for Collect<'_> {
+/// The host's frame and piece buffers, taken for one ingest: a whole plain message the framer
+/// completes while nothing is queued ahead of it goes straight in, as [`fill`] would put it there
+/// (one piece, whole, at the next offset), instead of being copied into a queued piece first and
+/// out of it again. [`fill`] then carries on from where these left off.
+struct Direct<'s> {
+    frame: HostBuf<'s, u8>,
+    pieces: HostBuf<'s, FramePiece>,
+    frame_len: usize,
+    n: usize,
+    /// The inherited session's stream, which every piece states ([`fill`]).
+    stream: Option<u64>,
+}
+
+impl Direct<'_> {
+    fn of<'s>(sink: Lent<'s, FramerSink>, owed: &Owed) -> Direct<'s> {
+        Direct {
+            frame: sink.frame(),
+            pieces: sink.pieces(),
+            frame_len: 0,
+            n: 0,
+            stream: owed.adopted.map(|session| session.stream),
+        }
+    }
+
+    /// Write `piece` (a plain message piece: no head, no reason) whole, if it fits; `false`
+    /// leaves it to the queue.
+    fn put(&mut self, piece: &Piece, bytes: &[u8]) -> bool {
+        if self.n >= self.pieces.cap() || bytes.len() > self.frame.cap() - self.frame_len {
+            return false;
+        }
+        self.frame.extend(bytes);
+        self.pieces.push(FramePiece {
+            stream: self.stream.unwrap_or(piece.stream),
+            offset: self.frame_len as u64,
+            len: bytes.len() as u64,
+            code: 0,
+            status_class: STATUS_NONE,
+            flags: piece.flags(true),
+            fault: FAULT_NONE,
+            retry_after_secs: 0,
+            declared_len: 0,
+        });
+        self.frame_len += bytes.len();
+        self.n += 1;
+        true
+    }
+}
+
+impl frame::FramerOut for Collect<'_, '_> {
     fn send(&mut self, bytes: &[u8]) {
         self.owed.push(bytes, self.opening);
     }
+    /// Nothing owed and nothing secret (the opening is copied, so its bytes are wiped as they are
+    /// handed over): the machine's buffer becomes the queue and the queue's empty buffer goes back
+    /// to the machine, so a written message is not copied once more on its way out.
+    fn send_buf(&mut self, buf: &mut Vec<u8>) {
+        if !self.opening && self.owed.wire.is_empty() && self.owed.secret == 0 {
+            std::mem::swap(&mut self.owed.wire, buf);
+            self.owed.wire_at = 0;
+        } else {
+            self.owed.push(buf, self.opening);
+        }
+        buf.clear();
+    }
     fn frame(&mut self, piece: Framed<'_>) {
         let head = piece.status_code.is_some();
+        if let Some(direct) = self.direct.as_mut().filter(|_| {
+            !head
+                && piece.reason.is_none()
+                && self.owed.pieces.is_empty()
+                && matches!(self.owed.prewire, Prewire::Legacy | Prewire::Committed)
+        }) {
+            let plain = Piece {
+                text: piece.text,
+                ..Piece::plain(piece.stream.0, Vec::new(), piece.end_of_frame)
+            };
+            if direct.put(&plain, piece.bytes) {
+                return;
+            }
+        }
         let bytes = self.owed.buffer(piece.bytes);
         self.owed.pieces.push_back(Piece {
             text: piece.text && !head,
@@ -1003,7 +1080,7 @@ fn opening(
     policy: Option<policy::Admission>,
     sink: Lent<'_, FramerSink>,
     o: &mut Out<'_, FramerOut>,
-    open: impl FnOnce(&WsFramer, &mut Collect<'_>) -> Result<u64, TransportError>,
+    open: impl FnOnce(&WsFramer, &mut Collect<'_, '_>) -> Result<u64, TransportError>,
 ) -> Outcome {
     let Some(inst) = p.get().map(Held::life) else {
         o.error(texts.no_instance);
@@ -1030,6 +1107,7 @@ fn opening(
         owed: &mut owed,
         now: time(&sink),
         opening: true,
+        direct: None,
     };
     match open(&inst.framer, &mut c) {
         Ok(token) => {
@@ -1055,6 +1133,8 @@ struct FramingInput {
     /// New input, rather than a re-call that only drains.
     fresh: bool,
     stream: Option<u64>,
+    /// The op (an ingest) may write the messages it completes straight into the sink ([`Direct`]).
+    direct: bool,
 }
 
 /// Run a framer method on framing `token`, then answer what it produced (and what was owed).
@@ -1065,7 +1145,7 @@ fn framing(
     sink: Lent<'_, FramerSink>,
     o: &mut Out<'_, FramerOut>,
     input: FramingInput,
-    op: impl FnOnce(&WsFramer, &mut Collect<'_>) -> Result<(), TransportError>,
+    op: impl FnOnce(&WsFramer, &mut Collect<'_, '_>) -> Result<(), TransportError>,
 ) -> Outcome {
     let Some(inst) = p.get().map(Held::life) else {
         o.error(texts.no_instance);
@@ -1087,25 +1167,28 @@ fn framing(
         o.error(texts.wrong_stream);
         return Outcome::Failed;
     }
+    let direct = input.direct.then(|| Direct::of(sink, &held));
     let mut c = Collect {
         owed: &mut held,
         now: time(&sink),
         opening: false,
+        direct,
     };
     let alive = inst.framer.holds(token);
     let done = op(&inst.framer, &mut c);
+    let direct = c.direct.take();
     let owed = &mut *held;
     if let Err(e) = done {
         if !alive && !input.fresh && (!owed.wire_owed().is_empty() || !owed.pieces.is_empty()) {
             owed.ended = true;
-            fill(owed, sink, o);
+            fill_from(owed, sink, o, direct);
             return Outcome::Ready;
         }
         // An HTTP prewire answer removes its WebSocket state before completing the
         // response. Once drained, stale timers remain harmless for that HTTP answer only;
         // a closed WebSocket still reports its closed state.
         if !alive && !input.fresh && owed.ended && matches!(owed.prewire, Prewire::Http(_)) {
-            fill(owed, sink, o);
+            fill_from(owed, sink, o, direct);
             return Outcome::Ready;
         }
 
@@ -1122,7 +1205,7 @@ fn framing(
             owed.ended = true;
         }
     }
-    fill(owed, sink, o);
+    fill_from(owed, sink, o, direct);
     Outcome::Ready
 }
 
@@ -1141,7 +1224,10 @@ op!(
             o.error("begin: the target is not text");
             return Outcome::Failed;
         };
-        if matches!(side, Side::Dial) && carries_userinfo(target) {
+        // A dial's target is read once here for both questions below (its userinfo, and whether
+        // it is a ws URL at all); the open reads it again for the request it builds.
+        let parsed = matches!(side, Side::Dial).then(|| busbar_contract::net::parse_url(target));
+        if parsed.as_ref().is_some_and(|u| u.as_ref().is_ok_and(|u| u.userinfo)) {
             o.error(BEGIN.userinfo);
             return Outcome::Failed;
         }
@@ -1154,7 +1240,9 @@ op!(
         } else { None };
         // Only a dial's request carries its opening fields, and a target that is no ws URL is
         // refused for that first (by the open below), whatever the fields.
-        if matches!(side, Side::Dial) && crate::transport::split_ws_url(target).is_ok() {
+        // `split_ws_url(target).is_ok()`: the scheme, a URL that parses, and no userinfo (refused
+        // above).
+        if parsed.is_some_and(|u| u.is_ok()) && crate::transport::ws_scheme(target).is_some() {
             if crate::transport::asks_extension(&fields.0) {
                 o.error(BEGIN_EXTENSION);
                 return Outcome::Failed;
@@ -1225,6 +1313,7 @@ op!(
             &mut o,
             FramingInput {
                 fresh: !bytes.is_empty() || end,
+                direct: true,
                 ..FramingInput::default()
             },
             |f, c| {
@@ -1272,6 +1361,7 @@ op!(
             FramingInput {
                 fresh: !bytes.is_empty() || eof,
                 stream: Some(i.stream),
+                ..FramingInput::default()
             },
             |f, c| {
                 if c.owed.prewire_emit(f, token, status, bytes, eof, flags)? {
@@ -1379,14 +1469,26 @@ op!(
 
 /// Hand the host what the framing owes it, as far as the sink holds.
 fn fill(owed: &mut Owed, sink: Lent<'_, FramerSink>, o: &mut Out<'_, FramerOut>) {
+    fill_from(owed, sink, o, None);
+}
+
+/// [`fill`], after the pieces an ingest already wrote straight into the sink (`direct`).
+fn fill_from(
+    owed: &mut Owed,
+    sink: Lent<'_, FramerSink>,
+    o: &mut Out<'_, FramerOut>,
+    direct: Option<Direct<'_>>,
+) {
     let mut wire = sink.wire();
     let w = owed.wire_owed().len().min(wire.cap());
     wire.extend(&owed.wire_owed()[..w]);
     owed.consume(w);
-    let (mut frame, mut pieces, mut slots) = (sink.frame(), sink.pieces(), sink.heads());
+    let (mut frame, mut pieces, mut frame_len, mut n) = match direct {
+        Some(d) => (d.frame, d.pieces, d.frame_len, d.n),
+        None => (sink.frame(), sink.pieces(), 0, 0),
+    };
+    let mut slots = sink.heads();
     let frame_cap = frame.cap();
-    let mut frame_len = 0_usize;
-    let mut n = 0_usize;
     let mut heads = 0_usize;
     let adopted_stream = owed.adopted.map(|session| session.stream);
     while n < pieces.cap() {
