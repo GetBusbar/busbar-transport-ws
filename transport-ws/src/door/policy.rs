@@ -31,6 +31,8 @@ pub(super) struct Admission {
     /// its policy (the opening takes no more bytes once a ticket owns it), handed into the framer
     /// once admitted.
     checked: Option<Box<Checked>>,
+    /// The reused buffer repeated Connection fields are joined in ([`crate::transport::opening_response`]).
+    joined: Vec<u8>,
 }
 
 /// An opening read once, before admission: how long its head is, the head, and the library's 101
@@ -63,34 +65,33 @@ fn fields_hold(line: &GuestLine, heads: &[(&str, &[u8])]) -> bool {
         .all(|(op, name, value)| field_holds(*op, name, value, heads))
 }
 
+/// The policy's first line the head matches (its lines are the selected policy's, in order), and
+/// else the first line whose path and fields matched but whose methods did not.
+fn first_line<'p>(
+    policy: &'p Policy,
+    view: &HeadViewArgs<'_>,
+) -> (Option<&'p GuestLine>, Option<u32>) {
+    let mut method_miss = None;
+    let matched = policy.lines.iter().find(|line| {
+        if !path_matches(line.path_form, &line.path, view.target) || !fields_hold(line, view.fields)
+        {
+            return false;
+        }
+        if line.methods == METHOD_ANY || line.methods & method_bit(view.method) != 0 {
+            return true;
+        }
+        method_miss.get_or_insert(line.line);
+        false
+    });
+    (matched, method_miss)
+}
+
 fn upgrade_required() -> Progress {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the host's refusal type owns its field copies; built only when an upgrade is refused"
-    )]
-    let refusal = RefusalCopy {
-        status: 426,
-        fields: vec![
-            ("sec-websocket-version".into(), b"13".to_vec()),
-            ("upgrade".into(), b"websocket".to_vec()),
-            ("connection".into(), b"Upgrade, close".to_vec()),
-        ],
-        body: Vec::new(),
-    };
-    Progress::Refused(refusal)
+    Progress::Refused(crate::cold::upgrade_required())
 }
 
 fn invalid_opening() -> Progress {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the host's refusal type owns its field copies; built only when an upgrade is refused"
-    )]
-    let refusal = RefusalCopy {
-        status: 400,
-        fields: vec![("connection".into(), b"close".to_vec())],
-        body: Vec::new(),
-    };
-    Progress::Refused(refusal)
+    Progress::Refused(crate::cold::invalid_opening())
 }
 
 impl Admission {
@@ -98,6 +99,7 @@ impl Admission {
         Self {
             loans,
             selected: None,
+            joined: Vec::new(),
             unit: UnitRef::NONE,
             opening: SecureVec::new(),
             head_end: None,
@@ -179,20 +181,7 @@ impl Admission {
             fields,
             scheme: self.scheme,
         };
-        let mut method_miss = None;
-        let mut matched = None;
-        for line in &selected.lines {
-            if !path_matches(line.path_form, &line.path, view.target)
-                || !fields_hold(line, view.fields)
-            {
-                continue;
-            }
-            if line.methods == METHOD_ANY || line.methods & method_bit(view.method) != 0 {
-                matched = Some(line);
-                break;
-            }
-            method_miss.get_or_insert(line.line);
-        }
+        let (matched, method_miss) = first_line(selected, &view);
         let handle = |seq| CompletionHandle {
             ticket,
             seq,
@@ -295,7 +284,8 @@ pub(super) fn ingest(
             if head_len > OPENING_MAX || !crate::transport::valid_opening_fields(&request) {
                 return Ok(invalid_opening());
             }
-            let response = match crate::transport::opening_response(&request) {
+            let response = match crate::transport::opening_response(&request, &mut admission.joined)
+            {
                 Ok(response) => response,
                 Err(false) => return Ok(invalid_opening()),
                 Err(true) => return Ok(upgrade_required()),
@@ -307,10 +297,6 @@ pub(super) fn ingest(
             }));
         }
         admission.ticket = Some(ticket);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal names the loan error; built only when the loan is refused"
-        )]
         let selected = admission
             .loans
             .open(
@@ -320,7 +306,7 @@ pub(super) fn ingest(
                 out,
                 held.leases(),
             )
-            .map_err(|error| Refusal::failed(crate::cold::ingest_refusal(&error)))?;
+            .map_err(|error| crate::cold::loan_refused(&error))?;
         let Some(selected) = selected else {
             return Ok(Progress::Waiting);
         };
@@ -345,7 +331,7 @@ pub(super) fn ingest(
         Ok(Progress::Refused(refusal)) => {
             admission.failed = true;
             admission.checked = None;
-            admission.opening.zeroize();
+            admission.opening.clear();
             inst.framer.forget(input.framing);
             let mut wire = owed.buffer(&[]);
             if let Err(error) = refusal_wire(refusal, &mut wire) {
@@ -397,7 +383,7 @@ pub(super) fn ingest(
             if let Some(ticket) = admission.ticket.take() {
                 admission.loans.cancel(ticket);
             }
-            admission.opening.zeroize();
+            admission.opening.clear();
             owed.ended = true;
             inst.framer.forget(input.framing);
             Some(out.fail(error))
@@ -491,7 +477,7 @@ impl SafeSlot for Cancel {
                             admission.loans.cancel(input.ticket);
                             admission.failed = true;
                             admission.checked = None;
-                            admission.opening.zeroize();
+                            admission.opening.clear();
                             true
                         } else {
                             false

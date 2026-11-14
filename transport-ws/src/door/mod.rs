@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use foldhash::HashMap;
 
-use zeroize::Zeroize;
+use busbar_contract::abi::sdk::wipe::wipe_bytes;
 
 use busbar_contract::abi::mechanism::call::{AbiStr, OutHead, Outcome};
 use busbar_contract::abi::mechanism::door::Statement;
@@ -459,7 +459,7 @@ impl HttpAnswer {
 impl Drop for Owed {
     fn drop(&mut self) {
         if self.secret > self.wire_at {
-            self.wire.zeroize();
+            wipe_bytes(&mut self.wire);
         }
     }
 }
@@ -489,19 +489,18 @@ impl Owed {
     }
 
     fn discard_prewire(&mut self) {
-        self.wire.zeroize();
-        self.wire.clear();
+        wipe_bytes(&mut self.wire);
         self.wire_at = 0;
         self.secret = 0;
         for piece in &mut self.pieces {
-            piece.bytes.zeroize();
+            wipe_bytes(&mut piece.bytes);
             if let Some(reason) = &mut piece.reason {
-                reason.zeroize();
+                wipe_bytes(reason);
             }
         }
         self.pieces.clear();
         for spare in &mut self.spare {
-            spare.zeroize();
+            wipe_bytes(spare);
         }
         self.spare.clear();
     }
@@ -579,14 +578,18 @@ impl Owed {
         if self.wire.capacity() - self.wire.len() < bytes.len() {
             let owed = self.wire.len() - self.wire_at;
             let mut grown = self.buffer(&[]);
-            grown.reserve(2 * (owed + bytes.len()));
+            // Exactly the room the backlog needs: a kept buffer is not doubled past it.
+            grown.reserve_exact(2 * (owed + bytes.len()));
             grown.extend_from_slice(&self.wire[self.wire_at..]);
-            if self.secret > self.wire_at {
-                self.wire.zeroize();
-            }
+            let held_secret = self.secret > self.wire_at;
             self.secret = self.secret.saturating_sub(self.wire_at);
-            let outgrown = std::mem::replace(&mut self.wire, grown);
-            self.recycle(outgrown);
+            let mut outgrown = std::mem::replace(&mut self.wire, grown);
+            if held_secret {
+                // A buffer that held a secret is wiped whole and freed, never kept for reuse.
+                wipe_bytes(&mut outgrown);
+            } else {
+                self.recycle(outgrown);
+            }
             self.wire_at = 0;
         }
         self.wire.extend_from_slice(bytes);
@@ -602,7 +605,8 @@ impl Owed {
     fn consume(&mut self, n: usize) {
         let end = self.wire_at + n;
         if self.secret > self.wire_at {
-            self.wire[self.wire_at..end.min(self.secret)].zeroize();
+            // A plain fill: the buffer keeps and reuses these bytes, so the stores are not dead.
+            self.wire[self.wire_at..end.min(self.secret)].fill(0);
         }
         self.wire_at = end;
         if self.wire_at == self.wire.len() {
@@ -866,11 +870,19 @@ impl OpeningFields<'_> {
     }
 }
 
+/// Wipe a field name's whole allocation ([`wipe_bytes`]) and leave it empty, its block kept for the
+/// pool's next dial.
+fn wipe_text(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    wipe_bytes(&mut bytes);
+    *text = String::from_utf8(bytes).unwrap_or_default();
+}
+
 impl Drop for OpeningFields<'_> {
     fn drop(&mut self) {
         for (name, value) in &mut self.pairs {
-            name.zeroize();
-            value.zeroize();
+            wipe_text(name);
+            wipe_bytes(value);
         }
         let pairs = std::mem::take(&mut self.pairs);
         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);

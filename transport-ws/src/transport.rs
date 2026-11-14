@@ -14,6 +14,7 @@ use busbar_contract::ids::StreamId;
 use busbar_contract::transport::wire::{CloseReason, TransportError, WireStatusClass};
 
 use crate::frame::{Framed, FramerOut, Located, Side};
+use busbar_contract::abi::sdk::wipe::wipe_bytes;
 use foldhash::HashMap;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::error::ProtocolError;
@@ -27,7 +28,6 @@ use tungstenite::http::{HeaderMap, HeaderName, HeaderValue};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes, WebSocket};
-use zeroize::Zeroize;
 
 /// The in-memory stream one framing state's protocol machine reads and writes: what core ingested
 /// and the machine has not consumed, whether the carrier's clean end followed it, what the
@@ -344,16 +344,13 @@ impl Drop for Pipe {
     /// The recorded upgrade head can carry credentials (Authorization, Cookie); wipe it, and the
     /// buffered bytes beside it, however the machine holding this pipe ends.
     fn drop(&mut self) {
-        self.seen.zeroize();
-        // Consumed bytes stay in the ring's spare capacity: wipe the whole allocation.
-        let capacity = self.inbound.capacity();
-        self.inbound.clear();
-        self.inbound.resize(capacity, 0);
-        let (front, back) = self.inbound.as_mut_slices();
-        front.zeroize();
-        back.zeroize();
-        self.outbound.zeroize();
-        self.scratch.zeroize();
+        wipe_bytes(&mut self.seen);
+        // Consumed bytes stay in the ring's spare capacity: wipe the whole allocation (the ring
+        // becomes a Vec over the same block, no reallocation).
+        let mut inbound = Vec::from(std::mem::take(&mut self.inbound));
+        wipe_bytes(&mut inbound);
+        wipe_bytes(&mut self.outbound);
+        wipe_bytes(&mut self.scratch);
     }
 }
 
@@ -361,7 +358,7 @@ impl Pipe {
     fn discard_heads(&mut self) {
         if self.head_at != 0 {
             let remaining = self.seen.split_off(self.head_at);
-            self.seen.zeroize();
+            wipe_bytes(&mut self.seen);
             self.seen = remaining;
             self.head_at = 0;
         }
@@ -967,13 +964,16 @@ pub(crate) fn valid_opening_fields(request: &UpgradeRequest) -> bool {
 /// checks the legacy path does: repeated Connection fields joined, then the library's. The 101 is
 /// the one the admitted session opens with ([`WsFramer::ingest_admitted`]); its accept key is
 /// derived here only.
-pub(crate) fn opening_response(request: &UpgradeRequest) -> Result<AcceptResponse, bool> {
+pub(crate) fn opening_response(
+    request: &UpgradeRequest,
+    joined: &mut Vec<u8>,
+) -> Result<AcceptResponse, bool> {
     #[cfg(test)]
     crate::counts::bump(&crate::counts::ACCEPT_KEYS);
     let answered = if repeated(request.headers(), "connection") {
-        let mut joined = Vec::new();
-        append_joined(request.headers(), "connection", &mut joined);
-        let joined = HeaderValue::from_bytes(&joined).map_err(|_| false)?;
+        joined.clear();
+        append_joined(request.headers(), "connection", joined);
+        let joined = HeaderValue::from_bytes(joined).map_err(|_| false)?;
         let mut copy = request.clone();
         copy.headers_mut().insert("connection", joined);
         tungstenite::handshake::server::create_response(&copy)
@@ -1412,7 +1412,7 @@ impl WsFramer {
         };
         drain(&mut phase, out);
 
-        phase.pipe().outbound.zeroize();
+        wipe_bytes(&mut phase.pipe().outbound);
         Ok(phase)
     }
 
@@ -1516,7 +1516,7 @@ impl WsFramer {
                         } else {
                             stream.seen.as_slice()
                         });
-                        pipe.scratch.zeroize();
+                        wipe_bytes(&mut pipe.scratch);
                         pipe.seen = std::mem::take(&mut stream.seen);
                         pipe.ended = stream.ended;
                         return Ok(true);
@@ -1617,14 +1617,14 @@ impl WsFramer {
                                 tail,
                             })) => {
                                 if !tail.is_empty() {
-                                    stream.seen.zeroize();
+                                    wipe_bytes(&mut stream.seen);
                                     return refused_upgrade(
                                         &WsError::Protocol(ProtocolError::JunkAfterRequest),
                                         out,
                                     );
                                 }
                                 if !valid_opening_fields(&result) {
-                                    stream.seen.zeroize();
+                                    wipe_bytes(&mut stream.seen);
                                     return Ok(refused_opening(false, out));
                                 }
                                 let pipe = mid.get_mut().get_mut();
@@ -1635,10 +1635,10 @@ impl WsFramer {
                                 } else {
                                     stream.seen.as_slice()
                                 });
-                                pipe.scratch.zeroize();
+                                wipe_bytes(&mut pipe.scratch);
                                 pipe.ended = stream.ended;
                                 unread = Some(std::mem::take(&mut stream.inbound));
-                                stream.seen.zeroize();
+                                wipe_bytes(&mut stream.seen);
                                 break;
                             }
                             Ok(RoundResult::StageFinished(StageResult::DoneWriting(_))) => {
