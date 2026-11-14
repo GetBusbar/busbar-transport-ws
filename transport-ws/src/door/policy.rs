@@ -118,17 +118,9 @@ impl Admission {
     }
 
     fn append(&mut self, bytes: &[u8]) {
-        if self.opening.capacity() - self.opening.len() < bytes.len() {
-            let required = self.opening.len().saturating_add(bytes.len());
-            let capacity = required
-                .max(self.opening.capacity().saturating_mul(2))
-                .max(256);
-            let mut grown = Zeroizing::new(Vec::with_capacity(capacity));
-            grown.extend_from_slice(&self.opening);
-            self.opening = grown;
-        }
         let offset = self.opening.len();
-        self.opening.extend_from_slice(bytes);
+        // The SDK's one wiping growth path (LINT-RULES LR-117).
+        busbar_contract::secure::append(&mut self.opening, bytes);
         if self.head_end.is_none() {
             for (index, byte) in bytes.iter().enumerate() {
                 if *byte == b'\n' {
