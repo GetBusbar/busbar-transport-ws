@@ -21,8 +21,6 @@ pub(super) struct Admission {
     selected: Option<Arc<Policy>>,
     unit: UnitRef,
     opening: Zeroizing<Vec<u8>>,
-    /// A kept buffer the repeated Connection fields are joined into.
-    joined: Vec<u8>,
     head_end: Option<usize>,
     line_has_content: bool,
     has_request_line: bool,
@@ -102,7 +100,6 @@ impl Admission {
             selected: None,
             unit: UnitRef::NONE,
             opening: Zeroizing::new(Vec::new()),
-            joined: Vec::new(),
             head_end: None,
             line_has_content: false,
             has_request_line: false,
@@ -493,6 +490,7 @@ impl SafeSlot for Cancel {
                         if admission.ticket == Some(input.ticket) && !admission.admitted() {
                             admission.loans.cancel(input.ticket);
                             admission.failed = true;
+                            admission.checked = None;
                             admission.opening.zeroize();
                             true
                         } else {
@@ -502,14 +500,10 @@ impl SafeSlot for Cancel {
                         false
                     }
                 };
-                if let Some(admission) = &mut owed.policy {
-                    if admission.ticket == Some(input.ticket) && !admission.admitted() {
-                        admission.loans.cancel(input.ticket);
-                        admission.failed = true;
-                        admission.checked = None;
-                        admission.opening.zeroize();
-                        cancelled.push(token);
-                    }
+                if hit {
+                    inst.queues().remove(&token);
+                    inst.framer.forget(token);
+                    cancelled += 1;
                 }
             }
         }

@@ -483,7 +483,7 @@ pub(crate) struct WsFramer {
     /// Every framing state, each behind its own lock: the map's lock is held only to find,
     /// add or remove one, never across a framing's work, so connections run side by side
     /// and a panic in one fails that one alone.
-    states: Mutex<TokenMap<Conn>>,
+    states: Mutex<HashMap<u64, Conn>>,
     next: AtomicU64,
     /// The message ceiling a framing begun now takes (`0` = the library's default and no
     /// outbound ceiling); a refresh moves it ([`WsFramer::set_max`]), and every framing
@@ -970,14 +970,15 @@ pub(crate) fn valid_opening_fields(request: &UpgradeRequest) -> bool {
 pub(crate) fn opening_response(request: &UpgradeRequest) -> Result<AcceptResponse, bool> {
     #[cfg(test)]
     crate::counts::bump(&crate::counts::ACCEPT_KEYS);
-    let answered = match joined_values(request.headers(), "connection") {
-        Some(joined) => {
-            let joined = HeaderValue::from_bytes(&joined).map_err(|_| false)?;
-            let mut copy = request.clone();
-            copy.headers_mut().insert("connection", joined);
-            tungstenite::handshake::server::create_response(&copy)
-        }
-        None => tungstenite::handshake::server::create_response(request),
+    let answered = if repeated(request.headers(), "connection") {
+        let mut joined = Vec::new();
+        append_joined(request.headers(), "connection", &mut joined);
+        let joined = HeaderValue::from_bytes(&joined).map_err(|_| false)?;
+        let mut copy = request.clone();
+        copy.headers_mut().insert("connection", joined);
+        tungstenite::handshake::server::create_response(&copy)
+    } else {
+        tungstenite::handshake::server::create_response(request)
     };
     answered.map_err(|error| {
         matches!(
@@ -994,12 +995,13 @@ const REQUEST_READ: usize = 4096;
 
 /// The protocol machine's configuration under the message ceiling `max` (`0` = none: the
 /// library's defaults).
-fn config_for(max: usize) -> Option<WebSocketConfig> {
-    (max > 0).then(|| {
-        WebSocketConfig::default()
-            .max_message_size(Some(max))
-            .max_frame_size(Some(max))
-    })
+fn config_for(max: usize) -> WebSocketConfig {
+    let config = WebSocketConfig::default().read_buffer_size(READ_CHUNK);
+    if max > 0 {
+        config.max_message_size(Some(max)).max_frame_size(Some(max))
+    } else {
+        config
+    }
 }
 
 /// Answer a malformed accepted upgrade with the same refusal as the server handshake machine.
@@ -1252,8 +1254,9 @@ impl WsFramer {
             .store(max_message_bytes, Ordering::Relaxed);
     }
 
-    fn config(&self) -> Option<WebSocketConfig> {
-        config_for(self.max())
+    fn config(&self) -> (WebSocketConfig, usize) {
+        let max = self.max();
+        (config_for(max), max)
     }
 
     /// [`WsFramer::open`], a dialled connection's upgrade request carrying `fields` (the
@@ -1338,7 +1341,7 @@ impl WsFramer {
     }
 
     /// The map of framing states.
-    fn map(&self) -> MutexGuard<'_, TokenMap<Conn>> {
+    fn map(&self) -> MutexGuard<'_, HashMap<u64, Conn>> {
         self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1455,12 +1458,8 @@ impl WsFramer {
                 .headers_mut()
                 .insert("sec-websocket-key", HeaderValue::from_static(seeded::KEY));
         }
-        let config = self.config();
-        let max = config
-            .as_ref()
-            .and_then(|c| c.max_message_size)
-            .unwrap_or(0);
-        match tungstenite::client::client_with_config(request, pipe, config) {
+        let (config, max) = self.config();
+        match tungstenite::client::client_with_config(request, pipe, Some(config)) {
             Err(HandshakeError::Interrupted(mid)) => Ok(Phase::Dialling {
                 mid,
                 response: Some(HandshakeMachine::start_read(Pipe::default())),
@@ -1953,23 +1952,6 @@ pub(crate) fn port_digits(port: u16, buf: &mut [u8; 5]) -> &[u8] {
     &buf[at..]
 }
 
-/// `:port` onto `out`, without a formatter.
-fn push_port(out: &mut String, port: u16) {
-    let mut digits = [0_u8; 5];
-    let mut at = digits.len();
-    let mut n = port;
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.push(':');
-    out.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
-}
-
 /// The upgrade request's URL for a dial to `url`: its scheme, host (an IPv6 literal bracketed),
 /// port only where the target spelled one, and path, so the request's `Host` is the target's
 /// authority as written.
@@ -2133,7 +2115,7 @@ impl WsFramer {
             .len()
             .min(head_len.div_ceil(REQUEST_READ) * REQUEST_READ);
         let answered = if read > head_len {
-            refused_upgrade(WsError::Protocol(ProtocolError::JunkAfterRequest), out)
+            refused_upgrade(&WsError::Protocol(ProtocolError::JunkAfterRequest), out)
         } else {
             let mut pipe = std::mem::take(mid.get_mut().get_mut());
             match tungstenite::handshake::server::write_response(&mut pipe, response) {
@@ -2145,17 +2127,17 @@ impl WsFramer {
                         ..TextScan::default()
                     };
                     let (front, back) = pipe.inbound.as_slices();
-                    scan.feed(front);
-                    scan.feed(back);
+                    scan.feed(front, true);
+                    scan.feed(back, true);
                     pipe.scan = Some(scan);
-                    let ws = WebSocket::from_raw_socket(pipe, Role::Server, config_for(max));
+                    let ws = WebSocket::from_raw_socket(pipe, Role::Server, Some(config_for(max)));
                     Self::drive(Phase::open(ws, Vec::new(), max), out)
                 }
                 Err(_) => Err(TransportError::HandshakeFailed),
             }
         };
         match answered {
-            Ok((mut phase, ended, _)) => {
+            Ok((mut phase, ended)) => {
                 drain(&mut phase, out);
                 if ended {
                     out.end();
