@@ -13,7 +13,8 @@ use busbar_contract::abi::transport::fields::{hop_by_hop, LINE_END, SEPARATOR};
 use busbar_contract::ids::StreamId;
 use busbar_contract::transport::wire::{CloseReason, TransportError, WireStatusClass};
 
-use crate::frame::{Framed, FramerOut, Located, Side, TokenMap};
+use crate::frame::{Framed, FramerOut, Located, Side};
+use foldhash::HashMap;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::error::ProtocolError;
 use tungstenite::handshake::client::{ClientHandshake, Response as UpgradeResponse};
@@ -558,15 +559,12 @@ const SUBPROTOCOL: &str = "sec-websocket-protocol";
 /// Whether a field rides between this hop and the layer above: an opening field onto the
 /// upgrade request, or an answer's field into the head handed up ([`head_block`]).
 fn rides_upgrade(name: &str) -> bool {
-    // ASCII case-insensitive throughout (as a lower-cased copy compared: no allocation).
-    !HANDSHAKE_FIELDS
-        .iter()
-        .any(|field| name.eq_ignore_ascii_case(field))
+    !is_handshake_field(name)
         && (name.eq_ignore_ascii_case(SUBPROTOCOL)
             || !name
                 .as_bytes()
-                .get(..14)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-websocket-")))
+                .get(..SEC_WEBSOCKET.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(SEC_WEBSOCKET.as_bytes())))
 }
 
 /// Whether every opening field that rides the upgrade request ([`rides_upgrade`]) can be
@@ -964,22 +962,44 @@ pub(crate) fn valid_opening_fields(request: &UpgradeRequest) -> bool {
         && b"AQgw".contains(&key[21])
 }
 
-/// The refusal the accept path would give an opening after admission: `None` when acceptable,
-/// `Some(true)` for the 426 (unsupported version), `Some(false)` for any other 400. It runs the
-/// same checks the legacy path does: repeated Connection fields joined, then the library's.
-pub(crate) fn opening_refusal(request: &UpgradeRequest, joined: &mut Vec<u8>) -> Option<bool> {
-    let mut copy = request.clone();
-    if repeated(request.headers(), "connection") {
-        joined.clear();
-        append_joined(request.headers(), "connection", joined);
-        let joined = HeaderValue::from_bytes(joined).ok()?;
-        copy.headers_mut().insert("connection", joined);
-    }
-    match tungstenite::handshake::server::create_response(&copy) {
-        Ok(_) => None,
-        Err(WsError::Protocol(ProtocolError::MissingSecWebSocketVersionHeader)) => Some(true),
-        Err(_) => Some(false),
-    }
+/// The library's answer to an opening, judged before admission: its 101 when acceptable, else
+/// `Err(true)` for the 426 (unsupported version), `Err(false)` for any other 400. It runs the same
+/// checks the legacy path does: repeated Connection fields joined, then the library's. The 101 is
+/// the one the admitted session opens with ([`WsFramer::ingest_admitted`]); its accept key is
+/// derived here only.
+pub(crate) fn opening_response(request: &UpgradeRequest) -> Result<AcceptResponse, bool> {
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::ACCEPT_KEYS);
+    let answered = match joined_values(request.headers(), "connection") {
+        Some(joined) => {
+            let joined = HeaderValue::from_bytes(&joined).map_err(|_| false)?;
+            let mut copy = request.clone();
+            copy.headers_mut().insert("connection", joined);
+            tungstenite::handshake::server::create_response(&copy)
+        }
+        None => tungstenite::handshake::server::create_response(request),
+    };
+    answered.map_err(|error| {
+        matches!(
+            error,
+            WsError::Protocol(ProtocolError::MissingSecWebSocketVersionHeader)
+        )
+    })
+}
+
+/// How many bytes the library's request parser reads from its pipe at a time (tungstenite's
+/// handshake read chunk, `READ_BUFFER_CHUNK_SIZE`, private to the library): it parses after each
+/// read, so the head ends in the read that completes it.
+const REQUEST_READ: usize = 4096;
+
+/// The protocol machine's configuration under the message ceiling `max` (`0` = none: the
+/// library's defaults).
+fn config_for(max: usize) -> Option<WebSocketConfig> {
+    (max > 0).then(|| {
+        WebSocketConfig::default()
+            .max_message_size(Some(max))
+            .max_frame_size(Some(max))
+    })
 }
 
 /// Answer a malformed accepted upgrade with the same refusal as the server handshake machine.
@@ -1213,7 +1233,7 @@ impl WsFramer {
     #[must_use]
     pub(crate) fn new(max_message_bytes: usize) -> Self {
         Self {
-            states: Mutex::new(TokenMap::default()),
+            states: Mutex::new(HashMap::default()),
             next: AtomicU64::new(1),
             max_message_bytes: AtomicUsize::new(max_message_bytes),
             #[cfg(feature = "test-seeded")]
@@ -1232,18 +1252,8 @@ impl WsFramer {
             .store(max_message_bytes, Ordering::Relaxed);
     }
 
-    /// The protocol machine's configuration for a framing begun now, and the ceiling it carries
-    /// (read once). The read chunk is [`READ_CHUNK`]; with no ceiling (`0`) the library's own
-    /// message and frame limits stand.
-    fn config(&self) -> (WebSocketConfig, usize) {
-        let max = self.max();
-        let config = WebSocketConfig::default().read_buffer_size(READ_CHUNK);
-        let config = if max > 0 {
-            config.max_message_size(Some(max)).max_frame_size(Some(max))
-        } else {
-            config
-        };
-        (config, max)
+    fn config(&self) -> Option<WebSocketConfig> {
+        config_for(self.max())
     }
 
     /// [`WsFramer::open`], a dialled connection's upgrade request carrying `fields` (the
@@ -1445,19 +1455,12 @@ impl WsFramer {
                 .headers_mut()
                 .insert("sec-websocket-key", HeaderValue::from_static(seeded::KEY));
         }
-        let (config, max) = self.config();
-        match tungstenite::client::client_with_config(
-            request,
-            {
-                let mut pipe = Pipe::default();
-                #[cfg(feature = "test-seeded")]
-                {
-                    pipe.seeded = self.seeded;
-                }
-                pipe
-            },
-            Some(config),
-        ) {
+        let config = self.config();
+        let max = config
+            .as_ref()
+            .and_then(|c| c.max_message_size)
+            .unwrap_or(0);
+        match tungstenite::client::client_with_config(request, pipe, config) {
             Err(HandshakeError::Interrupted(mid)) => Ok(Phase::Dialling {
                 mid,
                 response: Some(HandshakeMachine::start_read(Pipe::default())),
@@ -1930,15 +1933,22 @@ pub(crate) fn split_ws_url(url: &str) -> Result<(bool, String, u16, String), Tra
     Ok((secure, parts.host, port, parts.path))
 }
 
-/// `host` as an authority spells it, onto `out`: an IPv6 literal in its brackets (RFC 3986
-/// section 3.2.2).
-fn push_authority_host(out: &mut String, host: &str) {
-    if host.contains(':') {
-        out.push('[');
-        out.push_str(host);
-        out.push(']');
-    } else {
-        out.push_str(host);
+/// A host as an authority spells it: an IPv6 literal in its brackets (RFC 3986 section 3.2.2).
+pub(crate) fn bracketed(host: &str) -> bool {
+    host.contains(':')
+}
+
+/// A port's decimal digits, written into `buf`.
+pub(crate) fn port_digits(port: u16, buf: &mut [u8; 5]) -> &[u8] {
+    let mut at = buf.len();
+    let mut rest = port;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
     }
     &buf[at..]
 }
@@ -1963,16 +1973,26 @@ fn push_port(out: &mut String, port: u16) {
 /// The upgrade request's URL for a dial to `url`: its scheme, host (an IPv6 literal bracketed),
 /// port only where the target spelled one, and path, so the request's `Host` is the target's
 /// authority as written.
-fn request_url(url: &str) -> Result<String, TransportError> {
-    let (secure, parts) = ws_parts(url)?;
-    let mut out = String::with_capacity(6 + parts.host.len() + 2 + 6 + parts.path.len());
-    out.push_str(if secure { "wss://" } else { "ws://" });
-    push_authority_host(&mut out, &parts.host);
-    if let Some(port) = parts.port {
-        push_port(&mut out, port);
+fn request_url(url: &str, wire: &mut Vec<u8>) -> Result<(), TransportError> {
+    let (secure, host, _, path) = split_ws_url(url)?;
+    let port = busbar_contract::net::parse_url(url)
+        .map_err(|_| TransportError::AddressRefused)?
+        .port;
+    wire.clear();
+    wire.extend_from_slice(if secure { b"wss://" } else { b"ws://" });
+    if bracketed(&host) {
+        wire.push(b'[');
+        wire.extend_from_slice(host.as_bytes());
+        wire.push(b']');
+    } else {
+        wire.extend_from_slice(host.as_bytes());
     }
-    out.push_str(&parts.path);
-    Ok(out)
+    if let Some(port) = port {
+        wire.push(b':');
+        wire.extend_from_slice(port_digits(port, &mut [0; 5]));
+    }
+    wire.extend_from_slice(path.as_bytes());
+    Ok(())
 }
 
 impl WsFramer {
@@ -2013,14 +2033,7 @@ impl WsFramer {
     /// be secured before they leave, and names the host its certificate is checked against.
     pub(crate) fn locate(&self, target: &str) -> Result<Located, TransportError> {
         let (secure, host, port, _path) = split_ws_url(target)?;
-        let mut authority = String::with_capacity(host.len() + 2 + 6);
-        push_authority_host(&mut authority, &host);
-        push_port(&mut authority, port);
-        Ok(Located {
-            authority,
-            secure,
-            server_name: secure.then_some(host),
-        })
+        Ok(Located { host, port, secure })
     }
 
     pub(crate) fn open(

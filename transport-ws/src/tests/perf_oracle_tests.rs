@@ -366,16 +366,15 @@ fn the_request_url_and_authority_are_the_formatted_text() {
             old_authority_host(&host),
             spelled.map(|p| format!(":{p}")).unwrap_or_default()
         );
-        assert_eq!(request_url(target).unwrap(), old_url, "{target}");
+        let mut wire = Vec::new();
+        request_url(target, &mut wire).unwrap();
+        assert_eq!(String::from_utf8(wire).unwrap(), old_url, "{target}");
         let located = WsFramer::default().locate(target).unwrap();
-        assert_eq!(
-            located.authority,
-            format!("{}:{port}", old_authority_host(&host)),
-            "{target}"
-        );
+        assert_eq!(located.host, host, "{target}");
+        assert_eq!(located.port, port, "{target}");
     }
     for target in ["http://svc.test/", "ws://user:pw@svc.test/", "ws//svc"] {
-        assert!(request_url(target).is_err(), "{target}");
+        assert!(request_url(target, &mut Vec::new()).is_err(), "{target}");
     }
 }
 
@@ -384,7 +383,14 @@ fn the_request_url_and_authority_are_the_formatted_text() {
 fn which_fields_ride_the_upgrade_is_unchanged() {
     fn old(name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
-        !HANDSHAKE_FIELDS.contains(&lower.as_str())
+        ![
+            "host",
+            "connection",
+            "upgrade",
+            "content-length",
+            "transfer-encoding",
+        ]
+        .contains(&lower.as_str())
             && (lower == SUBPROTOCOL || !lower.starts_with("sec-websocket-"))
     }
     for name in [

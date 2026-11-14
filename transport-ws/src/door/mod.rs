@@ -8,6 +8,7 @@
 mod policy;
 
 use std::collections::VecDeque;
+use std::io::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use foldhash::HashMap;
@@ -641,7 +642,11 @@ type OwedSlot = Arc<Mutex<Owed>>;
 /// THE INSTANCE: the framer and what each framing owes.
 pub struct Ws {
     framer: WsFramer,
-    owed: Mutex<TokenMap<OwedSlot>>,
+    owed: Mutex<HashMap<u64, OwedSlot>>,
+    /// Opening-field vectors kept (wiped) between dials, so a dial's `begin` reuses their buffers.
+    fields: FieldPool,
+    /// The framings a `cancel` snapshots, kept between cancels.
+    cancel_scratch: Mutex<Vec<(u64, OwedSlot)>>,
 }
 
 impl Ws {
@@ -1313,10 +1318,8 @@ op!(
         } else { None };
         // Only a dial's request carries its opening fields, and a target that is no ws URL is
         // refused for that first (by the open below), whatever the fields.
-        // `split_ws_url(target).is_ok()`: the scheme, a URL that parses, and no userinfo (refused
-        // above).
-        if parsed.is_some_and(|u| u.is_ok()) && crate::transport::ws_scheme(target).is_some() {
-            if crate::transport::asks_extension(&fields.0) {
+        if matches!(side, Side::Dial) && crate::transport::split_ws_url(target).is_ok() {
+            if crate::transport::asks_extension(fields.fields()) {
                 o.error(BEGIN_EXTENSION);
                 return Outcome::Failed;
             }

@@ -286,28 +286,28 @@ pub(super) fn ingest(
             {
                 return Ok(invalid_opening());
             }
-            return Ok(Progress::Waiting);
-        };
-        if admission
-            .head_end
-            .is_some_and(|length| length > OPENING_MAX)
-        {
-            return Ok(invalid_opening());
-        }
-        let parsed = match Request::try_parse(opening) {
-            Ok(parsed) => parsed,
-            Err(_) => return Ok(invalid_opening()),
-        };
-        let Some((head_len, request)) = parsed else {
-            return Ok(invalid_opening());
-        };
-        if head_len > OPENING_MAX || !crate::transport::valid_opening_fields(&request) {
-            return Ok(invalid_opening());
-        }
-        match crate::transport::opening_refusal(&request, &mut admission.joined) {
-            Some(false) => return Ok(invalid_opening()),
-            Some(true) => return Ok(upgrade_required()),
-            None => {}
+            #[cfg(test)]
+            crate::counts::bump(&crate::counts::OPENING_PARSES);
+            let parsed = match Request::try_parse(opening) {
+                Ok(parsed) => parsed,
+                Err(_) => return Ok(invalid_opening()),
+            };
+            let Some((head_len, request)) = parsed else {
+                return Ok(invalid_opening());
+            };
+            if head_len > OPENING_MAX || !crate::transport::valid_opening_fields(&request) {
+                return Ok(invalid_opening());
+            }
+            let response = match crate::transport::opening_response(&request) {
+                Ok(response) => response,
+                Err(false) => return Ok(invalid_opening()),
+                Err(true) => return Ok(upgrade_required()),
+            };
+            admission.checked = Some(Box::new(Checked {
+                head_len,
+                request,
+                response,
+            }));
         }
         admission.ticket = Some(ticket);
         #[expect(
@@ -502,10 +502,14 @@ impl SafeSlot for Cancel {
                         false
                     }
                 };
-                if hit {
-                    inst.queues().remove(&token);
-                    inst.framer.forget(token);
-                    cancelled += 1;
+                if let Some(admission) = &mut owed.policy {
+                    if admission.ticket == Some(input.ticket) && !admission.admitted() {
+                        admission.loans.cancel(input.ticket);
+                        admission.failed = true;
+                        admission.checked = None;
+                        admission.opening.zeroize();
+                        cancelled.push(token);
+                    }
                 }
             }
         }

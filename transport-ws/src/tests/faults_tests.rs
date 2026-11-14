@@ -158,14 +158,18 @@ fn opening(target: &str) -> String {
 fn an_ipv6_literal_target_locates_bracketed() {
     let f = WsFramer::new(0);
     let at = f.locate("ws://[::1]:8080/x").expect("a ws URL locates");
-    assert_eq!(at.authority, "[::1]:8080");
+    assert_eq!((at.host.as_str(), at.port), ("::1", 8080));
     let at = f
         .locate("wss://[2001:db8::1]/x")
         .expect("a wss URL locates");
-    assert_eq!(at.authority, "[2001:db8::1]:443");
+    assert_eq!((at.host.as_str(), at.port), ("2001:db8::1", 443));
     assert!(at.secure);
     let at = f.locate("ws://svc.test/x").expect("a name locates");
-    assert_eq!(at.authority, "svc.test:80", "a name is never bracketed");
+    assert_eq!(
+        (at.host.as_str(), at.port),
+        ("svc.test", 80),
+        "a name is never bracketed"
+    );
 }
 
 /// An IPv6 literal target opens a dial with the expected request and Host field.
