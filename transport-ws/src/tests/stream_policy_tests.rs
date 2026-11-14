@@ -887,3 +887,40 @@ fn an_admitted_upgrade_is_parsed_checked_and_answered_once() {
         "(parses, field checks, accept keys) of one admitted opening"
     );
 }
+
+/// SINGLE-PATH SP-P13: the session opens over the admission's read of the opening, and judges the
+/// bytes behind the head as the library's request parser did. Bytes past the head in the read that
+/// completes it are junk after the request: 400, after the host admitted the opening.
+#[test]
+fn an_admitted_opening_with_junk_behind_its_head_is_a_bad_request() {
+    let host = Host::new();
+    let mut wire = UPGRADE.to_vec();
+    wire.extend_from_slice(&masked(b"early"));
+    let answer = admit(&host, &wire, &policy(4, 44));
+    assert_eq!(answer.outcome, Outcome::Ready);
+    assert!(
+        answer.wire.starts_with(b"HTTP/1.1 400"),
+        "{:?}",
+        String::from_utf8_lossy(&answer.wire)
+    );
+    assert!(answer.pieces.iter().all(|(piece, _)| piece != b"early"));
+}
+
+/// SINGLE-PATH SP-P13: bytes behind a head that ends exactly where the library's request parser's
+/// read ends were never read with the head: they are the session's first frame.
+#[test]
+fn an_admitted_opening_ending_on_a_read_boundary_opens_with_the_bytes_behind_it() {
+    let host = Host::new();
+    let base = &UPGRADE[..UPGRADE.len() - 2];
+    let pad = 4096 - base.len() - b"X-Pad: \r\n\r\n".len();
+    let mut wire = base.to_vec();
+    wire.extend_from_slice(b"X-Pad: ");
+    wire.extend(std::iter::repeat_n(b'p', pad));
+    wire.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(wire.len(), 4096);
+    wire.extend_from_slice(&masked(b"early"));
+    let answer = admit(&host, &wire, &policy(4, 44));
+    assert_eq!(answer.outcome, Outcome::Ready);
+    assert!(answer.wire.starts_with(b"HTTP/1.1 101"));
+    assert_eq!(answer.pieces[0].0, b"early");
+}

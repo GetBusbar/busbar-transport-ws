@@ -12,7 +12,7 @@ use busbar_contract::abi::sdk::services::{HeadViewArgs, RefusalCopy, Services};
 use busbar_contract::abi::transport::guest_policy::Policy;
 use busbar_contract::abi::transport::route::RouteView;
 use tungstenite::handshake::machine::TryParse;
-use tungstenite::handshake::server::Request;
+use tungstenite::handshake::server::{Request, Response};
 use zeroize::Zeroizing;
 
 pub(super) struct Admission {
@@ -26,11 +26,23 @@ pub(super) struct Admission {
     ticket: Option<Ticket>,
     scheme: u8,
     failed: bool,
+    /// The complete opening, read and judged acceptable once; kept while the admission waits on
+    /// its policy (the opening takes no more bytes once a ticket owns it), handed into the framer
+    /// once admitted.
+    checked: Option<Box<Checked>>,
+}
+
+/// An opening read once, before admission: how long its head is, the head, and the library's 101
+/// answer to it ([`crate::transport::opening_response`]).
+struct Checked {
+    head_len: usize,
+    request: Request,
+    response: Response,
 }
 
 enum Progress {
     Waiting,
-    Admitted,
+    Admitted(Box<Checked>),
     Refused(RefusalCopy),
 }
 
@@ -70,6 +82,7 @@ impl Admission {
             ticket: None,
             scheme,
             failed: false,
+            checked: None,
         }
     }
 
@@ -241,34 +254,41 @@ pub(super) fn ingest(
             admission.append(input.bytes());
         }
 
-        let Some(opening) = admission.complete_opening() else {
-            if input.end != 0 || admission.opening.len() > OPENING_MAX {
+        if admission.checked.is_none() {
+            let Some(opening) = admission.complete_opening() else {
+                if input.end != 0 || admission.opening.len() > OPENING_MAX {
+                    return Ok(invalid_opening());
+                }
+                return Ok(Progress::Waiting);
+            };
+            if admission
+                .head_end
+                .is_some_and(|length| length > OPENING_MAX)
+            {
                 return Ok(invalid_opening());
             }
-            return Ok(Progress::Waiting);
-        };
-        if admission
-            .head_end
-            .is_some_and(|length| length > OPENING_MAX)
-        {
-            return Ok(invalid_opening());
-        }
-        #[cfg(test)]
-        crate::counts::bump(&crate::counts::OPENING_PARSES);
-        let parsed = match Request::try_parse(opening) {
-            Ok(parsed) => parsed,
-            Err(_) => return Ok(invalid_opening()),
-        };
-        let Some((head_len, request)) = parsed else {
-            return Ok(invalid_opening());
-        };
-        if head_len > OPENING_MAX || !crate::transport::valid_opening_fields(&request) {
-            return Ok(invalid_opening());
-        }
-        match crate::transport::opening_refusal(&request) {
-            Some(false) => return Ok(invalid_opening()),
-            Some(true) => return Ok(upgrade_required()),
-            None => {}
+            #[cfg(test)]
+            crate::counts::bump(&crate::counts::OPENING_PARSES);
+            let parsed = match Request::try_parse(opening) {
+                Ok(parsed) => parsed,
+                Err(_) => return Ok(invalid_opening()),
+            };
+            let Some((head_len, request)) = parsed else {
+                return Ok(invalid_opening());
+            };
+            if head_len > OPENING_MAX || !crate::transport::valid_opening_fields(&request) {
+                return Ok(invalid_opening());
+            }
+            let response = match crate::transport::opening_response(&request) {
+                Ok(response) => response,
+                Err(false) => return Ok(invalid_opening()),
+                Err(true) => return Ok(upgrade_required()),
+            };
+            admission.checked = Some(Box::new(Checked {
+                head_len,
+                request,
+                response,
+            }));
         }
         admission.ticket = Some(ticket);
         let selected = admission
@@ -289,14 +309,22 @@ pub(super) fn ingest(
             .host()
             .and_then(|host| host.services())
             .ok_or_else(|| Refusal::failed("ingest: the host unit services are absent"))?;
-        let refused = admission.hand_in(&request, &services, ticket, input.framing)?;
+        let checked = admission
+            .checked
+            .take()
+            .expect("an opening is checked before its admission");
+        let refused = admission.hand_in(&checked.request, &services, ticket, input.framing)?;
         admission.ticket = None;
-        Ok(refused.map_or(Progress::Admitted, Progress::Refused))
+        Ok(match refused {
+            Some(refusal) => Progress::Refused(refusal),
+            None => Progress::Admitted(checked),
+        })
     })();
     match answer {
         Ok(Progress::Waiting) => Some(Outcome::Ready),
         Ok(Progress::Refused(refusal)) => {
             admission.failed = true;
+            admission.checked = None;
             admission.opening.zeroize();
             inst.framer.forget(input.framing);
             let wire = match refusal_wire(refusal) {
@@ -315,16 +343,21 @@ pub(super) fn ingest(
             fill(&mut owed, input.field(|x| &x.sink), out);
             Some(Outcome::Ready)
         }
-        Ok(Progress::Admitted) => {
+        Ok(Progress::Admitted(checked)) => {
             let bytes = std::mem::take(&mut admission.opening);
             let mut collect = Collect {
                 owed: &mut owed,
                 now: time(&input.field(|x| &x.sink)),
                 opening: false,
             };
-            let result =
-                inst.framer
-                    .ingest_head(input.framing, &bytes, input.end != 0, &mut collect);
+            let result = inst.framer.ingest_admitted(
+                input.framing,
+                &bytes,
+                checked.head_len,
+                &checked.response,
+                input.end != 0,
+                &mut collect,
+            );
             match result {
                 Ok(_) => {
                     end_failed(&inst.framer, input.framing, collect.owed, false);
@@ -339,6 +372,7 @@ pub(super) fn ingest(
         }
         Err(error) => {
             admission.failed = true;
+            admission.checked = None;
             if let Some(ticket) = admission.ticket.take() {
                 admission.loans.cancel(ticket);
             }
@@ -420,6 +454,7 @@ impl SafeSlot for Cancel {
                     if admission.ticket == Some(input.ticket) && !admission.admitted() {
                         admission.loans.cancel(input.ticket);
                         admission.failed = true;
+                        admission.checked = None;
                         admission.opening.zeroize();
                         cancelled.push(token);
                     }

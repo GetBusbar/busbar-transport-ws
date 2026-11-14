@@ -18,11 +18,13 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::error::ProtocolError;
 use tungstenite::handshake::client::{ClientHandshake, Response as UpgradeResponse};
 use tungstenite::handshake::machine::{HandshakeMachine, RoundResult, StageResult};
-use tungstenite::handshake::server::{NoCallback, Request as UpgradeRequest, ServerHandshake};
+use tungstenite::handshake::server::{
+    NoCallback, Request as UpgradeRequest, Response as AcceptResponse, ServerHandshake,
+};
 use tungstenite::handshake::{HandshakeError, MidHandshake};
 use tungstenite::http::{HeaderMap, HeaderName, HeaderValue};
 use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes, WebSocket};
 use zeroize::Zeroize;
 
@@ -808,22 +810,44 @@ pub(crate) fn valid_opening_fields(request: &UpgradeRequest) -> bool {
         && b"AQgw".contains(&key[21])
 }
 
-/// The refusal the accept path would give an opening after admission: `None` when acceptable,
-/// `Some(true)` for the 426 (unsupported version), `Some(false)` for any other 400. It runs the
-/// same checks the legacy path does: repeated Connection fields joined, then the library's.
-pub(crate) fn opening_refusal(request: &UpgradeRequest) -> Option<bool> {
+/// The library's answer to an opening, judged before admission: its 101 when acceptable, else
+/// `Err(true)` for the 426 (unsupported version), `Err(false)` for any other 400. It runs the same
+/// checks the legacy path does: repeated Connection fields joined, then the library's. The 101 is
+/// the one the admitted session opens with ([`WsFramer::ingest_admitted`]); its accept key is
+/// derived here only.
+pub(crate) fn opening_response(request: &UpgradeRequest) -> Result<AcceptResponse, bool> {
     #[cfg(test)]
     crate::counts::bump(&crate::counts::ACCEPT_KEYS);
-    let mut copy = request.clone();
-    if let Some(joined) = joined_values(request.headers(), "connection") {
-        let joined = HeaderValue::from_bytes(&joined).ok()?;
-        copy.headers_mut().insert("connection", joined);
-    }
-    match tungstenite::handshake::server::create_response(&copy) {
-        Ok(_) => None,
-        Err(WsError::Protocol(ProtocolError::MissingSecWebSocketVersionHeader)) => Some(true),
-        Err(_) => Some(false),
-    }
+    let answered = match joined_values(request.headers(), "connection") {
+        Some(joined) => {
+            let joined = HeaderValue::from_bytes(&joined).map_err(|_| false)?;
+            let mut copy = request.clone();
+            copy.headers_mut().insert("connection", joined);
+            tungstenite::handshake::server::create_response(&copy)
+        }
+        None => tungstenite::handshake::server::create_response(request),
+    };
+    answered.map_err(|error| {
+        matches!(
+            error,
+            WsError::Protocol(ProtocolError::MissingSecWebSocketVersionHeader)
+        )
+    })
+}
+
+/// How many bytes the library's request parser reads from its pipe at a time (tungstenite's
+/// handshake read chunk, `READ_BUFFER_CHUNK_SIZE`, private to the library): it parses after each
+/// read, so the head ends in the read that completes it.
+const REQUEST_READ: usize = 4096;
+
+/// The protocol machine's configuration under the message ceiling `max` (`0` = none: the
+/// library's defaults).
+fn config_for(max: usize) -> Option<WebSocketConfig> {
+    (max > 0).then(|| {
+        WebSocketConfig::default()
+            .max_message_size(Some(max))
+            .max_frame_size(Some(max))
+    })
 }
 
 /// Answer a malformed accepted upgrade with the same refusal as the server handshake machine.
@@ -1078,12 +1102,7 @@ impl WsFramer {
     }
 
     fn config(&self) -> Option<WebSocketConfig> {
-        let max = self.max();
-        (max > 0).then(|| {
-            WebSocketConfig::default()
-                .max_message_size(Some(max))
-                .max_frame_size(Some(max))
-        })
+        config_for(self.max())
     }
 
     /// [`WsFramer::open`], a dialled connection's upgrade request carrying `fields` (the
@@ -1882,6 +1901,80 @@ impl WsFramer {
                 Ok(reason)
             }
 
+            Err(e) => {
+                drop(held);
+                self.map().remove(&state);
+                Err(e)
+            }
+        }
+    }
+
+    /// [`WsFramer::ingest`] of an accepted framing's whole `opening` once the door admitted it
+    /// (`crate::door::policy`): the admission read its head (the first `head_len` bytes) and
+    /// answered it (`response`, the library's own 101, [`opening_response`]), so the session opens
+    /// over that answer and the head is not read or answered again. The bytes the library's
+    /// request parser would have read with the head are judged as it judges them: past the head,
+    /// in the read that completes it, they are junk after the request and refuse the upgrade; any
+    /// later ones are the session's first frames. A framing in any other phase takes the usual
+    /// path.
+    pub(crate) fn ingest_admitted(
+        &self,
+        state: u64,
+        opening: &[u8],
+        head_len: usize,
+        response: &AcceptResponse,
+        end: bool,
+        out: &mut dyn FramerOut,
+    ) -> Result<(), TransportError> {
+        let conn = self.conn(state)?;
+        let mut held = Self::enter(&conn)?;
+        let phase = held.take().ok_or(TransportError::Closed)?;
+        let (mut mid, max) = match phase {
+            Phase::Accepting {
+                mid,
+                request: Some(_),
+                max,
+            } => (mid, max),
+            other => {
+                *held = Some(other);
+                drop(held);
+                return self.ingest(state, opening, end, out);
+            }
+        };
+        let read = opening
+            .len()
+            .min(head_len.div_ceil(REQUEST_READ) * REQUEST_READ);
+        let answered = if read > head_len {
+            refused_upgrade(WsError::Protocol(ProtocolError::JunkAfterRequest), out)
+        } else {
+            let mut pipe = std::mem::take(mid.get_mut().get_mut());
+            match tungstenite::handshake::server::write_response(&mut pipe, response) {
+                Ok(()) => {
+                    pipe.ended = end;
+                    pipe.inbound.extend(&opening[read..]);
+                    let mut scan = TextScan {
+                        masked: true,
+                        ..TextScan::default()
+                    };
+                    let (front, back) = pipe.inbound.as_slices();
+                    scan.feed(front);
+                    scan.feed(back);
+                    pipe.scan = Some(scan);
+                    let ws = WebSocket::from_raw_socket(pipe, Role::Server, config_for(max));
+                    Self::drive(Phase::open(ws, Vec::new(), max), out)
+                }
+                Err(_) => Err(TransportError::HandshakeFailed),
+            }
+        };
+        match answered {
+            Ok((mut phase, ended, _)) => {
+                drain(&mut phase, out);
+                if ended {
+                    out.end();
+                }
+                *held = Some(phase);
+                Ok(())
+            }
             Err(e) => {
                 drop(held);
                 self.map().remove(&state);
