@@ -1056,6 +1056,7 @@ fn a_framed_head_with_no_stated_class_reaches_the_piece_with_no_class() {
         owed: &mut owed,
         now: HostTime::default(),
         opening: false,
+        direct: None,
     };
     collect.frame(Framed {
         status_code: Some(200),
