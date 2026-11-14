@@ -557,7 +557,7 @@ fn the_dialled_heads_order_is_pinned() {
         .position(|n| *n == "authorization")
         .expect("authorization");
     assert_eq!(rest.get(auth_at + 1), Some(&"authorization"), "{request}");
-    rest.sort_unstable();
+    rest.sort();
     assert_eq!(
         rest,
         ["authorization", "authorization", "x-plane"],
