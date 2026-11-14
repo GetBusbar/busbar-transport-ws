@@ -26,6 +26,10 @@ pub mod linked {
     pub const SESSION: bool = crate::meta::SESSION;
 }
 
+/// Test-only occurrence counters: how many times a per-upgrade derivation ran, per test thread.
+#[cfg(test)]
+mod counts;
+
 #[cfg(test)]
 #[path = "tests/framer_tests.rs"]
 mod framer_tests;

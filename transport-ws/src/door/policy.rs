@@ -253,6 +253,8 @@ pub(super) fn ingest(
         {
             return Ok(invalid_opening());
         }
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::OPENING_PARSES);
         let parsed = match Request::try_parse(opening) {
             Ok(parsed) => parsed,
             Err(_) => return Ok(invalid_opening()),

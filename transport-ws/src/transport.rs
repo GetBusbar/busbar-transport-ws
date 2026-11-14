@@ -784,6 +784,8 @@ fn normalized_request(request: &UpgradeRequest, seen: &[u8]) -> Option<Vec<u8>> 
 
 /// Validate required opening fields that the protocol library only checks for presence.
 pub(crate) fn valid_opening_fields(request: &UpgradeRequest) -> bool {
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::OPENING_FIELD_CHECKS);
     let mut hosts = request.headers().get_all("host").iter();
     let Some(host) = hosts.next() else {
         return false;
@@ -810,6 +812,8 @@ pub(crate) fn valid_opening_fields(request: &UpgradeRequest) -> bool {
 /// `Some(true)` for the 426 (unsupported version), `Some(false)` for any other 400. It runs the
 /// same checks the legacy path does: repeated Connection fields joined, then the library's.
 pub(crate) fn opening_refusal(request: &UpgradeRequest) -> Option<bool> {
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::ACCEPT_KEYS);
     let mut copy = request.clone();
     if let Some(joined) = joined_values(request.headers(), "connection") {
         let joined = HeaderValue::from_bytes(&joined).ok()?;
@@ -1440,6 +1444,8 @@ impl WsFramer {
                 let mut unread = VecDeque::new();
                 if let Some(mut parser) = request.take() {
                     loop {
+                        #[cfg(test)]
+                        crate::counts::bump(&crate::counts::OPENING_PARSES);
                         match parser.single_round::<UpgradeRequest>() {
                             Ok(RoundResult::Incomplete(next)) => parser = next,
                             Ok(RoundResult::WouldBlock(next)) => {
@@ -1488,6 +1494,10 @@ impl WsFramer {
                         }
                     }
                 }
+                #[cfg(test)]
+                crate::counts::bump(&crate::counts::OPENING_PARSES);
+                #[cfg(test)]
+                crate::counts::bump(&crate::counts::ACCEPT_KEYS);
                 match mid.handshake() {
                     Ok(mut ws) => {
                         let pipe = ws.get_mut();

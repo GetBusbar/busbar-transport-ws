@@ -844,3 +844,46 @@ fn a_message_emitted_before_the_upgrade_is_admitted_is_refused_and_writes_nothin
     assert_eq!(sent.outcome, Outcome::Ready);
     assert_eq!(sent.wire, b"\x82\x04late");
 }
+
+/// SINGLE-PATH SP-P13: an admitted upgrade's opening is parsed, field-checked and answered (its
+/// `Sec-WebSocket-Accept` derived) once, by the admission, across the call that waits for the
+/// policy and the one that admits it. The framer opens the session over what the admission read:
+/// the 101 is the library's own answer, byte for byte, and the session reads its first message.
+#[test]
+fn an_admitted_upgrade_is_parsed_checked_and_answered_once() {
+    use crate::counts::{get, ACCEPT_KEYS, OPENING_FIELD_CHECKS, OPENING_PARSES};
+    use tungstenite::handshake::machine::TryParse as _;
+    let (_, request) = tungstenite::handshake::server::Request::try_parse(UPGRADE)
+        .expect("the fixture parses")
+        .expect("the fixture is a whole head");
+    let mut want = Vec::new();
+    tungstenite::handshake::server::write_response(
+        &mut want,
+        &tungstenite::handshake::server::create_response(&request)
+            .expect("the fixture is accepted"),
+    )
+    .expect("the answer writes");
+    let host = Host::new();
+    let mut lend = Lend::roomy();
+    let before = (
+        get(&OPENING_PARSES),
+        get(&OPENING_FIELD_CHECKS),
+        get(&ACCEPT_KEYS),
+    );
+    let (waiting, _) = host.ingest(UPGRADE, &[], ticket(2), &mut lend);
+    assert!(waiting.wire.is_empty());
+    let (admitted, _) = host.ingest(UPGRADE, &policy(4, 44), ticket(2), &mut lend);
+    assert_eq!(admitted.outcome, Outcome::Ready);
+    assert_eq!(admitted.wire, want, "the library's own 101");
+    let (first, _) = host.ingest(&masked(b"first"), &[], ticket(3), &mut lend);
+    assert_eq!(first.pieces[0].0, b"first");
+    assert_eq!(
+        (
+            get(&OPENING_PARSES) - before.0,
+            get(&OPENING_FIELD_CHECKS) - before.1,
+            get(&ACCEPT_KEYS) - before.2,
+        ),
+        (1, 1, 1),
+        "(parses, field checks, accept keys) of one admitted opening"
+    );
+}
