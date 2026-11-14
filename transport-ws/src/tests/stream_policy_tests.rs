@@ -376,7 +376,6 @@ fn cancelling_a_direct_upgrade_opening_retires_its_buffer_and_framing() {
     let ops = unsafe { &*(*door).ops().cast::<Ops>() };
     // SAFETY: the live instance owns this outstanding ticket and the ABI frames stay lent.
     // Older contract snapshots declared this pointer safe; the current ABI requires unsafe.
-    #[allow(unused_unsafe)]
     let outcome = unsafe {
         (ops.head.cancel.unwrap())(
             host.instance,
@@ -725,7 +724,6 @@ fn cancel(instance: *mut c_void, ticket: Ticket) -> (Outcome, u32) {
     // SAFETY: this linked door owns its static transport table.
     let ops = unsafe { &*(*door).ops().cast::<Ops>() };
     // SAFETY: the live instance owns the ticket and the ABI frames stay lent.
-    #[allow(unused_unsafe)]
     let outcome = unsafe {
         (ops.head.cancel.unwrap())(
             instance,

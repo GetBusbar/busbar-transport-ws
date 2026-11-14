@@ -13,7 +13,7 @@ use busbar_contract::abi::transport::fields::{hop_by_hop, LINE_END, SEPARATOR};
 use busbar_contract::ids::StreamId;
 use busbar_contract::transport::wire::{CloseReason, TransportError, WireStatusClass};
 
-use crate::frame::{Framed, FramerOut, Located, Side};
+use crate::frame::{Framed, FramerOut, Located, Side, TokenMap};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::error::ProtocolError;
 use tungstenite::handshake::client::{ClientHandshake, Response as UpgradeResponse};
@@ -64,6 +64,7 @@ pub(crate) struct Pipe {
 /// opcode, a fragment out of order, a fragmented or oversized control frame) is the library's to
 /// fail with 1002 as it completes, so the scan switches off at its header and never judges it.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 struct TextScan {
     /// The peer's frames are masked: it is the client (RFC 6455 section 5.3).
     masked: bool,
@@ -93,62 +94,107 @@ struct TextScan {
     off: bool,
 }
 
+/// The size of a frame header whose second byte is `second` (RFC 6455 section 5.2): the first two
+/// bytes, the extended payload length (`126`: 2 bytes, `127`: 8), and the masking key if set.
+fn header_size(second: u8) -> usize {
+    let extended = match second & 0x7f {
+        126 => 2,
+        127 => 8,
+        _ => 0,
+    };
+    2 + extended + if second & 0x80 != 0 { 4 } else { 0 }
+}
+
+/// The bytes a text payload is judged in at once: unmasked into the stack, after the carried tail.
+const SCAN_CHUNK: usize = 512;
+
 impl TextScan {
-    fn feed(&mut self, mut bytes: &[u8]) {
-        use tungstenite::protocol::frame::coding::{Control, Data, OpCode};
-        use tungstenite::protocol::frame::FrameHeader;
+    /// Read `bytes`, the next the session ingests. A frame header is gathered whole (its size is
+    /// known from its first two bytes) and read here, as the protocol library's parser reads it,
+    /// without that parser's per-call trace records.
+    ///
+    /// `read_now`: the library reads every frame whose last byte is in `bytes` during this same
+    /// call (the bytes are in its pipe, and the session's drive follows). The rest of a text
+    /// message's LAST frame found here is then not judged: the library judges the whole message as
+    /// it completes, in this call, so judging it here could fail it no earlier (and a third pass
+    /// over its bytes buys nothing). A non-final fragment, or a last frame still incomplete, is
+    /// judged as it arrives.
+    fn feed(&mut self, mut bytes: &[u8], read_now: bool) {
         while !(self.bad || self.off) && !bytes.is_empty() {
             if self.left == 0 {
-                self.head[self.head_len] = bytes[0];
-                self.head_len += 1;
-                bytes = &bytes[1..];
-                match FrameHeader::parse(&mut std::io::Cursor::new(&self.head[..self.head_len])) {
-                    Ok(None) => continue,
-                    Ok(Some((header, len))) => {
-                        let breaks = header.rsv1
-                            || header.rsv2
-                            || header.rsv3
-                            || header.mask.is_some() != self.masked
-                            || match header.opcode {
-                                OpCode::Data(Data::Continue) => !self.in_message,
-                                OpCode::Data(Data::Text | Data::Binary) => self.in_message,
-                                OpCode::Control(Control::Ping | Control::Pong | Control::Close) => {
-                                    !header.is_final || len > 125
-                                }
-                                OpCode::Data(Data::Reserved(_)) | OpCode::Control(_) => true,
-                            };
-                        if breaks {
-                            self.off = true;
-                            continue;
-                        }
-                        if matches!(header.opcode, OpCode::Data(_)) {
-                            self.in_message = !header.is_final;
-                        }
-
-                        match header.opcode {
-                            OpCode::Data(Data::Text) => self.in_text = true,
-                            OpCode::Data(Data::Continue) => {}
-                            _ => {
-                                self.in_text =
-                                    self.in_text && !matches!(header.opcode, OpCode::Data(_))
-                            }
-                        }
-                        self.text = self.in_text && matches!(header.opcode, OpCode::Data(_));
-                        self.close = matches!(header.opcode, OpCode::Control(Control::Close));
-                        self.fin = header.is_final;
-                        self.left = len;
-                        self.mask = header.mask;
-                        self.at = 0;
-                        self.head_len = 0;
-                    }
-                    Err(_) => self.off = true,
+                let need = if self.head_len < 2 {
+                    2
+                } else {
+                    header_size(self.head[1])
+                };
+                let take = (need - self.head_len).min(bytes.len());
+                self.head[self.head_len..self.head_len + take].copy_from_slice(&bytes[..take]);
+                self.head_len += take;
+                bytes = &bytes[take..];
+                if self.head_len < 2 || self.head_len < header_size(self.head[1]) {
+                    continue;
                 }
+                let (first, second) = (self.head[0], self.head[1]);
+                let fin = first & 0x80 != 0;
+                let rsv = first & 0x70 != 0;
+                let opcode = first & 0x0f;
+                let masked = second & 0x80 != 0;
+                let (len, mask_at) = match second & 0x7f {
+                    126 => (
+                        u64::from(u16::from_be_bytes([self.head[2], self.head[3]])),
+                        4,
+                    ),
+                    127 => {
+                        let mut l = [0_u8; 8];
+                        l.copy_from_slice(&self.head[2..10]);
+                        (u64::from_be_bytes(l), 10)
+                    }
+                    l => (u64::from(l), 2),
+                };
+                // Opcodes: 0 continuation, 1 text, 2 binary, 8 close, 9 ping, 10 pong; any other
+                // is reserved, and breaks the protocol.
+                let breaks = rsv
+                    || masked != self.masked
+                    || match opcode {
+                        0 => !self.in_message,
+                        1 | 2 => self.in_message,
+                        8..=10 => !fin || len > 125,
+                        _ => true,
+                    };
+                if breaks {
+                    self.off = true;
+                    continue;
+                }
+                let data = opcode < 8;
+                if data {
+                    self.in_message = !fin;
+                }
+                match opcode {
+                    1 => self.in_text = true,
+                    0 => {}
+                    _ => self.in_text = self.in_text && !data,
+                }
+                self.text = self.in_text && data;
+                self.close = opcode == 8;
+                self.fin = fin;
+                self.left = len;
+                self.mask = masked.then(|| {
+                    let mut m = [0_u8; 4];
+                    m.copy_from_slice(&self.head[mask_at..mask_at + 4]);
+                    m
+                });
+                self.at = 0;
+                self.head_len = 0;
             } else {
                 let n = usize::try_from(self.left)
                     .unwrap_or(usize::MAX)
                     .min(bytes.len());
                 if self.text {
-                    self.read_text(&bytes[..n]);
+                    if read_now && self.fin && n as u64 == self.left {
+                        self.tail_len = 0;
+                    } else {
+                        self.read_text(&bytes[..n]);
+                    }
                 } else if self.close {
                     for &byte in bytes[..n].iter().take(2usize.saturating_sub(self.at)) {
                         self.close_code[self.at] =
@@ -175,29 +221,94 @@ impl TextScan {
         }
     }
 
-    /// Judge `payload` (masked as the frame is) after the incomplete tail, in stack-sized chunks.
-    fn read_text(&mut self, payload: &[u8]) {
-        for chunk in payload.chunks(64) {
-            let mut buf = [0u8; 67];
-            buf[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
-            let mut n = self.tail_len;
-            for (k, b) in chunk.iter().enumerate() {
-                buf[n] = self.mask.map_or(*b, |m| b ^ m[(self.at + k) % 4]);
-                n += 1;
+    /// Judge `bytes` (UTF-8 so far) after the incomplete tail: `false` at an invalid byte, else the
+    /// incomplete sequence ending them becomes the tail.
+    fn judge(&mut self, bytes: &[u8]) -> bool {
+        match std::str::from_utf8(bytes) {
+            Ok(_) => self.tail_len = 0,
+            Err(e) if e.error_len().is_none() => {
+                let at = e.valid_up_to();
+                self.tail_len = bytes.len() - at;
+                self.tail[..self.tail_len].copy_from_slice(&bytes[at..]);
             }
-            self.at += chunk.len();
-            match std::str::from_utf8(&buf[..n]) {
-                Ok(_) => self.tail_len = 0,
-                Err(e) if e.error_len().is_none() => {
-                    self.tail_len = n - e.valid_up_to();
-                    self.tail[..self.tail_len].copy_from_slice(&buf[e.valid_up_to()..n]);
-                }
-                Err(_) => {
-                    self.bad = true;
+            Err(_) => {
+                self.bad = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Judge `payload` (masked as the frame is) after the incomplete tail: an unmasked payload
+    /// with no tail in place; a masked one's ASCII run (eight bytes at a time, unmasked in a
+    /// register) skipped where no tail is carried; any other unmasked into stack-sized chunks.
+    fn read_text(&mut self, mut payload: &[u8]) {
+        let mut buf = [0u8; SCAN_CHUNK + 3];
+        while !payload.is_empty() {
+            if self.tail_len == 0 {
+                let Some(mask) = self.mask else {
+                    self.at += payload.len();
+                    self.judge(payload);
+                    return;
+                };
+                let ascii = ascii_run(payload, key_at(mask, self.at));
+                self.at += ascii;
+                payload = &payload[ascii..];
+                if payload.is_empty() {
                     return;
                 }
             }
+            let n = payload.len().min(SCAN_CHUNK);
+            let t = self.tail_len;
+            buf[..t].copy_from_slice(&self.tail[..t]);
+            match self.mask {
+                Some(mask) => unmask_into(&mut buf[t..t + n], &payload[..n], key_at(mask, self.at)),
+                None => buf[t..t + n].copy_from_slice(&payload[..n]),
+            }
+            self.at += n;
+            if !self.judge(&buf[..t + n]) {
+                return;
+            }
+            payload = &payload[n..];
         }
+    }
+}
+
+/// The masking key as it lines up with the payload byte at index `at` (RFC 6455 section 5.3).
+fn key_at(mask: [u8; 4], at: usize) -> [u8; 4] {
+    std::array::from_fn(|k| mask[(at + k) % 4])
+}
+
+/// The key, lined up at a payload byte, repeated over eight bytes.
+fn key8(key: [u8; 4]) -> u64 {
+    u64::from_ne_bytes([
+        key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
+    ])
+}
+
+/// How many leading bytes of `masked`, unmasked under `key` (lined up at its first byte), are
+/// ASCII, counted in whole eight-byte words (so the key stays lined up past them).
+fn ascii_run(masked: &[u8], key: [u8; 4]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let k = key8(key);
+    let (words, _) = masked.as_chunks::<8>();
+    words
+        .iter()
+        .position(|word| (u64::from_ne_bytes(*word) ^ k) & HIGH != 0)
+        .unwrap_or(words.len())
+        * 8
+}
+
+/// `dst` = `src` unmasked under `key` (lined up at its first byte), a word at a time.
+fn unmask_into(dst: &mut [u8], src: &[u8], key: [u8; 4]) {
+    let k = key8(key);
+    let (d, d_rest) = dst.as_chunks_mut::<8>();
+    let (s, s_rest) = src.as_chunks::<8>();
+    for (d, s) in d.iter_mut().zip(s) {
+        *d = (u64::from_ne_bytes(*s) ^ k).to_ne_bytes();
+    }
+    for (i, (d, s)) in d_rest.iter_mut().zip(s_rest).enumerate() {
+        *d = s ^ key[i & 3];
     }
 }
 
@@ -345,6 +456,14 @@ impl Phase {
     }
 }
 
+/// How much the protocol machine reads from its pipe at once, and the read buffer a session starts
+/// with. The library zero-fills this much of its buffer before every read, and a session keeps the
+/// buffer for its life, so its default (128 KiB) cost a 128 KiB memset per ingest and 128 KiB of
+/// resident memory per open session (4 KiB measured best: 64 KiB and 16 KiB were slower on small
+/// messages and no faster on large ones). A message larger than this is still read whole: the library
+/// reserves a frame's full length once its header is read.
+const READ_CHUNK: usize = 4 * 1024;
+
 /// The most whole messages a dial holds while its handshake has not completed.
 pub(crate) const MAX_HELD_MESSAGES: usize = 64;
 
@@ -353,7 +472,7 @@ pub(crate) struct WsFramer {
     /// Every framing state, each behind its own lock: the map's lock is held only to find,
     /// add or remove one, never across a framing's work, so connections run side by side
     /// and a panic in one fails that one alone.
-    states: Mutex<HashMap<u64, Conn>>,
+    states: Mutex<TokenMap<Conn>>,
     next: AtomicU64,
     /// The message ceiling a framing begun now takes (`0` = the library's default and no
     /// outbound ceiling); a refresh moves it ([`WsFramer::set_max`]), and every framing
@@ -426,9 +545,15 @@ const SUBPROTOCOL: &str = "sec-websocket-protocol";
 /// Whether a field rides between this hop and the layer above: an opening field onto the
 /// upgrade request, or an answer's field into the head handed up ([`head_block`]).
 fn rides_upgrade(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    !HANDSHAKE_FIELDS.contains(&lower.as_str())
-        && (lower == SUBPROTOCOL || !lower.starts_with("sec-websocket-"))
+    // ASCII case-insensitive throughout (as a lower-cased copy compared: no allocation).
+    !HANDSHAKE_FIELDS
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+        && (name.eq_ignore_ascii_case(SUBPROTOCOL)
+            || !name
+                .as_bytes()
+                .get(..14)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-websocket-")))
 }
 
 /// Whether every opening field that rides the upgrade request ([`rides_upgrade`]) can be
@@ -946,8 +1071,7 @@ fn drain(phase: &mut Phase, out: &mut dyn FramerOut) {
         if open && pipe.seeded {
             seeded::unmask(&mut pipe.outbound);
         }
-        out.send(&pipe.outbound);
-        pipe.outbound.clear();
+        out.send_buf(&mut pipe.outbound);
     }
 }
 
@@ -1054,7 +1178,7 @@ impl WsFramer {
     #[must_use]
     pub(crate) fn new(max_message_bytes: usize) -> Self {
         Self {
-            states: Mutex::new(HashMap::new()),
+            states: Mutex::new(TokenMap::default()),
             next: AtomicU64::new(1),
             max_message_bytes: AtomicUsize::new(max_message_bytes),
             #[cfg(feature = "test-seeded")]
@@ -1073,13 +1197,18 @@ impl WsFramer {
             .store(max_message_bytes, Ordering::Relaxed);
     }
 
-    fn config(&self) -> Option<WebSocketConfig> {
+    /// The protocol machine's configuration for a framing begun now, and the ceiling it carries
+    /// (read once). The read chunk is [`READ_CHUNK`]; with no ceiling (`0`) the library's own
+    /// message and frame limits stand.
+    fn config(&self) -> (WebSocketConfig, usize) {
         let max = self.max();
-        (max > 0).then(|| {
-            WebSocketConfig::default()
-                .max_message_size(Some(max))
-                .max_frame_size(Some(max))
-        })
+        let config = WebSocketConfig::default().read_buffer_size(READ_CHUNK);
+        let config = if max > 0 {
+            config.max_message_size(Some(max)).max_frame_size(Some(max))
+        } else {
+            config
+        };
+        (config, max)
     }
 
     /// [`WsFramer::open`], a dialled connection's upgrade request carrying `fields` (the
@@ -1164,7 +1293,7 @@ impl WsFramer {
     }
 
     /// The map of framing states.
-    fn map(&self) -> MutexGuard<'_, HashMap<u64, Conn>> {
+    fn map(&self) -> MutexGuard<'_, TokenMap<Conn>> {
         self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1214,12 +1343,8 @@ impl WsFramer {
     ) -> Result<Phase, TransportError> {
         let mut phase = match side {
             Side::Accept => {
-                let config = self.config();
-                let max = config
-                    .as_ref()
-                    .and_then(|c| c.max_message_size)
-                    .unwrap_or(0);
-                match tungstenite::accept_with_config(Pipe::default(), config) {
+                let (config, max) = self.config();
+                match tungstenite::accept_with_config(Pipe::default(), Some(config)) {
                     Err(HandshakeError::Interrupted(mid)) => Phase::Accepting {
                         mid,
                         request: Some(HandshakeMachine::start_read({
@@ -1280,15 +1405,10 @@ impl WsFramer {
                 .headers_mut()
                 .insert("sec-websocket-key", HeaderValue::from_static(seeded::KEY));
         }
-        let config = self.config();
-        let max = config
-            .as_ref()
-            .and_then(|c| c.max_message_size)
-            .unwrap_or(0);
+        let (config, max) = self.config();
         match tungstenite::client::client_with_config(
             request,
             {
-                #[allow(unused_mut)]
                 let mut pipe = Pipe::default();
                 #[cfg(feature = "test-seeded")]
                 {
@@ -1296,7 +1416,7 @@ impl WsFramer {
                 }
                 pipe
             },
-            config,
+            Some(config),
         ) {
             Err(HandshakeError::Interrupted(mid)) => Ok(Phase::Dialling {
                 mid,
@@ -1498,8 +1618,8 @@ impl WsFramer {
                             ..TextScan::default()
                         };
                         let (front, back) = pipe.inbound.as_slices();
-                        scan.feed(front);
-                        scan.feed(back);
+                        scan.feed(front, true);
+                        scan.feed(back, true);
                         pipe.scan = Some(scan);
                         Phase::open(ws, Vec::new(), max)
                     }
@@ -1551,7 +1671,7 @@ impl WsFramer {
                     let seen = shaken.as_ref().map_or(&[][..], |(seen, _)| seen.as_slice());
                     if let Some(at) = head_end(seen) {
                         let mut scan = TextScan::default();
-                        scan.feed(&seen[at..]);
+                        scan.feed(&seen[at..], true);
                         pipe.scan = Some(scan);
                     }
                     pipe.seen = Vec::new();
@@ -1728,50 +1848,81 @@ impl WsFramer {
     }
 }
 
-/// One `ws://`/`wss://` URL, read into `(secure, host, port, path)`.
-pub(crate) fn split_ws_url(url: &str) -> Result<(bool, String, u16, String), TransportError> {
+/// Whether `url` opens with the `wss://` (`Some(true)`) or `ws://` (`Some(false)`) scheme, in
+/// any case.
+pub(crate) fn ws_scheme(url: &str) -> Option<bool> {
     let scheme = |s: &str| {
         url.get(..s.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(s))
     };
-    let secure = if scheme("wss://") {
-        true
+    if scheme("wss://") {
+        Some(true)
     } else if scheme("ws://") {
-        false
+        Some(false)
     } else {
-        return Err(TransportError::AddressRefused);
-    };
+        None
+    }
+}
+
+/// One `ws://`/`wss://` URL, read once: whether it is secured, and its parts (a userinfo refused).
+fn ws_parts(url: &str) -> Result<(bool, busbar_contract::net::UrlParts), TransportError> {
+    let secure = ws_scheme(url).ok_or(TransportError::AddressRefused)?;
     let parts = busbar_contract::net::parse_url(url).map_err(|_| TransportError::AddressRefused)?;
     if parts.userinfo {
         return Err(TransportError::AddressRefused);
     }
+    Ok((secure, parts))
+}
+
+/// One `ws://`/`wss://` URL, read into `(secure, host, port, path)`.
+pub(crate) fn split_ws_url(url: &str) -> Result<(bool, String, u16, String), TransportError> {
+    let (secure, parts) = ws_parts(url)?;
     let port = parts.port.unwrap_or(if secure { 443 } else { 80 });
     Ok((secure, parts.host, port, parts.path))
 }
 
-/// A host as an authority spells it: an IPv6 literal in its brackets (RFC 3986 section 3.2.2).
-fn authority_host(host: &str) -> String {
+/// `host` as an authority spells it, onto `out`: an IPv6 literal in its brackets (RFC 3986
+/// section 3.2.2).
+fn push_authority_host(out: &mut String, host: &str) {
     if host.contains(':') {
-        format!("[{host}]")
+        out.push('[');
+        out.push_str(host);
+        out.push(']');
     } else {
-        host.to_owned()
+        out.push_str(host);
     }
+}
+
+/// `:port` onto `out`, without a formatter.
+fn push_port(out: &mut String, port: u16) {
+    let mut digits = [0_u8; 5];
+    let mut at = digits.len();
+    let mut n = port;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push(':');
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
 }
 
 /// The upgrade request's URL for a dial to `url`: its scheme, host (an IPv6 literal bracketed),
 /// port only where the target spelled one, and path, so the request's `Host` is the target's
 /// authority as written.
 fn request_url(url: &str) -> Result<String, TransportError> {
-    let (secure, host, _, path) = split_ws_url(url)?;
-    let port = busbar_contract::net::parse_url(url)
-        .map_err(|_| TransportError::AddressRefused)?
-        .port;
-    Ok(format!(
-        "{}://{}{}{path}",
-        if secure { "wss" } else { "ws" },
-        authority_host(&host),
-        port.map(|p| format!(":{p}")).unwrap_or_default()
-    ))
+    let (secure, parts) = ws_parts(url)?;
+    let mut out = String::with_capacity(6 + parts.host.len() + 2 + 6 + parts.path.len());
+    out.push_str(if secure { "wss://" } else { "ws://" });
+    push_authority_host(&mut out, &parts.host);
+    if let Some(port) = parts.port {
+        push_port(&mut out, port);
+    }
+    out.push_str(&parts.path);
+    Ok(out)
 }
 
 impl WsFramer {
@@ -1812,8 +1963,11 @@ impl WsFramer {
     /// be secured before they leave, and names the host its certificate is checked against.
     pub(crate) fn locate(&self, target: &str) -> Result<Located, TransportError> {
         let (secure, host, port, _path) = split_ws_url(target)?;
+        let mut authority = String::with_capacity(host.len() + 2 + 6);
+        push_authority_host(&mut authority, &host);
+        push_port(&mut authority, port);
         Ok(Located {
-            authority: format!("{}:{port}", authority_host(&host)),
+            authority,
             secure,
             server_name: secure.then_some(host),
         })
@@ -1856,7 +2010,7 @@ impl WsFramer {
         pipe.inbound.extend(bytes);
         pipe.ended |= end;
         if let Some(scan) = pipe.scan.as_mut().filter(|_| was_open) {
-            scan.feed(bytes);
+            scan.feed(bytes, true);
         }
 
         if dialling {
@@ -1925,3 +2079,7 @@ impl WsFramer {
 #[cfg(test)]
 #[path = "tests/transport_helpers.rs"]
 mod test_helpers;
+
+#[cfg(test)]
+#[path = "tests/perf_oracle_tests.rs"]
+mod perf_oracle_tests;
