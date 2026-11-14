@@ -11,16 +11,16 @@ use busbar_contract::abi::mechanism::ticket::{CompletionHandle, Ticket};
 use busbar_contract::abi::sdk::services::{HeadViewArgs, RefusalCopy, Services};
 use busbar_contract::abi::transport::guest_policy::{GuestLine, Policy};
 use busbar_contract::abi::transport::route::{field_holds, method_bit, path_matches, METHOD_ANY};
+use busbar_contract::secure::SecureVec;
 use std::io::Write as _;
 use tungstenite::handshake::machine::TryParse;
 use tungstenite::handshake::server::{Request, Response};
-use zeroize::Zeroizing;
 
 pub(super) struct Admission {
     loans: Loans,
     selected: Option<Arc<Policy>>,
     unit: UnitRef,
-    opening: Zeroizing<Vec<u8>>,
+    opening: SecureVec,
     head_end: Option<usize>,
     line_has_content: bool,
     has_request_line: bool,
@@ -99,7 +99,7 @@ impl Admission {
             loans,
             selected: None,
             unit: UnitRef::NONE,
-            opening: Zeroizing::new(Vec::new()),
+            opening: SecureVec::new(),
             head_end: None,
             line_has_content: false,
             has_request_line: false,
@@ -117,7 +117,7 @@ impl Admission {
     fn append(&mut self, bytes: &[u8]) {
         let offset = self.opening.len();
         // The SDK's one wiping growth path (LINT-RULES LR-117).
-        busbar_contract::secure::append(&mut self.opening, bytes);
+        self.opening.extend_from_slice(bytes);
         if self.head_end.is_none() {
             for (index, byte) in bytes.iter().enumerate() {
                 if *byte == b'\n' {
