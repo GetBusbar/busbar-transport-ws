@@ -1307,12 +1307,7 @@ op!(
             match Loans::from_initial(i.field(|x| &x.head.extensions).bytes()) {
                 Ok(loans) => loans.map(|loans| policy::Admission::new(loans, i.scheme)),
                 Err(error) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the refusal names the loan error; built only when a begin is refused"
-                    )]
-                    let text = format!("begin: {error}");
-                    return o.fail(Refusal::failed(text));
+                    return o.fail(Refusal::failed(crate::cold::begin_refusal(&error)));
                 }
             }
         } else { None };

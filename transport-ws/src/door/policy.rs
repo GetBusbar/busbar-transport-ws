@@ -320,7 +320,7 @@ pub(super) fn ingest(
                 out,
                 held.leases(),
             )
-            .map_err(|error| Refusal::failed(format!("ingest: {error}")))?;
+            .map_err(|error| Refusal::failed(crate::cold::ingest_refusal(&error)))?;
         let Some(selected) = selected else {
             return Ok(Progress::Waiting);
         };

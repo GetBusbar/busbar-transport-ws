@@ -5,9 +5,6 @@
 //! between `transport` (the RFC 6455 state machine) and `door` (the memory-ABI framer door, the
 //! one way this crate reaches the host).
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
-
 use busbar_contract::ids::StreamId;
 use busbar_contract::transport::wire::WireStatusClass;
 
@@ -104,30 +101,3 @@ pub(crate) trait FramerOut {
     /// The host's time at this call.
     fn now(&self) -> HostTime;
 }
-
-/// The hasher for maps keyed by a framing's token: tokens are this instance's own counter, never
-/// a peer's choice, so there is nothing to flood and SipHash's cost buys nothing. A multiply and a
-/// rotate spread a sequential token over both the bucket bits (low) and the tag bits (high) the
-/// table reads.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct TokenHasher(u64);
-
-/// An odd 64-bit multiplier (the golden ratio's), which spreads every input bit upward.
-const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
-
-impl Hasher for TokenHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(SPREAD);
-        }
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0 ^ n).wrapping_mul(SPREAD).rotate_left(26);
-    }
-}
-
-/// A map keyed by a framing's token ([`TokenHasher`]).
-pub(crate) type TokenMap<V> = HashMap<u64, V, BuildHasherDefault<TokenHasher>>;
