@@ -1288,7 +1288,6 @@ impl WsFramer {
         match tungstenite::client::client_with_config(
             request,
             {
-                #[allow(unused_mut)]
                 let mut pipe = Pipe::default();
                 #[cfg(feature = "test-seeded")]
                 {
