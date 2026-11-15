@@ -4,11 +4,10 @@
 //! of the real door (`busbar_plugin_test::Mutant`, SDK-SAFE-TEST-HOST 3.4) or a changed Statement,
 //! offered to the facade's host, which admits through the loader's real admission. Nothing is
 //! forged by hand.
-use super::{bind, cdylib, row};
+use super::cdylib;
 use busbar_contract::abi::mechanism::rendering::{self, RENDERING_MAGIC};
 use busbar_contract::abi::mechanism::KindCode;
 use busbar_contract::abi::transport::FramePiece;
-use busbar_plugin_loader::dispatch::{load_dropped, load_linked, Dispatcher, Kind};
 use busbar_plugin_test::{
     rendering_of, Auth, Export, Hook, Host, Image, LoadError, Mutant, Plane, Refused, Secret,
     StoreV4 as Store, Transport,
@@ -191,39 +190,52 @@ fn red_a_failing_ready_refuses_the_boot() {
     assert_eq!(Mutant::failed_readies() - before, 1, "one READY crossing");
 }
 
-/// The door, asked for as kind `K`, is refused as the transport it states, linked and dropped in.
-/// Kept on the loader's own rows: the facade's `Image::linked` takes the kind-checked row
-/// (`LinkedRow::of_kind`), which refuses `WrongKind` before admission is asked, where this case
-/// asserts admission's `ManifestKind` (boundary ask, handoff p-ws).
-fn wrong_kind<K: Kind>(want: KindCode) {
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    assert_eq!(
-        load_linked::<K>(&row(), bind(&d)).err(),
-        Some(LoadError::ManifestKind {
-            stated: KindCode::Transport,
-            want
-        })
-    );
-    assert_eq!(
-        load_dropped::<K>(&cdylib(), &row().statement, bind(&d)).err(),
-        Some(LoadError::ManifestKind {
-            stated: KindCode::Transport,
-            want
-        })
-    );
+/// The door, asked for as kind `$k`, is refused as the transport it states, linked and dropped in.
+/// The facade's `Image::linked` is kind-checked (`WrongKind` before admission is asked), so the
+/// linked half is the door's unchanged mutant stating the door's own Statement (`mutant_as`,
+/// admitted as a linked row with no kind pre-check) and the dropped half the cdylib stating it
+/// (`cdylib_stated`); both run admission's manifest facts check first, as `load_linked` and
+/// `load_dropped` did. A macro, not a generic fn: the kind bound `Host::open` takes is the
+/// loader's own trait, which the facade does not name.
+macro_rules! wrong_kind {
+    ($k:ty, $want:expr) => {{
+        let h = host();
+        let want = $want;
+        assert_eq!(
+            h.open(
+                Image::<$k>::mutant_as(Mutant::of(door), door),
+                "the-instance",
+                b"{}"
+            )
+            .err(),
+            Some(Refused::Load(LoadError::ManifestKind {
+                stated: KindCode::Transport,
+                want
+            }))
+        );
+        assert_eq!(
+            h.open(
+                Image::<$k>::cdylib_stated(&cdylib(), &stated()),
+                "the-instance",
+                b"{}"
+            )
+            .err(),
+            Some(Refused::Load(LoadError::ManifestKind {
+                stated: KindCode::Transport,
+                want
+            }))
+        );
+    }};
 }
 
 #[test]
 fn red_a_door_asked_for_as_another_kind_is_refused() {
-    wrong_kind::<Auth>(KindCode::Auth);
-    wrong_kind::<Export>(KindCode::Export);
-    wrong_kind::<Hook>(KindCode::Hook);
-    wrong_kind::<Plane>(KindCode::Plane);
-    wrong_kind::<Secret>(KindCode::Secret);
-    wrong_kind::<Store>(KindCode::Store);
+    wrong_kind!(Auth, KindCode::Auth);
+    wrong_kind!(Export, KindCode::Export);
+    wrong_kind!(Hook, KindCode::Hook);
+    wrong_kind!(Plane, KindCode::Plane);
+    wrong_kind!(Secret, KindCode::Secret);
+    wrong_kind!(Store, KindCode::Store);
 }
 
 #[test]

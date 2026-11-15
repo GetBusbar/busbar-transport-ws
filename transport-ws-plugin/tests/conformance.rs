@@ -6,11 +6,11 @@
 //! loader's ONE door validation and driven through the ONE dispatcher's crossing, give the same
 //! Statement and the same answers. The exchange and the negative cases run on the plugin test
 //! facade's host (SDK-SAFE-TEST-HOST 3.1-3.4). The published Statement transcript
-//! (`support/framer.rs`) still holds the loader's own `Plugin`: it crosses lifecycle slots and an
-//! unopened and a closed instance, counts crossings and reads the dropped image's door address,
-//! none of which the facade serves yet (handoff p-ws).
+//! (`support/framer_raw.rs`) still holds the loader's own `Plugin`: it crosses lifecycle slots and
+//! an unopened and a closed instance, counts crossings and reads the dropped image's door address,
+//! none of which the facade serves yet (core asks P-WS 2 items 3-5).
 
-use std::sync::Arc;
+use std::path::PathBuf;
 
 use busbar_contract::abi::host::service::SCHEME_PLAIN;
 use busbar_contract::abi::mechanism::call::Outcome;
@@ -20,11 +20,9 @@ use busbar_contract::abi::transport::{
     slot, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, IngestIn, CLOSE_NORMAL,
     PIECE_END, PIECE_END_OF_FRAME, SIDE_ACCEPT, SIDE_DIAL, YIELD_ENDED, YIELD_MORE,
 };
-use busbar_plugin_loader::dispatch::{
-    load_dropped, load_linked, Bind, ConnTable, DispatchConfig, Dispatcher, LinkedRow, NoSink,
-};
 use busbar_plugin_test::{
-    rendering_of, Buf, Called, Hook, Host, Image, LoadError, Loans, Opened, Transport,
+    rendering_of, Buf, Called, Hook, Host, Image, LoadError, Loans, Mutant, Opened, Refused,
+    Transport,
 };
 use busbar_transport_ws_plugin::linked;
 
@@ -34,21 +32,47 @@ mod interim;
 /// This product's library, as the facade's host looks it up.
 const LIB: &str = "busbar_transport_ws_plugin";
 
-/// This product's freshly built cdylib. A missing artifact is a hard failure.
-fn cdylib() -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("the test binary has a path");
-    let profile = exe
-        .parent()
-        .and_then(|d| d.parent())
-        .expect("target/<profile>");
-    let file = busbar_plugin_loader::plugin_library_filename("busbar_transport_ws_plugin");
-    let path = match std::env::var_os("BUSBAR_PLUGIN_CDYLIB") {
-        Some(path) => {
-            let path = std::path::PathBuf::from(path);
-            assert!(path.is_absolute(), "BUSBAR_PLUGIN_CDYLIB must be absolute");
+/// This product's freshly built cdylib, found as the facade's host finds it (`Image::cdylib`),
+/// first hit wins: `BUSBAR_PLUGIN_CDYLIB_<LIB>`, then `BUSBAR_PLUGIN_CDYLIB` when it names this
+/// library's file, then `<profile>/<file>`, then `<profile>/examples/<file>`. The file is the
+/// platform's dynamic-library name of `LIB`. A named path must be absolute, and a missing
+/// artifact is a hard failure.
+fn cdylib() -> PathBuf {
+    let file = format!(
+        "{}{LIB}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let var = format!(
+        "BUSBAR_PLUGIN_CDYLIB_{}",
+        LIB.to_ascii_uppercase().replace('-', "_")
+    );
+    let named = std::env::var_os(&var)
+        .map(|p| (var, PathBuf::from(p)))
+        .or_else(|| {
+            std::env::var_os("BUSBAR_PLUGIN_CDYLIB")
+                .map(PathBuf::from)
+                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(&file)))
+                .map(|p| (String::from("BUSBAR_PLUGIN_CDYLIB"), p))
+        });
+    let path = match named {
+        Some((var, path)) => {
+            assert!(path.is_absolute(), "{var} must be absolute");
             path
         }
-        None => profile.join(file),
+        None => {
+            let exe = std::env::current_exe().expect("the test binary has a path");
+            let profile = exe
+                .parent()
+                .and_then(|d| d.parent())
+                .expect("target/<profile>");
+            let direct = profile.join(&file);
+            if direct.is_file() {
+                direct
+            } else {
+                profile.join("examples").join(&file)
+            }
+        }
     };
     assert!(
         path.is_file(),
@@ -56,22 +80,6 @@ fn cdylib() -> std::path::PathBuf {
         path.display()
     );
     path
-}
-
-/// The row a compiled-in build holds for this door (the Statement transcript's).
-fn row() -> LinkedRow {
-    LinkedRow::of(linked::door).expect("the door states itself")
-}
-
-/// The Statement transcript's bind.
-fn bind(d: &busbar_plugin_loader::dispatch::Dispatcher) -> Bind {
-    Bind {
-        instance: Arc::from("the-instance"),
-        max_inflight_cap: 64,
-        sink: Arc::new(NoSink),
-        dispatcher: d.adopter(),
-        conns: ConnTable::NoNeeds,
-    }
 }
 
 /// A host the exchange runs on, its dispatcher core's own.
@@ -292,33 +300,45 @@ fn the_linked_and_the_dropped_in_door_are_one_framer() {
     }
 }
 
-/// Kept on the loader's own rows: the facade's `Image::linked` takes the kind-checked row
-/// (`LinkedRow::of_kind`), which refuses `WrongKind` before admission is asked, where this case
-/// asserts admission's `ManifestKind` (boundary ask, handoff p-ws).
+/// The door asked for as a hook, linked and dropped in, is refused by admission's `ManifestKind`.
+/// The facade's `Image::linked` is kind-checked (`WrongKind` before admission is asked), so the
+/// linked half is the door's unchanged mutant stating the door's own Statement (`mutant_as`,
+/// admitted as a linked row with no kind pre-check) and the dropped half the cdylib stating it
+/// (`cdylib_stated`); both run admission's manifest facts check first, as `load_linked` and
+/// `load_dropped` did.
 #[test]
 fn the_door_asked_for_as_another_kind_is_refused_both_ways() {
-    let d = Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
+    let h = host();
+    let statement = rendering_of(linked::door).expect("the door states itself");
     let want = (KindCode::Transport, KindCode::Hook);
-    match load_linked::<Hook>(&row(), bind(&d)) {
-        Err(LoadError::ManifestKind {
+    match h.open(
+        Image::<Hook>::mutant_as(Mutant::of(linked::door), linked::door),
+        "the-instance",
+        b"{}",
+    ) {
+        Err(Refused::Load(LoadError::ManifestKind {
             stated,
             want: asked,
-        }) => assert_eq!((stated, asked), want),
+        })) => assert_eq!((stated, asked), want),
         other => panic!("the linked door loaded as a hook: {:?}", other.err()),
     }
-    match load_dropped::<Hook>(&cdylib(), &row().statement, bind(&d)) {
-        Err(LoadError::ManifestKind {
+    match h.open(
+        Image::<Hook>::cdylib_stated(&cdylib(), &statement),
+        "the-instance",
+        b"{}",
+    ) {
+        Err(Refused::Load(LoadError::ManifestKind {
             stated,
             want: asked,
-        }) => assert_eq!((stated, asked), want),
+        })) => assert_eq!((stated, asked), want),
         other => panic!("the dropped-in door loaded as a hook: {:?}", other.err()),
     }
 }
 
 #[path = "support/framer.rs"]
 mod framer;
+/// The one case still on the loader's own `Plugin` (core asks P-WS 2 items 3-5).
+#[path = "support/framer_raw.rs"]
+mod framer_raw;
 #[path = "support/negative.rs"]
 mod negative;
