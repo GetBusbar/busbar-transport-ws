@@ -4,51 +4,24 @@
 //! THE `ws` DOOR AGAINST RFC 6455, AS AUTOBAHN|TESTSUITE GRADES IT: the accepted end of the door,
 //! driven over the transport kind's table exactly as the connector drives it, with a far end that
 //! writes raw client frames (masked, chopped, broken on purpose) and reads the raw frames the door
-//! answers.
+//! answers. The door is opened through the plugin test facade's host (core's real admission and
+//! dispatcher, SDK-SAFE-TEST-HOST 3.1-3.4), every op a dispatcher crossing, with no `unsafe`; the
+//! one lifecycle case (`validate`) is in `door_raw.rs`.
 
-use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
-
-use busbar_contract::abi::mechanism::call::{AbiStr, InHead, Op, OutHead, Outcome};
-use busbar_contract::abi::mechanism::lifecycle::{slot as life, OpenIn, OpenOut};
+use busbar_contract::abi::mechanism::call::Outcome;
 use busbar_contract::abi::transport::check::check_framer;
 use busbar_contract::abi::transport::{
-    slot, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, IngestIn, Ops,
+    slot, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, FramerYield, IngestIn,
     CLOSE_CAPACITY_EXHAUSTED, CLOSE_DRAIN, CLOSE_NORMAL, CLOSE_PEER_CLOSED, CLOSE_POISONED,
     CLOSE_REVOKED, CLOSE_TIMEOUT, CLOSE_TRANSPORT_FAILED, EMIT_TEXT, PIECE_END, PIECE_END_OF_FRAME,
     PIECE_STREAM_FAILED, PIECE_TEXT, SIDE_ACCEPT, YIELD_ENDED, YIELD_MORE,
 };
+use busbar_plugin_test::{zeroed, Buf, Called, Image, Loans, Opened, Transport};
 
 /// A message's kind as this harness names it: what its pieces state (`PIECE_TEXT` or nothing) and
 /// what an `emit` asks for (`EMIT_TEXT` or nothing).
 const UTF8: u8 = 1;
 const OCTETS: u8 = 2;
-
-fn z<T>() -> T {
-    // SAFETY: plain C data; all-zero is valid.
-    unsafe { zeroed() }
-}
-
-fn call<I, O>(op: Option<Op>, inst: *mut c_void, i: &mut I, o: &mut O, index: u32) -> Outcome {
-    // SAFETY: `I`/`O` lead with their heads.
-    unsafe {
-        let ih = std::ptr::from_mut(i).cast::<InHead>();
-        (*ih).size = size_of::<I>() as u32;
-        (*ih).op = index;
-        (*std::ptr::from_mut(o).cast::<OutHead>()).size = size_of::<O>() as u32;
-    }
-    // SAFETY: this private harness pairs each slot with its matching ABI input/output types
-    // and a live instance (or null for validate/open). Their heads are initialized above; all
-    // referenced settings, sinks and payload buffers remain valid and borrowed through the call.
-    unsafe {
-        (op.expect("every slot is filled"))(
-            inst,
-            std::ptr::from_ref(i).cast(),
-            std::ptr::from_mut(o).cast(),
-        )
-        .outcome()
-    }
-}
 
 /// What one op answered: the bytes for the far side, the frames for the layer above (each with
 /// the kind its first piece stated), whether the stream ended (its `PIECE_END` piece),
@@ -63,17 +36,45 @@ struct Said {
     ended: bool,
 }
 
-/// The host: the linked door's table, an opened instance, and its buffers.
-struct Host {
-    ops: &'static Ops,
-    inst: *mut c_void,
+/// The keys to one crossing's sink buffers.
+struct Keys {
+    wire: Buf<u8>,
+    frame: Buf<u8>,
+    pieces: Buf<FramePiece>,
+}
+
+/// One framer op's answer, copied out of the crossing: its outcome, its `out`'s yield and framing,
+/// and what its sink's buffers hold up to the lengths the yield states.
+struct Answered {
+    outcome: Outcome,
+    yielded: FramerYield,
+    framing: u64,
     wire: Vec<u8>,
     frame: Vec<u8>,
     pieces: Vec<FramePiece>,
+}
+
+impl Answered {
+    /// The `out` the kind's check reads: its yield and framing (its head is the host's).
+    fn out(&self) -> FramerOut {
+        let mut out: FramerOut = zeroed();
+        out.yielded = self.yielded;
+        out.framing = self.framing;
+        out
+    }
+}
+
+/// The host: the linked door, opened on the facade's host, and the message it is assembling.
+struct Host {
+    // Dropped first (CLOSE runs), then the host that bound it.
+    t: Opened<Transport>,
+    _core: busbar_plugin_test::Host,
     open: Option<(Vec<u8>, u8)>,
 }
 
 const CAP: usize = 64 * 1024;
+/// The pieces the host's sink holds.
+const PIECES: usize = 64;
 
 impl Host {
     fn new() -> Self {
@@ -82,66 +83,70 @@ impl Host {
 
     /// An instance opened with `settings` (JSON; empty = the host handed none).
     fn with_settings(settings: &[u8]) -> Self {
-        let d = busbar_transport_ws::door();
-        // SAFETY: the door's `'static` table.
-        let ops: &'static Ops = unsafe { &*(*d).ops().cast::<Ops>() };
-        let mut i: OpenIn = z();
-        i.settings = busbar_contract::abi::mechanism::call::Blob {
-            ptr: settings.as_ptr(),
-            len: settings.len(),
-            fmt: busbar_contract::abi::mechanism::call::BLOB_JSON,
-            flags: 0,
-        };
-        let mut o: OpenOut = z();
-        let r = call(
-            ops.head.open,
-            std::ptr::null_mut(),
-            &mut i,
-            &mut o,
-            life::OPEN,
-        );
-        assert_eq!(r, Outcome::Ready);
+        let core = busbar_plugin_test::Host::new(busbar_contract::services::test_caller_binding());
+        let t = core
+            .open(
+                Image::<Transport>::linked(busbar_transport_ws::door),
+                "ws-rfc6455",
+                settings,
+            )
+            .unwrap_or_else(|e| panic!("the door opens: {e:?}"));
         Self {
-            ops,
-            inst: o.instance,
-            wire: vec![0; CAP],
-            frame: vec![0; CAP],
-            pieces: vec![z(); 64],
+            t,
+            _core: core,
             open: None,
         }
     }
 
-    fn sink(&mut self) -> FramerSink {
-        FramerSink {
-            wire: self.wire.as_mut_ptr(),
-            wire_cap: CAP,
-            frame: self.frame.as_mut_ptr(),
-            frame_cap: CAP,
-            pieces: self.pieces.as_mut_ptr(),
-            pieces_cap: self.pieces.len(),
-            now_monotonic_ns: 3_000_000_000,
-            now_unix_ns: 1_790_000_000_000_000_000,
-            heads: std::ptr::null_mut(),
-            heads_cap: 0,
+    /// Lends the host's sink to one crossing.
+    fn lend(s: &mut Loans<FramerSink>) -> Keys {
+        let keys = Keys {
+            wire: s.wire(CAP),
+            frame: s.frame(CAP),
+            pieces: s.pieces(PIECES),
+        };
+        s.now_monotonic_ns(3_000_000_000)
+            .now_unix_ns(1_790_000_000_000_000_000);
+        keys
+    }
+
+    /// One crossing's answer, copied out. A framer never answers SHORT.
+    fn answered<In>(called: Called<'_, In, FramerOut>, keys: &Keys) -> Answered {
+        let a = match called {
+            Called::Ready(a) => a,
+            Called::Pending(p) => {
+                p.leak_loans();
+                panic!("a framer answered SHORT");
+            }
+        };
+        let y = a.get(|o| o.yielded);
+        let wire = a.read(&keys.wire);
+        let frame = a.read(&keys.frame);
+        let pieces = a.read(&keys.pieces);
+        Answered {
+            outcome: a.outcome(),
+            yielded: y,
+            framing: a.get(|o| o.framing),
+            wire: wire[..(y.wire_len as usize).min(wire.len())].to_vec(),
+            frame: frame[..(y.frame_len as usize).min(frame.len())].to_vec(),
+            pieces: pieces[..(y.pieces_len as usize).min(pieces.len())].to_vec(),
         }
     }
 
     /// Take one answer into `said`; `true` = call again.
-    fn take(&mut self, o: &FramerOut, said: &mut Said) -> bool {
-        let n = o.yielded.pieces_len as usize;
+    fn take(&mut self, o: &Answered, said: &mut Said) -> bool {
         check_framer(
             Outcome::Ready,
-            o,
-            &self.pieces[..n],
+            &o.out(),
+            &o.pieces,
             CAP as u64,
             CAP as u64,
-            self.pieces.len() as u64,
+            PIECES as u64,
         )
         .expect("the answer passes the kind's check");
-        said.wire
-            .extend_from_slice(&self.wire[..o.yielded.wire_len as usize]);
-        for p in &self.pieces[..n] {
-            let b = &self.frame[p.offset as usize..(p.offset + p.len) as usize];
+        said.wire.extend_from_slice(&o.wire);
+        for p in &o.pieces {
+            let b = &o.frame[p.offset as usize..(p.offset + p.len) as usize];
             let kind = if p.flags & PIECE_TEXT != 0 {
                 UTF8
             } else {
@@ -170,16 +175,15 @@ impl Host {
     }
 
     fn accept(&mut self) -> u64 {
-        let mut i: BeginIn = z();
-        i.side = SIDE_ACCEPT;
-        i.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-        i.target = AbiStr {
-            ptr: [].as_ptr(),
-            len: 0,
-        };
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.begin, self.inst, &mut i, &mut o, slot::BEGIN);
+        let mut i = Loans::<BeginIn>::new();
+        let mut keys = None;
+        i.side(SIDE_ACCEPT)
+            .scheme(busbar_contract::abi::host::service::SCHEME_PLAIN)
+            .target(b"")
+            .sink(|s| keys = Some(Self::lend(s)));
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::BEGIN }>(i), &keys);
+        let r = o.outcome;
         assert_eq!(r, Outcome::Ready);
         let framing = o.framing;
         let said = self.ingest(framing, UPGRADE);
@@ -190,26 +194,30 @@ impl Host {
         framing
     }
 
+    /// One `ingest` on `framing`, `bytes` lent (`None`: the re-call, none lent): the answer.
+    fn ingest_call(&mut self, framing: u64, bytes: Option<&[u8]>) -> Answered {
+        let mut i = Loans::<IngestIn>::new();
+        let mut keys = None;
+        i.framing(framing).sink(|s| keys = Some(Self::lend(s)));
+        if let Some(bytes) = bytes {
+            i.bytes(bytes);
+        }
+        let keys = keys.expect("the sink was built");
+        Self::answered(self.t.call::<{ slot::INGEST }>(i), &keys)
+    }
+
     /// `ingest` `bytes`, then the re-calls; answers the outcome of the first call too.
     fn ingest_answer(&mut self, framing: u64, bytes: &[u8]) -> (Outcome, Said) {
         let mut said = Said::default();
-        let mut i: IngestIn = z();
-        i.framing = framing;
-        i.bytes = bytes.as_ptr();
-        i.len = bytes.len();
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST);
+        let o = self.ingest_call(framing, Some(bytes));
+        let r = o.outcome;
         if r != Outcome::Ready {
             return (r, said);
         }
         let mut more = self.take(&o, &mut said);
         while more {
-            let mut i: IngestIn = z();
-            i.framing = framing;
-            i.sink = self.sink();
-            let mut o: FramerOut = z();
-            let r = call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST);
+            let o = self.ingest_call(framing, None);
+            let r = o.outcome;
             assert_eq!(r, Outcome::Ready);
             more = self.take(&o, &mut said);
         }
@@ -222,31 +230,32 @@ impl Host {
         said
     }
 
+    /// One `emit` on `framing`: `first` = (the message's bytes, its `EmitIn::flags`), lent as one
+    /// whole message; `None` = the re-call, nothing lent. The answer.
+    fn emit_call(&mut self, framing: u64, first: Option<(&[u8], u32)>) -> Answered {
+        let mut i = Loans::<EmitIn>::new();
+        let mut keys = None;
+        i.framing(framing).sink(|s| keys = Some(Self::lend(s)));
+        if let Some((bytes, flags)) = first {
+            i.end_of_frame(1).flags(flags).bytes(bytes);
+        }
+        let keys = keys.expect("the sink was built");
+        Self::answered(self.t.call::<{ slot::EMIT }>(i), &keys)
+    }
+
     /// `emit` one whole message of `kind` (`UTF8` = `EMIT_TEXT`); answers the outcome and what it said.
     fn emit(&mut self, framing: u64, kind: u8, bytes: &[u8]) -> (Outcome, Said) {
         let mut said = Said::default();
-        let mut i: EmitIn = z();
-        i.framing = framing;
-        i.bytes = bytes.as_ptr();
-        i.len = bytes.len();
-        i.end_of_frame = 1;
-        i.flags = if kind == UTF8 { EMIT_TEXT } else { 0 };
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.emit, self.inst, &mut i, &mut o, slot::EMIT);
+        let flags = if kind == UTF8 { EMIT_TEXT } else { 0 };
+        let o = self.emit_call(framing, Some((bytes, flags)));
+        let r = o.outcome;
         if r != Outcome::Ready {
             return (r, said);
         }
         let mut more = self.take(&o, &mut said);
         while more {
-            let mut i: EmitIn = z();
-            i.framing = framing;
-            i.sink = self.sink();
-            let mut o: FramerOut = z();
-            assert_eq!(
-                call(self.ops.emit, self.inst, &mut i, &mut o, slot::EMIT),
-                Outcome::Ready
-            );
+            let o = self.emit_call(framing, None);
+            assert_eq!(o.outcome, Outcome::Ready);
             more = self.take(&o, &mut said);
         }
         (r, said)
@@ -254,23 +263,17 @@ impl Host {
 
     fn finish(&mut self, framing: u64, reason: u32) -> Said {
         let mut said = Said::default();
-        let mut i: FinishIn = z();
-        i.framing = framing;
-        i.reason = reason;
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.finish, self.inst, &mut i, &mut o, slot::FINISH);
+        let mut i = Loans::<FinishIn>::new();
+        let mut keys = None;
+        i.framing(framing)
+            .reason(reason)
+            .sink(|s| keys = Some(Self::lend(s)));
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::FINISH }>(i), &keys);
+        let r = o.outcome;
         assert_eq!(r, Outcome::Ready);
         self.take(&o, &mut said);
         said
-    }
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        let mut i: InHead = z();
-        let mut o: OutHead = z();
-        call(self.ops.head.close, self.inst, &mut i, &mut o, life::CLOSE);
     }
 }
 
@@ -886,41 +889,4 @@ fn fragmented_messages_share_the_settings_ceiling() {
     assert!(over_limit.stream_end && over_limit.ended && over_limit.failed);
     let closed = h.finish(f, CLOSE_NORMAL);
     assert_eq!(close_code(&server_frames(&closed.wire)), Some(1009));
-}
-
-/// `validate` refuses a ceiling that is not a count.
-#[test]
-fn validate_refuses_a_non_numeric_ceiling() {
-    use busbar_contract::abi::mechanism::call::Blob;
-    use busbar_contract::abi::mechanism::lifecycle::ValidateIn;
-    let d = busbar_transport_ws::door();
-    // SAFETY: the door's `'static` table.
-    let ops: &'static Ops = unsafe { &*(*d).ops().cast::<Ops>() };
-    for (settings, want) in [
-        (
-            &br#"{"limits.request_body_max_bytes": "lots"}"#[..],
-            Outcome::Failed,
-        ),
-        (
-            &br#"{"limits.request_body_max_bytes": 64}"#[..],
-            Outcome::Ready,
-        ),
-    ] {
-        let mut i: ValidateIn = z();
-        i.settings = Blob {
-            ptr: settings.as_ptr(),
-            len: settings.len(),
-            fmt: busbar_contract::abi::mechanism::call::BLOB_JSON,
-            flags: 0,
-        };
-        let mut o: OutHead = z();
-        let r = call(
-            ops.head.validate,
-            std::ptr::null_mut(),
-            &mut i,
-            &mut o,
-            life::VALIDATE,
-        );
-        assert_eq!(r, want, "{}", String::from_utf8_lossy(settings));
-    }
 }
