@@ -29,6 +29,17 @@ fn named_binary(var: &str) -> PathBuf {
         .unwrap_or_else(|e| panic!("{var} does not name a binary ({e})"))
 }
 
+/// This plugin's library file name on the host platform (a plain cdylib named after the crate).
+fn library_filename() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libbusbar_transport_ws_plugin.dylib"
+    } else if cfg!(windows) {
+        "busbar_transport_ws_plugin.dll"
+    } else {
+        "libbusbar_transport_ws_plugin.so"
+    }
+}
+
 fn cdylib() -> PathBuf {
     let path = match std::env::var_os("BUSBAR_PLUGIN_CDYLIB") {
         Some(path) => PathBuf::from(path),
@@ -37,9 +48,7 @@ fn cdylib() -> PathBuf {
             .parent()
             .and_then(Path::parent)
             .expect("Cargo profile directory")
-            .join(busbar_plugin_loader::plugin_library_filename(
-                "busbar_transport_ws_plugin",
-            )),
+            .join(library_filename()),
     };
     assert!(
         path.is_absolute() && path.is_file(),
@@ -171,5 +180,57 @@ fn core_refuses_a_tampered_archive() {
     assert!(
         !row.iter().any(|c| c == "ready"),
         "core must refuse an archive whose bytes were changed after packing: {row:?}\n{said}"
+    );
+}
+
+/// The SHA-256 of the library inside the packed archive, read by the system `tar` (the member that
+/// is this plugin's library file).
+fn packed_library_sha256(archive: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let listing = Command::new("tar")
+        .arg("-tzf")
+        .arg(archive)
+        .output()
+        .expect("run tar -tzf");
+    assert!(listing.status.success(), "list the packed archive");
+    let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
+    let member = listing
+        .lines()
+        .find(|name| {
+            [".so", ".dylib", ".dll"]
+                .iter()
+                .any(|ext| name.ends_with(ext))
+        })
+        .unwrap_or_else(|| panic!("the archive holds one library: {listing}"))
+        .to_owned();
+    let bytes = Command::new("tar")
+        .arg("-xzOf")
+        .arg(archive)
+        .arg(&member)
+        .output()
+        .expect("run tar -xzOf");
+    assert!(bytes.status.success(), "extract {member} from the archive");
+    Sha256::digest(&bytes.stdout)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The library core admits is the one that was built for the suite: the packed archive's library
+/// hashes to what CI recorded when it built that library, before any later build could overwrite
+/// it (SDK-SAFE-TEST-HOST 10.4 item 1). A file is never compared with itself: the recorded hash
+/// comes from the environment.
+#[test]
+fn the_packed_library_is_the_one_built_for_the_suite() {
+    let recorded = std::env::var("BUSBAR_PLUGIN_CDYLIB_SHA256").unwrap_or_else(|_| {
+        panic!("BUSBAR_PLUGIN_CDYLIB_SHA256 is unset: plugin CI records it when it builds the suite library")
+    });
+    let work = scratch();
+    let plugins = work.0.join("plugins");
+    let archive = pack(&plugins);
+    assert_eq!(
+        packed_library_sha256(&archive),
+        recorded.trim(),
+        "the packed library is not the library built for the suite"
     );
 }

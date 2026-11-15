@@ -24,18 +24,21 @@ busbar-contract = { workspace = true }
 base64 = { workspace = true }
 tungstenite = { workspace = true, features = ["handshake"] }
 serde_json = { workspace = true }
-# The conformance test loads the linked door and dlopens the built cdylib over the REAL loader:
-# dev-only, never in the shipped artifact. Same pinned rev, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-# The connector library crate (framing types) at the core pin: a library, never core's binary.
-busbar-core-connector = { git = "https://github.com/GetBusbar/busbar", rev = "2175380ebda2f1bfd766e8690257e99bed2772e3" }
-tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
-tracing-subscriber = { workspace = true }
-# The published suite's scripted dial reads fixed bytes: the logic crate's test-only seed (a fixed
-# handshake key, all-zero masks). Cargo (resolver 2) unifies it onto every test build of the
-# workspace, the cdylib `cargo test` builds included; a shipped (non-test) build never has it. The
-# logic crate's framer tests build an unseeded framer (`WsFramer::unseeded`) for the shipped path.
+sha2 = { workspace = true }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the safe host and the stream target. A test crosses
+# core's real dispatcher through it with no unsafe and no sibling edge. Dev-only, never shipped.
+busbar-plugin-test = { workspace = true, features = ["target"] }
+# THE TEST SEED (`test-seeded`): a fixed handshake key and an all-zero mask on a DIALLED end's
+# frames, so the published suite's scripted dial reads the same bytes every run. It is listed in
+# `[workspace.metadata.busbar] test-only-features`, so the suite library core admits is built
+# without it. It touches only the dial path (`WsFramer::dial` and `Pipe::seeded`, set nowhere
+# else), never an accepted connection's bytes: the linked image Autobahn is served carries it and
+# serves the same accept-side wire as the cdylib. Cargo (resolver 2) unifies it onto this
+# workspace's test builds; a shipped build never has it.
 busbar-transport-ws = { path = "../transport-ws", features = ["test-seeded"] }
+# Core's dispatcher, reached directly only by the published Statement suite (`tests/conformance.rs`
+# and its support modules) until its raw-ABI cases move onto the facade's host (handoff p-ws).
+busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 
 busbar-contract = { workspace = true, features = ["test-seal"] }
 [lints]
@@ -44,12 +47,13 @@ workspace = true
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_WS_CDYLIB"]
 
-# The Autobahn|Testsuite subject and its strict reference peer: TEST-ONLY hosts (examples, never
-# shipped). They frame the test's own sockets through this repo's ws door; no plane, no plugin.
+# The Autobahn|Testsuite subject: this repo's own ws door, linked and as its cdylib, served by the
+# facade's stream target. TEST-ONLY (an example, never shipped). `--mutant` is its negative-control leg.
 [[example]]
-name = "ws_conformance_subject"
-path = "examples/ws_conformance_subject/main.rs"
+name = "ws_target"
+path = "examples/ws_target.rs"
 
+# The strict reference peer: a std-only echo server sharing nothing with the framer. TEST-ONLY.
 [[example]]
 name = "ws_conformance_reference"
 path = "examples/ws_conformance_reference/main.rs"

@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Busbar Inc and contributors
 #
-# WebSocket conformance harness driver: Autobahn|Testsuite against busbar's ws door, framed by the
-# connector's own listener (the ws-conformance-subject), following the same control-always + subject-armed-or-red shape as
-# the other protocol suites.
+# WebSocket conformance harness driver: Autobahn|Testsuite against busbar's ws door, served by the plugin
+# test facade's stream target (examples/ws_target: the door linked and as the cdylib core admits, each image on
+# its own loopback listener), following the same control-always + subject-armed-or-red shape as the other
+# protocol suites, plus the target's own negative control (--mutant).
 #
 # LIVE PROTOCOL EVALUATION IS CI-ONLY. `--selftest` checks synthetic parser fixtures and builds the subject;
 # it needs Node, Cargo and BUSBAR_CHECKOUT.
@@ -13,12 +14,14 @@
 #
 # MODES
 #   --selftest            check parser fixtures and build the subject (no live protocol evaluation)
-#   --subject-arm          build the ws-conformance-subject bin and report whether it is ARMED
+#   --subject-arm          build the ws_target example and report whether it is ARMED
 #   --control               run Autobahn against the known peer: ws-conformance-reference, a strict
 #                           RFC 6455 echo server on the Rust standard library alone, independent of
 #                           busbar's framer (native candidate namespace)
 #   --negative-control      run Autobahn against the deliberately broken echo server (native candidate namespace); MUST be RED
-#   --subject                run Autobahn against the busbar ws-conformance-subject (native candidate namespace); ARMED OR RED
+#   --subject                run Autobahn against ws_target, both images at once, one Autobahn process each; ARMED OR RED
+#   --mutant                 run Autobahn against ws_target --images linked --mutant (one wire byte of the first EMIT
+#                           flipped); the suite MUST report failures, or the target proves nothing
 #
 # SCOPE: busbar's ws transport does not negotiate RFC 7692 permessage-deflate, so Autobahn scores
 # every case in groups 12/13 (its permessage-deflate module) `UNIMPLEMENTED` against a peer that
@@ -38,7 +41,20 @@ FIXTURES="$ROOT/fixtures"
 REPORTS_DIR="${WS_REPORTS_DIR:-${CONFORMANCE_OUT:-${TMPDIR:-/tmp}/ws-conformance}/reports}"
 
 mode="${1:---selftest}"
-pid=""; log=""; cfg=""; subject_dir=""; scratch_dir=""
+pid=""; log=""; subject_dir=""; scratch_dir=""; tpid=""; tdir=""
+stop_target() {
+  # Closing the target's stdin ends its run: it judges what it served and exits (0 served, 1 not served).
+  target_rc=0
+  if [ -n "$tpid" ]; then
+    exec 9>&-
+    wait "$tpid" 2>/dev/null || target_rc=$?
+    tpid=""
+    if [ -n "$tdir" ] && [ -f "$tdir/out" ]; then
+      echo "== $mode target log ==" >&2
+      cat "$tdir/out" "$tdir/err" >&2 || true
+    fi
+  fi
+}
 stop_peer() {
   if [ -n "$pid" ]; then
     kill "$pid" 2>/dev/null || true
@@ -49,12 +65,13 @@ stop_peer() {
 cleanup() {
   local status=$?
   stop_peer
+  stop_target
+  [ -z "$tdir" ] || rm -rf "$tdir"
   if [ -n "$log" ] && [ -f "$log" ]; then
     echo "== $mode peer log ==" >&2
     cat "$log" >&2 || true
     rm -f "$log"
   fi
-  [ -z "$cfg" ] || rm -f "$cfg"
   [ -z "$subject_dir" ] || rm -rf "$subject_dir"
   [ -z "$scratch_dir" ] || rm -rf "$scratch_dir"
   return "$status"
@@ -63,8 +80,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# THE SUBJECT: ws_conformance_subject is a test-only example of the plugin crate, a host that serves
-# the ws door through the connector library and echoes (no plane, no plugin, never shipped).
+# THE SUBJECT: ws_target is a test-only example of the plugin crate: the plugin test facade's stream target over
+# this repo's own ws door, linked and as the cdylib core admits (BUSBAR_PLUGIN_CDYLIB, built without the test-only
+# features), each image on its own loopback listener, echoing. No plane, no second plugin, never shipped.
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"; export CARGO_TARGET_DIR="$TARGET_DIR"
 prepare_subject() { :; }
 
@@ -114,15 +132,35 @@ selftest() {
   echo "ws-conformance selftest: all fixture and arm-state checks passed"
 }
 
+build_target() {
+  # The dev profile: the suite library core admits is a debug build, and so is the linked twin.
+  cargo build --locked -p busbar-transport-ws-plugin --lib --example ws_target
+}
+
+# Starts ws_target with $@ in the background, its stdin a FIFO held open here, and waits for its ready file.
+# Sets tpid and tdir; $tdir/ready.json holds the addresses (or {"error": ..}).
+start_target() {
+  tdir="$(mktemp -d)"
+  mkfifo "$tdir/stdin"
+  "$TARGET_DIR/debug/examples/ws_target" --ready-file "$tdir/ready.json" "$@" <"$tdir/stdin" >"$tdir/out" 2>"$tdir/err" &
+  tpid=$!
+  exec 9>"$tdir/stdin"
+  for _ in $(seq 1 300); do [ -s "$tdir/ready.json" ] && break; kill -0 "$tpid" 2>/dev/null || break; sleep 0.1; done
+  [ -s "$tdir/ready.json" ] && ! jq -e '.error' "$tdir/ready.json" >/dev/null 2>&1
+}
+
+# The port image $1 listens on, from the ready file.
+image_port() { jq -r --arg i "$1" '.images[$i].addr | split(":")[-1]' "$tdir/ready.json"; }
+
 subject_arm() {
   prepare_subject || return 1
-  if cargo build --locked -p busbar-transport-ws-plugin --example ws_conformance_subject; then
-    if [ -x "$TARGET_DIR/debug/examples/ws_conformance_subject" ]; then
-      echo "  ok: ws-conformance-subject built (ARMED)"
+  if build_target; then
+    if [ -x "$TARGET_DIR/debug/examples/ws_target" ]; then
+      echo "  ok: ws_target built (ARMED)"
       return 0
     fi
   fi
-  echo "  RED: ws-conformance-subject did not build (NOT ARMED)" >&2
+  echo "  RED: ws_target did not build (NOT ARMED)" >&2
   return 1
 }
 
@@ -140,6 +178,7 @@ run_autobahn() {
     echo "Pinned offline Autobahn instrument is unavailable" >&2
     return 3
   fi
+  local cfg
   cfg="$(mktemp)"
   sed -e "s|__AGENT__|$agent|" -e "s|__PORT__|$port|" -e "s|\"/reports\"|\"$outdir\"|" "$ROOT/config/fuzzingclient.json.tmpl" > "$cfg"
   local instrument_rc=0
@@ -206,34 +245,76 @@ case "$mode" in
     echo "ok: the negative control was correctly graded red"
     ;;
   --subject)
-    echo "$mode: Offline native mode (pinned Autobahn|Testsuite vs busbar's ws-conformance-subject)." >&2
-    # RELEASE, as busbar ships: the door runs under the dispatcher's watchdog (1 s per crossing), and
-    # an unoptimised framer unmasking Autobahn's 16 MiB messages (case 9.1.6) overruns it, which
-    # faults the door for every later connection — a statement about a debug build nobody ships.
+    echo "$mode: Offline native mode (pinned Autobahn|Testsuite vs ws_target, both images at once)." >&2
+    # THE DEV PROFILE (SDK-SAFE-TEST-HOST 11.5): the door under test is the debug build core's dispatcher
+    # admits, under the production watchdog. Each image is served on its own listener and judged by its own
+    # Autobahn process, in parallel (fuzzingclient serves its configured servers one after another, so one
+    # process with two servers would double the wall time). The suite passes only if both images do.
     prepare_subject
-    cargo build --release --locked -p busbar-transport-ws-plugin --example ws_conformance_subject
-    bin="$TARGET_DIR/release/examples/ws_conformance_subject"
+    build_target
     armed=false
-    port=""
-    if [ -x "$bin" ]; then
-      log="$(mktemp)"; "$bin" >"$log" 2>&1 & pid=$!
-      for _ in $(seq 1 50); do port="$(sed -n 's/^WS_SUBJECT_PORT=//p' "$log")"; [ -n "$port" ] && break; sleep 0.1; done
-      [ -n "$port" ] && armed=true
-    fi
-    rc=0
+    start_target --images both && armed=true
+    rc=0; rc_linked=0; rc_cdylib=0
+    started=$SECONDS
     if [ "$armed" = "true" ]; then
-      run_autobahn busbar "$port" subject || rc=$?
+      run_autobahn busbar-linked "$(image_port linked)" subject-linked & pl=$!
+      run_autobahn busbar-cdylib "$(image_port cdylib)" subject-cdylib & pc=$!
+      wait "$pl" || rc_linked=$?
+      wait "$pc" || rc_cdylib=$?
+      echo "ws: subject leg took $((SECONDS - started))s (full case set, both images, dev profile)" >&2
     fi
-    # Every path out: a subject that started but never printed its port is killed too.
-    stop_peer
-    [ "$rc" -eq 3 ] && exit 3
-    [ "$rc" -eq 0 ] || { echo "RED: Autobahn exited $rc -- the subject run did not complete" >&2; exit "$rc"; }
+    stop_target
+    for r in "$rc_linked" "$rc_cdylib"; do [ "$r" -eq 3 ] && exit 3; done
+    [ "$rc_linked" -eq 0 ] && [ "$rc_cdylib" -eq 0 ] || { echo "RED: Autobahn exited linked=$rc_linked cdylib=$rc_cdylib -- the subject run did not complete" >&2; exit 1; }
+    # What the target judged while it served (a SHORT or FAULT answer, a plugin thread gone, a message over the bound).
+    [ "$target_rc" -eq 0 ] || { echo "RED: ws_target judged its own run failed (exit $target_rc); see its log above" >&2; rc=1; }
     mkdir -p "$REPORTS_DIR/subject"
-    node "$PARSER" --report "$REPORTS_DIR/subject/index.json" --armed "$armed" --commit "${GITHUB_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo local)}" --out "$REPORTS_DIR/subject/verdict.json"
-    exit $?
+    commit="${GITHUB_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo local)}"
+    for image in linked cdylib; do
+      node "$PARSER" --report "$REPORTS_DIR/subject-$image/index.json" --armed "$armed" --commit "$commit" --out "$REPORTS_DIR/subject-$image/verdict.json" || rc=1
+    done
+    # The aggregate verdict ws.sh reads: pass only when both images pass.
+    both=pass
+    for image in linked cdylib; do
+      [ "$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).status)" "$REPORTS_DIR/subject-$image/verdict.json" 2>/dev/null || echo none)" = pass ] || both=fail
+    done
+    [ "$armed" = "true" ] || both=not-run
+    printf '{"status":"%s"}\n' "$both" > "$REPORTS_DIR/subject/verdict.json"
+    exit "$rc"
+    ;;
+  --mutant)
+    echo "$mode: Offline native mode (pinned Autobahn|Testsuite vs ws_target --images linked --mutant)." >&2
+    # THE TARGET'S OWN NEGATIVE CONTROL (SDK-SAFE-TEST-HOST 11.6): the linked door with one wire byte of its
+    # first EMIT flipped. The suite must report failures; if it passes, it cannot fail because of the
+    # plugin and the subject leg proves nothing. (--mutant replaces the linked image only, hence --images linked.)
+    prepare_subject
+    build_target
+    start_target --images linked --mutant || { echo "RED: ws_target --mutant did not start" >&2; exit 1; }
+    rc=0
+    run_autobahn busbar-mutant "$(image_port linked)" mutant || rc=$?
+    stop_target
+    [ "$rc" -eq 3 ] && exit 3
+    [ "$rc" -eq 0 ] || { echo "RED: Autobahn exited $rc -- the mutant run did not complete" >&2; exit "$rc"; }
+    m_report="$REPORTS_DIR/mutant/index.json"
+    m_verdict="$REPORTS_DIR/mutant/verdict.json"
+    if [ ! -s "$m_report" ]; then
+      echo "RED: the mutant run wrote no report ($m_report) -- nothing was graded" >&2
+      exit 1
+    fi
+    rm -f "$m_verdict"
+    if node "$PARSER" --report "$m_report" --armed true --out "$m_verdict"; then
+      echo "RED: the mutant was graded green -- the suite failed to catch a corrupted echo" >&2
+      exit 1
+    fi
+    m_status="$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).status)" "$m_verdict" 2>/dev/null || true)"
+    if [ "$m_status" != "fail" ]; then
+      echo "RED: the mutant's verdict status is '$m_status', want fail -- not a graded failure" >&2
+      exit 1
+    fi
+    echo "ok: the mutant was correctly graded red"
     ;;
   *)
-    echo "usage: run.sh [--selftest|--subject-arm|--control|--negative-control|--subject]" >&2
+    echo "usage: run.sh [--selftest|--subject-arm|--control|--negative-control|--subject|--mutant]" >&2
     exit 2
     ;;
 esac
