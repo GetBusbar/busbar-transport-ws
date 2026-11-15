@@ -2,33 +2,21 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Fault isolation, secret wiping, and allocation checks for the transport. Allocations and frees
-//! are watched by the plugin test facade's one test allocator ([`Watch`]), and the door is entered
-//! through the facade's host: core's real admission and dispatcher, with no `unsafe`
-//! (SDK-SAFE-TEST-HOST 3.2, 3.4). The claim rows the door's Statement publishes are read in
+//! are watched by the plugin test facade's one test allocator ([`Watch`], SDK-SAFE-TEST-HOST 3.4),
+//! with no `unsafe`. The door's own steady-state allocation case runs through the facade's host
+//! (`door_host_tests.rs`); the claim rows the door's Statement publishes are read in
 //! `tests/door.rs`: the facade has no safe Statement view yet.
 
-use std::collections::VecDeque;
-use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::frame::{Framed, FramerOut, HostTime, Side};
 use crate::transport::WsFramer;
-use busbar_contract::abi::host::service::SCHEME_PLAIN;
-use busbar_contract::abi::mechanism::call::Outcome;
-use busbar_contract::abi::transport::{
-    slot, BeginIn, EmitIn, FramerOut as DoorOut, FramerSink, FramerYield, IngestIn, SIDE_ACCEPT,
-    YIELD_MORE,
-};
-use busbar_plugin_test::{
-    Answer, Buf, Called, Host, Image, Loans, Opened, Pending, Transport, Watch,
-};
-use tungstenite::protocol::Role;
-use tungstenite::{Bytes, Message, WebSocket};
+use busbar_plugin_test::Watch;
 
 /// THE ONE TEST ALLOCATOR of this crate's unit tests: it counts allocations while armed, and reads
 /// a watched block as it is freed.
 #[global_allocator]
-static WATCH: Watch = Watch::new();
+pub(crate) static WATCH: Watch = Watch::new();
 
 const UPGRADE: &[u8] = b"GET /echo HTTP/1.1\r\nHost: svc.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
@@ -205,137 +193,11 @@ pub(crate) fn freed_wiped(
     freed.block.map(|b| !b.canary)
 }
 
-/// A roomy sink buffer's bytes.
-const ROOM: usize = 64 * 1024;
-
-/// The sink a roomy host lends: wire and frame buffers of `ROOM` bytes, 64 piece slots. Answers
-/// the keys to the wire and the frame.
-fn roomy(s: &mut Loans<FramerSink>) -> (Buf<u8>, Buf<u8>) {
-    let wire = s.wire(ROOM);
-    let frame = s.frame(ROOM);
-    s.pieces(64);
-    s.now_monotonic_ns(3_000_000_000)
-        .now_unix_ns(1_790_000_000_000_000_000);
-    (wire, frame)
-}
-
-/// A framer answer that must be READY with nothing owed: its yield.
-fn answered<In>(a: &Answer<'_, In, DoorOut>) -> FramerYield {
-    assert_eq!(a.outcome(), Outcome::Ready, "{:?}", a.error());
-    let y = a.get(|o| o.yielded);
-    assert_eq!(y.flags & YIELD_MORE, 0, "a roomy sink holds it all");
-    y
-}
-
-/// A framer answered SHORT, which no framer op may.
-fn short<In, O>(p: Pending<In, O>) -> ! {
-    p.leak_loans();
-    panic!("a framer answered SHORT");
-}
-
-/// One INGEST of `bytes` on `framing` (none: the bare crossing), its loans built ahead of any
-/// measured scope, and the keys to the wire and frame it reads back.
-fn ingest_loans(framing: u64, bytes: &[u8]) -> (Loans<IngestIn>, (Buf<u8>, Buf<u8>)) {
-    let mut i = Loans::<IngestIn>::new();
-    let mut keys = None;
-    i.framing(framing).sink(|s| keys = Some(roomy(s)));
-    i.bytes(bytes);
-    (i, keys.expect("the sink was built"))
-}
-
-/// One whole binary message out on `framing`, likewise.
-fn emit_loans(framing: u64, message: &[u8]) -> (Loans<EmitIn>, (Buf<u8>, Buf<u8>)) {
-    let mut i = Loans::<EmitIn>::new();
-    let mut keys = None;
-    i.framing(framing)
-        .end_of_frame(1)
-        .sink(|s| keys = Some(roomy(s)));
-    i.bytes(message);
-    (i, keys.expect("the sink was built"))
-}
-
-/// The `ws` door opened through the facade's host, with one accepted framing past its upgrade.
-/// Every crossing is the dispatcher's: its own cost (the frame, the answer's lease, the image's
-/// log capture) is the bare crossing measured below, held apart from the framer's.
-struct Door {
-    // Dropped first (CLOSE runs), then the host that bound it.
-    t: Opened<Transport>,
-    _host: Host,
-    framing: u64,
-}
-
-impl Door {
-    fn accepted() -> Self {
-        let host = Host::new(busbar_contract::services::test_caller_binding());
-        let t = host
-            .open(Image::<Transport>::linked(crate::door), "ws-faults", b"{}")
-            .expect("the ws door opens");
-        let mut door = Self {
-            t,
-            _host: host,
-            framing: 0,
-        };
-        let mut b = Loans::<BeginIn>::new();
-        b.side(SIDE_ACCEPT).scheme(SCHEME_PLAIN).sink(|s| {
-            roomy(s);
-        });
-        door.framing = match door.t.call::<{ slot::BEGIN }>(b) {
-            Called::Ready(a) => {
-                assert_eq!(a.outcome(), Outcome::Ready, "{:?}", a.error());
-                a.get(|o| o.framing)
-            }
-            Called::Pending(p) => short(p),
-        };
-        let (i, (wire, _)) = ingest_loans(door.framing, UPGRADE);
-        match door.t.call::<{ slot::INGEST }>(i) {
-            Called::Ready(a) => {
-                let y = answered(&a);
-                let len = usize::try_from(y.wire_len).expect("a wire length");
-                assert!(a.read(&wire)[..len].starts_with(b"HTTP/1.1 101"));
-            }
-            Called::Pending(p) => short(p),
-        }
-        door
-    }
-
-    /// Allocations per crossing, in steady state, on this thread: 64 to warm up, then `ROUNDS`
-    /// counted. Each crossing's loans are built before the counted scope: building them is the
-    /// test's cost, not the door's.
-    fn per_crossing<I, K>(
-        &mut self,
-        prepare: impl Fn(u64) -> (Loans<I>, K),
-        cross: impl Fn(&mut Opened<Transport>, Loans<I>, &K),
-    ) -> f64 {
-        for _ in 0..64 {
-            let (loans, keys) = prepare(self.framing);
-            cross(&mut self.t, loans, &keys);
-        }
-        let mut prepared: Vec<(Loans<I>, K)> = (0..ROUNDS).map(|_| prepare(self.framing)).collect();
-        let t = &mut self.t;
-        let counted = WATCH.armed_here(b"", || {
-            while let Some((loans, keys)) = prepared.pop() {
-                cross(&mut *t, loans, &keys);
-            }
-        });
-        counted.allocs as f64 / ROUNDS as f64
-    }
-}
-
-/// The text a client sends, and its frame, masked.
-const TEXT: &[u8; 32] = b"a text message of thirty-two b..";
-
-fn text_frame() -> Vec<u8> {
-    let key = [0x37, 0xfa, 0x21, 0x3d];
-    let mut f = vec![0x81, 0x80 | 32];
-    f.extend_from_slice(&key);
-    f.extend(TEXT.iter().enumerate().map(|(k, b)| b ^ key[k % 4]));
-    f
-}
-
-const ROUNDS: usize = 256;
+/// Rounds counted per measurement, after 64 to warm up.
+pub(crate) const ROUNDS: usize = 256;
 
 /// Allocations per call of `op`, in steady state, on this thread.
-fn per_call<T>(state: &mut T, op: &mut dyn FnMut(&mut T)) -> f64 {
+pub(crate) fn per_call<T>(state: &mut T, op: &mut dyn FnMut(&mut T)) -> f64 {
     for _ in 0..64 {
         op(state);
     }
@@ -345,95 +207,6 @@ fn per_call<T>(state: &mut T, op: &mut dyn FnMut(&mut T)) -> f64 {
         }
     });
     counted.allocs as f64 / ROUNDS as f64
-}
-
-/// An in-memory socket for the protocol library alone, read and written as the framer's pipe is.
-#[derive(Default)]
-struct Socket {
-    inbound: VecDeque<u8>,
-    outbound: Vec<u8>,
-}
-
-impl Read for Socket {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.inbound.is_empty() {
-            return Err(std::io::ErrorKind::WouldBlock.into());
-        }
-        let n = buf.len().min(self.inbound.len());
-        for (slot, b) in buf.iter_mut().zip(self.inbound.drain(..n)) {
-            *slot = b;
-        }
-        Ok(n)
-    }
-}
-
-impl Write for Socket {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.outbound.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Steady-state framing adds no allocation of its own per message.
-#[test]
-fn a_steady_framing_adds_no_allocation_of_its_own_per_message() {
-    let mut ws = WebSocket::from_raw_socket(Socket::default(), Role::Server, None);
-    let frame = text_frame();
-    let library_in = per_call(&mut ws, &mut |ws| {
-        ws.get_mut().inbound.extend(&frame);
-        assert!(matches!(ws.read(), Ok(Message::Text(_))));
-        assert!(ws.read().is_err(), "nothing more yet");
-        ws.flush().expect("nothing owed");
-    });
-    let message = [7_u8; 32];
-    let library_out = per_call(&mut ws, &mut |ws| {
-        ws.send(Message::Binary(Bytes::copy_from_slice(&message)))
-            .expect("the library sends");
-        ws.get_mut().outbound.clear();
-    });
-
-    let mut door = Door::accepted();
-
-    let crossing = door.per_crossing(
-        |framing| ingest_loans(framing, &[]),
-        |t, i, _| match t.call::<{ slot::INGEST }>(i) {
-            Called::Ready(a) => assert_eq!(answered(&a).pieces_len, 0),
-            Called::Pending(p) => short(p),
-        },
-    );
-    let inbound = door.per_crossing(
-        |framing| ingest_loans(framing, &frame),
-        |t, i, (_, text)| match t.call::<{ slot::INGEST }>(i) {
-            Called::Ready(a) => {
-                assert_eq!(answered(&a).pieces_len, 1, "one message, one piece");
-                assert_eq!(&a.read(text)[..32], TEXT);
-            }
-            Called::Pending(p) => short(p),
-        },
-    );
-    let outbound = door.per_crossing(
-        |framing| emit_loans(framing, &message),
-        |t, i, _| match t.call::<{ slot::EMIT }>(i) {
-            Called::Ready(a) => assert!(answered(&a).wire_len > 32, "the message goes out"),
-            Called::Pending(p) => short(p),
-        },
-    );
-    println!(
-        "PROOF allocations per call: crossing {crossing}; ingest {inbound} (library {library_in}); \
-         emit {outbound} (library {library_out})"
-    );
-    let slack = 0.1;
-    assert!(
-        inbound <= crossing + library_in + slack,
-        "an inbound message costs {inbound} allocations; the crossing {crossing} and the library {library_in}"
-    );
-    assert!(
-        outbound <= crossing + library_out + slack,
-        "an outbound message costs {outbound} allocations; the crossing {crossing} and the library {library_out}"
-    );
 }
 
 /// A response head arriving in small pieces is not copied on every call.

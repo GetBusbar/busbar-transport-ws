@@ -20,9 +20,11 @@ use busbar_contract::abi::transport::{
     slot, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, IngestIn, CLOSE_NORMAL,
     PIECE_END, PIECE_END_OF_FRAME, SIDE_ACCEPT, SIDE_DIAL, YIELD_ENDED, YIELD_MORE,
 };
-use busbar_plugin_loader::dispatch::{Bind, ConnTable, LinkedRow, NoSink};
+use busbar_plugin_loader::dispatch::{
+    load_dropped, load_linked, Bind, ConnTable, DispatchConfig, Dispatcher, LinkedRow, NoSink,
+};
 use busbar_plugin_test::{
-    rendering_of, Buf, Called, Hook, Host, Image, LoadError, Loans, Opened, Refused, Transport,
+    rendering_of, Buf, Called, Hook, Host, Image, LoadError, Loans, Opened, Transport,
 };
 use busbar_transport_ws_plugin::linked;
 
@@ -290,26 +292,28 @@ fn the_linked_and_the_dropped_in_door_are_one_framer() {
     }
 }
 
+/// Kept on the loader's own rows: the facade's `Image::linked` takes the kind-checked row
+/// (`LinkedRow::of_kind`), which refuses `WrongKind` before admission is asked, where this case
+/// asserts admission's `ManifestKind` (boundary ask, handoff p-ws).
 #[test]
 fn the_door_asked_for_as_another_kind_is_refused_both_ways() {
-    let h = host();
+    let d = Dispatcher::new(
+        DispatchConfig::default(),
+        busbar_contract::services::test_caller_binding(),
+    );
     let want = (KindCode::Transport, KindCode::Hook);
-    match h.open(Image::<Hook>::linked(linked::door), "the-instance", b"{}") {
-        Err(Refused::Load(LoadError::ManifestKind {
+    match load_linked::<Hook>(&row(), bind(&d)) {
+        Err(LoadError::ManifestKind {
             stated,
             want: asked,
-        })) => assert_eq!((stated, asked), want),
+        }) => assert_eq!((stated, asked), want),
         other => panic!("the linked door loaded as a hook: {:?}", other.err()),
     }
-    match h.open(
-        Image::<Hook>::cdylib(LIB, linked::door),
-        "the-instance",
-        b"{}",
-    ) {
-        Err(Refused::Load(LoadError::ManifestKind {
+    match load_dropped::<Hook>(&cdylib(), &row().statement, bind(&d)) {
+        Err(LoadError::ManifestKind {
             stated,
             want: asked,
-        })) => assert_eq!((stated, asked), want),
+        }) => assert_eq!((stated, asked), want),
         other => panic!("the dropped-in door loaded as a hook: {:?}", other.err()),
     }
 }

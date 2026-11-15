@@ -6,11 +6,13 @@
 //! every crossing is the dispatcher's, judged by the transport kind's own answer checks, with no
 //! `unsafe`. The test door is this door's table with three test slots in it: TIMER fills a queue
 //! the test built ([`Fill`]), DETACH runs a closure on the open instance's state ([`Poke`]), and
-//! CLOSE keeps the door's own answer for the test to read ([`Closing`]). Every other slot is the
-//! door's own.
+//! CLOSE counts the door's own answers ([`Closing`]); INGEST and EMIT are the door's own, their
+//! bodies' allocations counted on demand ([`Counted`]). Every other slot is the door's own.
 
 use super::*;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use busbar_contract::abi::host::service::SCHEME_PLAIN;
 use busbar_contract::abi::mechanism::call::InHead;
@@ -23,12 +25,20 @@ use crate::frame::HostTime;
 type Poked = Box<dyn FnOnce(&Ws)>;
 
 thread_local! {
-    /// The queue [`Fill`] hands over, what [`Poke`] runs on the instance's state, and what the
-    /// door's CLOSE answered ([`Closing`]). Every crossing runs on the calling thread.
+    /// The queue [`Fill`] hands over, and what [`Poke`] runs on the instance's state. A kind op
+    /// crosses on the calling thread.
     static OWED: RefCell<Option<Owed>> = const { RefCell::new(None) };
     static POKE: RefCell<Option<Poked>> = const { RefCell::new(None) };
-    static CLOSED: Cell<Option<Outcome>> = const { Cell::new(None) };
 }
+
+/// The door's CLOSE answers ([`Closing`]): READY, and anything else. Process-wide, because the
+/// loader crosses a lifecycle slot on its own thread; each test runs in its own process.
+static CLOSED_READY: AtomicUsize = AtomicUsize::new(0);
+static CLOSED_OTHER: AtomicUsize = AtomicUsize::new(0);
+
+/// While set, [`Counted`] counts the allocations its slot body makes into [`COUNTED`].
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static COUNTED: AtomicUsize = AtomicUsize::new(0);
 
 /// A test slot: [`fill`] of the queue in [`OWED`] into the lent sink, as every framer op answers.
 struct Fill;
@@ -72,8 +82,9 @@ impl SafeSlot for Poke {
     }
 }
 
-/// CLOSE, the door's own, its answer kept in [`CLOSED`]: the facade's host closes an instance as
-/// it drops it and answers the test nothing. A close that panics keeps nothing.
+/// CLOSE, the door's own, its answer counted ([`CLOSED_READY`], [`CLOSED_OTHER`]): the facade's
+/// host closes an instance as it drops it and answers the test nothing. A close that panics counts
+/// nothing.
 struct Closing;
 impl SafeSlot for Closing {
     type Kind = busbar_contract::plugin::markers::TransportKind;
@@ -86,8 +97,39 @@ impl SafeSlot for Closing {
         o: Out<'_, OutHead>,
     ) -> Outcome {
         let closed = <life::Close<Ws> as SafeSlot>::call(p, i, o);
-        CLOSED.with(|c| c.set(Some(closed)));
+        if closed == Outcome::Ready {
+            CLOSED_READY.fetch_add(1, Ordering::SeqCst);
+        } else {
+            CLOSED_OTHER.fetch_add(1, Ordering::SeqCst);
+        }
         closed
+    }
+}
+
+/// The door's own slot `S`, its body's allocations counted while [`COUNTING`] is set: exactly
+/// what the slot's logic and the framer allocate, as entering the slot directly counted them. The
+/// dispatcher's crossing and the image's trampoline around it are core's and stay outside.
+struct Counted<S>(std::marker::PhantomData<S>);
+impl<S> SafeSlot for Counted<S>
+where
+    S: SafeSlot<Kind = busbar_contract::plugin::markers::TransportKind, State = Held<Ws>>,
+{
+    type Kind = busbar_contract::plugin::markers::TransportKind;
+    type In = S::In;
+    type Out = S::Out;
+    type State = Held<Ws>;
+    fn call(
+        p: Instance<'_, Held<Ws>, busbar_contract::plugin::markers::TransportKind>,
+        i: Lent<'_, S::In>,
+        o: Out<'_, S::Out>,
+    ) -> Outcome {
+        if !COUNTING.load(Ordering::SeqCst) {
+            return S::call(p, i, o);
+        }
+        let mut answered = Outcome::Fault;
+        let counted = crate::faults_tests::WATCH.armed_here(b"", || answered = S::call(p, i, o));
+        COUNTED.fetch_add(counted.allocs, Ordering::SeqCst);
+        answered
     }
 }
 
@@ -116,8 +158,8 @@ busbar_contract::plugin_door! {
         arrival: Safe<Arrival>,
         locate: Safe<Locate>,
         begin: Safe<Begin>,
-        ingest: Safe<Ingest>,
-        emit: Safe<Emit>,
+        ingest: Safe<Counted<Ingest>>,
+        emit: Safe<Counted<Emit>>,
         encode: Safe<Encode>,
         refuse: Safe<Refuse>,
         finish: Safe<Finish>,
@@ -241,15 +283,38 @@ impl Door {
 
     /// Closes the instance: the door's CLOSE answers READY.
     fn shut(self) {
-        CLOSED.with(|c| c.set(None));
+        let before = (
+            CLOSED_READY.load(Ordering::SeqCst),
+            CLOSED_OTHER.load(Ordering::SeqCst),
+        );
         let Self { t, _host: host } = self;
         drop(t);
+        let after = (
+            CLOSED_READY.load(Ordering::SeqCst),
+            CLOSED_OTHER.load(Ordering::SeqCst),
+        );
         assert_eq!(
-            CLOSED.with(Cell::get),
-            Some(Outcome::Ready),
-            "the instance closes"
+            (after.0 - before.0, after.1 - before.1),
+            (1, 0),
+            "the instance closes: one CLOSE, answered READY"
         );
         drop(host);
+    }
+
+    /// Allocations per call of `op`, in steady state: 64 calls to warm up, then `ROUNDS` with the
+    /// door's INGEST and EMIT bodies counted ([`Counted`]).
+    fn slot_allocs(&mut self, mut op: impl FnMut(&mut Self)) -> f64 {
+        use crate::faults_tests::ROUNDS;
+        for _ in 0..64 {
+            op(self);
+        }
+        COUNTED.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        for _ in 0..ROUNDS {
+            op(self);
+        }
+        COUNTING.store(false, Ordering::SeqCst);
+        COUNTED.load(Ordering::SeqCst) as f64 / ROUNDS as f64
     }
 
     /// [`fill`] `owed` into a sink of `l`, through the door: the answer.
@@ -796,4 +861,108 @@ fn a_failed_piece_too_big_for_the_room_left_waits_for_a_fill_of_its_own() {
     assert_eq!(lens, [10], "the failed piece is cut to the room");
     assert_eq!(frame, vec![b'x'; 10]);
     door.shut();
+}
+
+/// The text a client sends, and its frame, masked.
+const TEXT: &[u8; 32] = b"a text message of thirty-two b..";
+
+fn text_frame() -> Vec<u8> {
+    let key = [0x37, 0xfa, 0x21, 0x3d];
+    let mut f = vec![0x81, 0x80 | 32];
+    f.extend_from_slice(&key);
+    f.extend(TEXT.iter().enumerate().map(|(k, b)| b ^ key[k % 4]));
+    f
+}
+
+/// An in-memory socket for the protocol library alone, read and written as the framer's pipe is.
+#[derive(Default)]
+struct Socket {
+    inbound: VecDeque<u8>,
+    outbound: Vec<u8>,
+}
+
+impl std::io::Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.inbound.is_empty() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let n = buf.len().min(self.inbound.len());
+        for (slot, b) in buf.iter_mut().zip(self.inbound.drain(..n)) {
+            *slot = b;
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.outbound.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Steady-state framing adds no allocation of its own per message: the door's INGEST and EMIT
+/// bodies (its slot logic and the framer) allocate no more per message than the protocol library
+/// does, measured against the bare INGEST in the same run.
+#[test]
+fn a_steady_framing_adds_no_allocation_of_its_own_per_message() {
+    use crate::faults_tests::per_call;
+    use tungstenite::protocol::Role;
+    use tungstenite::{Bytes, Message, WebSocket};
+    let mut ws = WebSocket::from_raw_socket(Socket::default(), Role::Server, None);
+    let frame = text_frame();
+    let library_in = per_call(&mut ws, &mut |ws| {
+        ws.get_mut().inbound.extend(&frame);
+        assert!(matches!(ws.read(), Ok(Message::Text(_))));
+        assert!(ws.read().is_err(), "nothing more yet");
+        ws.flush().expect("nothing owed");
+    });
+    let message = [7_u8; 32];
+    let library_out = per_call(&mut ws, &mut |ws| {
+        ws.send(Message::Binary(Bytes::copy_from_slice(&message)))
+            .expect("the library sends");
+        ws.get_mut().outbound.clear();
+    });
+
+    let mut door = Door::open();
+    let token = door.accepted();
+    // The roomy host's sink: every answer fits in one call.
+    let roomy = Lend::new(64 * 1024, 64 * 1024, 64, 0);
+
+    let crossing = door.slot_allocs(|d| {
+        let o = d.ingest(token, &[], false, roomy);
+        assert_eq!(o.outcome, Outcome::Ready);
+        assert_eq!(o.flags & YIELD_MORE, 0, "a roomy sink holds it all");
+        assert_eq!(o.pieces.len(), 0);
+    });
+    let inbound = door.slot_allocs(|d| {
+        let o = d.ingest(token, &frame, false, roomy);
+        assert_eq!(o.outcome, Outcome::Ready);
+        assert_eq!(o.flags & YIELD_MORE, 0, "a roomy sink holds it all");
+        assert_eq!(o.pieces.len(), 1, "one message, one piece");
+        assert_eq!(&o.frame[..32], TEXT);
+    });
+    let outbound = door.slot_allocs(|d| {
+        let o = d.emit(token, &message, roomy);
+        assert_eq!(o.outcome, Outcome::Ready);
+        assert_eq!(o.flags & YIELD_MORE, 0, "a roomy sink holds it all");
+        assert!(o.wire.len() > 32, "the message goes out");
+    });
+    door.shut();
+    println!(
+        "PROOF allocations per call: crossing {crossing}; ingest {inbound} (library {library_in}); \
+         emit {outbound} (library {library_out})"
+    );
+    let slack = 0.1;
+    assert!(
+        inbound <= crossing + library_in + slack,
+        "an inbound message costs {inbound} allocations; the crossing {crossing} and the library {library_in}"
+    );
+    assert!(
+        outbound <= crossing + library_out + slack,
+        "an outbound message costs {outbound} allocations; the crossing {crossing} and the library {library_out}"
+    );
 }

@@ -4,10 +4,11 @@
 //! of the real door (`busbar_plugin_test::Mutant`, SDK-SAFE-TEST-HOST 3.4) or a changed Statement,
 //! offered to the facade's host, which admits through the loader's real admission. Nothing is
 //! forged by hand.
-use super::{cdylib, LIB};
+use super::{bind, cdylib, row};
 use busbar_contract::abi::mechanism::rendering::{self, RENDERING_MAGIC};
 use busbar_contract::abi::mechanism::KindCode;
 use busbar_contract::abi::transport::FramePiece;
+use busbar_plugin_loader::dispatch::{load_dropped, load_linked, Dispatcher, Kind};
 use busbar_plugin_test::{
     rendering_of, Auth, Export, Hook, Host, Image, LoadError, Mutant, Plane, Refused, Secret,
     StoreV4 as Store, Transport,
@@ -190,35 +191,39 @@ fn red_a_failing_ready_refuses_the_boot() {
     assert_eq!(Mutant::failed_readies() - before, 1, "one READY crossing");
 }
 
-/// The door, asked for as kind `$k`, is refused as the transport it states, linked and dropped in.
-macro_rules! wrong_kind {
-    ($k:ty, $want:expr) => {{
-        let h = host();
-        let want = Some(Refused::Load(LoadError::ManifestKind {
+/// The door, asked for as kind `K`, is refused as the transport it states, linked and dropped in.
+/// Kept on the loader's own rows: the facade's `Image::linked` takes the kind-checked row
+/// (`LinkedRow::of_kind`), which refuses `WrongKind` before admission is asked, where this case
+/// asserts admission's `ManifestKind` (boundary ask, handoff p-ws).
+fn wrong_kind<K: Kind>(want: KindCode) {
+    let d = Dispatcher::new(
+        Default::default(),
+        busbar_contract::services::test_caller_binding(),
+    );
+    assert_eq!(
+        load_linked::<K>(&row(), bind(&d)).err(),
+        Some(LoadError::ManifestKind {
             stated: KindCode::Transport,
-            want: $want,
-        }));
-        assert_eq!(
-            h.open(Image::<$k>::linked(door), "the-instance", b"{}")
-                .err(),
             want
-        );
-        assert_eq!(
-            h.open(Image::<$k>::cdylib(LIB, door), "the-instance", b"{}")
-                .err(),
+        })
+    );
+    assert_eq!(
+        load_dropped::<K>(&cdylib(), &row().statement, bind(&d)).err(),
+        Some(LoadError::ManifestKind {
+            stated: KindCode::Transport,
             want
-        );
-    }};
+        })
+    );
 }
 
 #[test]
 fn red_a_door_asked_for_as_another_kind_is_refused() {
-    wrong_kind!(Auth, KindCode::Auth);
-    wrong_kind!(Export, KindCode::Export);
-    wrong_kind!(Hook, KindCode::Hook);
-    wrong_kind!(Plane, KindCode::Plane);
-    wrong_kind!(Secret, KindCode::Secret);
-    wrong_kind!(Store, KindCode::Store);
+    wrong_kind::<Auth>(KindCode::Auth);
+    wrong_kind::<Export>(KindCode::Export);
+    wrong_kind::<Hook>(KindCode::Hook);
+    wrong_kind::<Plane>(KindCode::Plane);
+    wrong_kind::<Secret>(KindCode::Secret);
+    wrong_kind::<Store>(KindCode::Store);
 }
 
 #[test]
