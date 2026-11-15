@@ -241,4 +241,9 @@ allow-git = ["https://github.com/GetBusbar/busbar",
     # MattJackson/serde-saphyr@61b12ca454 and MattJackson/granit-parser@8c5ec50275: busbar's root [patch.crates-io] at a425d51fae builds busbar_contract::yaml against these forks
     "https://github.com/MattJackson/serde-saphyr",
     "https://github.com/MattJackson/granit-parser",
+    # busbar's root [patch.crates-io] at the pin: aws-lc-sys, jobserver, dunce and fs_extra, aligned (plugin-checks check 3).
+    "https://github.com/MattJackson/aws-lc-sys",
+    "https://github.com/MattJackson/jobserver-rs",
+    "https://github.com/MattJackson/dunce",
+    "https://github.com/MattJackson/fs_extra",
 ]

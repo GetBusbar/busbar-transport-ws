@@ -24,6 +24,12 @@ members = [
     "transport-ws-plugin",
 ]
 
+# Features that exist only for tests: the suite library core admits is built without them (SDK-SAFE-TEST-HOST
+# 10.4 item 1 and template check 4). `test-seeded` seeds a DIALLED end's handshake key and frame masks; it
+# cannot change an accepted connection's bytes (transport-ws/Cargo.toml).
+[workspace.metadata.busbar]
+test-only-features = ["busbar-transport-ws/test-seeded"]
+
 [workspace.package]
 edition = "2021"
 rust-version = "1.98"
@@ -52,8 +58,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "2175380ebda2f1bfd766e8690257e99bed2772e3" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "2175380ebda2f1bfd766e8690257e99bed2772e3" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "9a71f54f074271c65bb99ef0d8cf27aba7240af8" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "9a71f54f074271c65bb99ef0d8cf27aba7240af8" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "9a71f54f074271c65bb99ef0d8cf27aba7240af8" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -162,3 +169,9 @@ tungstenite = { git = "https://github.com/MattJackson/tungstenite-rs", rev = "89
 # serde_yaml-compatibility options busbar_contract::yaml sets; busbar-contract builds only against them.
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
+# Aligned with busbar core's root [patch.crates-io] at the pin (plugin-checks check 3 requires every core patch
+# to travel; patches apply only at the consuming workspace root).
+aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
+jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }
+dunce = { git = "https://github.com/MattJackson/dunce", rev = "bb4757b8dffd9bdc619ce1fda1a147bd53e7b29d" }
+fs_extra = { git = "https://github.com/MattJackson/fs_extra", rev = "70f47864db8ae763979f47cde6785449cd790dad" }
