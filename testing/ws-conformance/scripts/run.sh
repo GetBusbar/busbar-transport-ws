@@ -63,16 +63,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# THE SUBJECT'S BUILD TREE. The subject crate is not a workspace member, so it is built from a
-# tree written at run time (scripts/subject-manifest.sh) against busbar at
-# $BUSBAR_CHECKOUT (the .busbar-ref pin). $WS_SUBJECT_MANIFEST overrides; the tree is built once.
+# THE SUBJECT: ws_conformance_subject is a test-only example of the plugin crate, a host that serves
+# the ws door through the connector library and echoes (no plane, no plugin, never shipped).
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"; export CARGO_TARGET_DIR="$TARGET_DIR"
-prepare_subject() {
-  if [ -z "${WS_SUBJECT_MANIFEST:-}" ]; then
-    subject_dir="$(mktemp -d "${TMPDIR:-/tmp}/ws-subject.XXXXXX")" || return 1
-    WS_SUBJECT_MANIFEST="$("$ROOT/scripts/subject-manifest.sh" "$subject_dir")" || return 1
-  fi
-}
+prepare_subject() { :; }
 
 selftest() {
   echo "== parser selftest =="
@@ -122,8 +116,8 @@ selftest() {
 
 subject_arm() {
   prepare_subject || return 1
-  if cargo build --manifest-path "$WS_SUBJECT_MANIFEST" -p ws-conformance-subject; then
-    if [ -x "$TARGET_DIR/debug/ws-conformance-subject" ]; then
+  if cargo build --locked -p busbar-transport-ws-plugin --example ws_conformance_subject; then
+    if [ -x "$TARGET_DIR/debug/examples/ws_conformance_subject" ]; then
       echo "  ok: ws-conformance-subject built (ARMED)"
       return 0
     fi
@@ -147,14 +141,7 @@ run_autobahn() {
     return 3
   fi
   cfg="$(mktemp)"
-  python3 -I - "$ROOT/config/fuzzingclient.json.tmpl" "$cfg" "$agent" "$port" "$outdir" <<'PYCONFIG'
-import json, sys
-source, target, agent, port, reports = sys.argv[1:]
-config = json.loads(open(source).read().replace("__AGENT__", agent).replace("__PORT__", port))
-config["outdir"] = reports
-with open(target, "w") as stream:
-    json.dump(config, stream)
-PYCONFIG
+  sed -e "s|__AGENT__|$agent|" -e "s|__PORT__|$port|" -e "s|\"/reports\"|\"$outdir\"|" "$ROOT/config/fuzzingclient.json.tmpl" > "$cfg"
   local instrument_rc=0
   "$instrument" -m fuzzingclient -s "$cfg" || instrument_rc=$?
   rm -f "$cfg"
@@ -170,8 +157,8 @@ case "$mode" in
     # server on the standard library alone: no busbar crate and no WebSocket library, so it shares
     # nothing with the framer the subject leg grades. Release, as the subject is built.
     prepare_subject
-    cargo build --release --manifest-path "$WS_SUBJECT_MANIFEST" -p ws-conformance-subject --bin ws-conformance-reference
-    log="$(mktemp)"; "$TARGET_DIR/release/ws-conformance-reference" >"$log" 2>&1 & pid=$!
+    cargo build --release --locked -p busbar-transport-ws-plugin --example ws_conformance_reference
+    log="$(mktemp)"; "$TARGET_DIR/release/examples/ws_conformance_reference" >"$log" 2>&1 & pid=$!
     port=""
     for _ in $(seq 1 100); do port="$(sed -n 's/^REFERENCE_PORT=//p' "$log")"; [ -n "$port" ] && break; sleep 0.1; done
     [ -n "$port" ] || { echo "reference echo server never printed REFERENCE_PORT" >&2; exit 1; }
@@ -224,8 +211,8 @@ case "$mode" in
     # an unoptimised framer unmasking Autobahn's 16 MiB messages (case 9.1.6) overruns it, which
     # faults the door for every later connection — a statement about a debug build nobody ships.
     prepare_subject
-    cargo build --release --manifest-path "$WS_SUBJECT_MANIFEST" -p ws-conformance-subject
-    bin="$TARGET_DIR/release/ws-conformance-subject"
+    cargo build --release --locked -p busbar-transport-ws-plugin --example ws_conformance_subject
+    bin="$TARGET_DIR/release/examples/ws_conformance_subject"
     armed=false
     port=""
     if [ -x "$bin" ]; then
