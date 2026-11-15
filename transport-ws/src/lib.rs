@@ -104,7 +104,6 @@ mod framer_tests;
 mod utf8_fail_fast_tests;
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/faults_tests.rs"]
 mod faults_tests;
 

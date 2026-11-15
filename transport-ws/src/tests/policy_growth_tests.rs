@@ -33,16 +33,18 @@ fn admission_fragmented_growth() {
     assert!(admission.opening.iter().all(|byte| *byte == b'x'));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn admission_growth_wipes_the_replaced_secret_buffer() {
     const SECRET: &[u8] = b"admission-growth-secret";
     let mut admission = admission();
     admission.append(SECRET);
-    crate::faults_tests::watch_free(admission.opening.as_ptr(), SECRET.len(), SECRET);
+    let at = admission.opening.as_ptr();
     let next = vec![b'x'; admission.opening.capacity()];
-    admission.append(&next);
-    crate::faults_tests::assert_freed_wiped();
+    assert_eq!(
+        crate::faults_tests::freed_wiped(at, SECRET.len(), SECRET, || admission.append(&next)),
+        Some(true),
+        "the replaced buffer is freed, and wiped before it is"
+    );
     assert!(admission.opening.starts_with(SECRET));
 }
 

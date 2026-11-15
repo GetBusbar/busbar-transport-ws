@@ -24,45 +24,49 @@ struct Heard {
     ended: bool,
 }
 
+/// The keys to one ingest's sink buffers.
+struct Keys {
+    frame: Buf<u8>,
+    pieces: Buf<FramePiece>,
+    heads: Buf<HeadSlots>,
+}
+
+/// The dialled end's sink: a 4 KiB wire and these frame, piece and head capacities, lent afresh
+/// to every crossing.
 struct Sink {
-    wire: Vec<u8>,
-    frame: Vec<u8>,
-    pieces: Vec<FramePiece>,
-    heads: Vec<HeadSlots>,
+    frame: usize,
+    pieces: usize,
+    heads: usize,
+}
+
+/// The bytes `at` names in `frame`.
+fn span(frame: &[u8], at: FrameSpan) -> &[u8] {
+    &frame[at.offset as usize..(at.offset + at.len) as usize]
 }
 
 impl Sink {
     fn new(frame: usize, pieces: usize, heads: usize) -> Self {
         Self {
-            wire: vec![0; 4096],
-            frame: vec![0; frame],
-            pieces: vec![z(); pieces],
-            heads: vec![z(); heads],
+            frame,
+            pieces,
+            heads,
         }
     }
 
-    fn lent(&mut self) -> FramerSink {
-        FramerSink {
-            wire: self.wire.as_mut_ptr(),
-            wire_cap: self.wire.len(),
-            frame: self.frame.as_mut_ptr(),
-            frame_cap: self.frame.len(),
-            pieces: self.pieces.as_mut_ptr(),
-            pieces_cap: self.pieces.len(),
-            heads: self.heads.as_mut_ptr(),
-            heads_cap: self.heads.len(),
-            now_monotonic_ns: 3_000_000_000,
-            now_unix_ns: 1_790_000_000_000_000_000,
-        }
-    }
-
-    fn span(&self, span: FrameSpan) -> &[u8] {
-        &self.frame[span.offset as usize..(span.offset + span.len) as usize]
-    }
-
-    fn take(&self, out: &FramerOut, heard: &mut Heard) -> bool {
-        let pieces = &self.pieces[..out.yielded.pieces_len as usize];
-        for head in &self.heads[..out.yielded.heads_len as usize] {
+    /// Take one READY answer into `heard`; true = it asked to be called again.
+    fn take(called: Called<'_, IngestIn, FramerOut>, keys: &Keys, heard: &mut Heard) -> bool {
+        let a = match called {
+            Called::Ready(a) => a,
+            Called::Pending(p) => {
+                p.leak_loans();
+                panic!("a framer answered SHORT");
+            }
+        };
+        assert_eq!(a.outcome(), Outcome::Ready);
+        let y = a.get(|o| o.yielded);
+        let frame = a.read(&keys.frame);
+        let pieces = &a.read(&keys.pieces)[..y.pieces_len as usize];
+        for head in &a.read(&keys.heads)[..y.heads_len as usize] {
             assert_eq!(
                 (head.method.len, head.target.len, head.authority.len),
                 (0, 0, 0)
@@ -79,7 +83,7 @@ impl Sink {
                 .expect("a reason is adjacent to its own head's first field piece");
             heard
                 .reasons
-                .push((first.code, self.span(head.reason).to_vec()));
+                .push((first.code, span(frame, head.reason).to_vec()));
         }
         for piece in pieces {
             assert_eq!(piece.stream, 0);
@@ -88,10 +92,13 @@ impl Sink {
                 0,
                 "the upstream answer is valid"
             );
-            let bytes = self.span(FrameSpan {
-                offset: piece.offset,
-                len: piece.len,
-            });
+            let bytes = span(
+                frame,
+                FrameSpan {
+                    offset: piece.offset,
+                    len: piece.len,
+                },
+            );
             if piece.flags & PIECE_FIELDS != 0 {
                 assert_ne!(piece.flags & PIECE_HAS_CODE, 0);
                 let interim = matches!(piece.code, 100 | 103);
@@ -127,45 +134,46 @@ impl Sink {
                 heard.payload.extend_from_slice(bytes);
             }
         }
-        heard.ended |= out.yielded.flags & YIELD_ENDED != 0;
-        out.yielded.flags & YIELD_MORE != 0
+        heard.ended |= y.flags & YIELD_ENDED != 0;
+        y.flags & YIELD_MORE != 0
     }
 
     fn ingest(
-        &mut self,
-        plugin: &Plugin<Transport>,
+        &self,
+        t: &mut Opened<Transport>,
         framing: u64,
         bytes: &[u8],
         heard: &mut Heard,
     ) -> bool {
-        let mut input: IngestIn = z();
-        input.head = in_head();
-        input.framing = framing;
-        input.bytes = bytes.as_ptr();
-        input.len = bytes.len();
-        input.sink = self.lent();
-        let mut output: FramerOut = z();
-        output.head = out_head();
-        let mut frame = Frame::new(input, output);
-        assert_eq!(
-            plugin.call(slot::INGEST, &mut frame).outcome,
-            Outcome::Ready
-        );
-        self.take(&frame.out, heard)
+        let mut i = Loans::<IngestIn>::new();
+        let mut keys = None;
+        i.framing(framing).sink(|s| {
+            keys = Some(Keys {
+                frame: s.frame(self.frame),
+                pieces: s.pieces(self.pieces),
+                heads: s.heads(self.heads),
+            });
+            s.wire(4096);
+            s.now_monotonic_ns(3_000_000_000)
+                .now_unix_ns(1_790_000_000_000_000_000);
+        });
+        i.bytes(bytes);
+        let keys = keys.expect("the sink was built");
+        Self::take(t.call::<{ slot::INGEST }>(i), &keys, heard)
     }
 }
 
 fn answer(
-    plugin: &Plugin<Transport>,
+    t: &mut Opened<Transport>,
     final_code: u32,
     frame_cap: usize,
     pieces: usize,
     heads: usize,
 ) -> Heard {
-    let mut host = Host::new((4096, 4096, 8));
-    let mut dial = host.begin(plugin, SIDE_DIAL, "ws://svc.test/interim");
-    let mut accept = host.begin(plugin, SIDE_ACCEPT, "");
-    host.carry(plugin, &mut dial, &mut accept);
+    let host = Sinks::new((4096, 4096, 8));
+    let mut dial = host.begin(t, SIDE_DIAL, "ws://svc.test/interim");
+    let mut accept = host.begin(t, SIDE_ACCEPT, "");
+    host.carry(t, &mut dial, &mut accept);
     let upgrade = std::mem::take(&mut accept.wire);
     assert!(upgrade.starts_with(b"HTTP/1.1 101") && upgrade.ends_with(b"\r\n\r\n"));
     let mut wire = b"HTTP/1.1 100 Continue\r\nX-First: one\r\n\r\nHTTP/1.1 103 Early Hints\r\nX-Hint: a-long-field-value-that-is-split-by-the-small-sink\r\n\r\n".to_vec();
@@ -178,14 +186,14 @@ fn answer(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Final: refused\r\n\r\nok",
         );
     }
-    let mut sink = Sink::new(frame_cap, pieces, heads);
+    let sink = Sink::new(frame_cap, pieces, heads);
     let mut heard = Heard::default();
-    let mut more = sink.ingest(plugin, dial.framing, &wire, &mut heard);
+    let mut more = sink.ingest(t, dial.framing, &wire, &mut heard);
     let mut recalls = 0;
     while more {
         recalls += 1;
         assert!(recalls < 1000, "the finite response drains");
-        more = sink.ingest(plugin, dial.framing, &[], &mut heard);
+        more = sink.ingest(t, dial.framing, &[], &mut heard);
     }
     assert_eq!(
         heard
@@ -230,27 +238,21 @@ fn answer(
             "interim survives a field continuation"
         );
     }
-    host.finish(plugin, &mut dial);
-    host.finish(plugin, &mut accept);
+    host.finish(t, &mut dial);
+    host.finish(t, &mut accept);
     heard
 }
 
 #[test]
 fn interim_heads_are_flagged_before_the_final_answer_linked_and_dropped() {
-    let dispatcher = Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let linked: Plugin<Transport> = load_linked(&row(), bind(&dispatcher)).expect("linked door");
-    let dropped: Plugin<Transport> =
-        load_dropped(&cdylib(), &row().statement, bind(&dispatcher)).expect("dropped door");
-    open(&linked);
-    open(&dropped);
+    let h = host();
+    let mut linked_door = open(&h, Image::linked(linked::door));
+    let mut dropped = open(&h, Image::cdylib(LIB, linked::door));
     for final_code in [101, 200] {
         for (bytes, pieces, heads) in [(4096, 8, 0), (4096, 8, 8), (32, 1, 1)] {
             assert_eq!(
-                answer(&linked, final_code, bytes, pieces, heads),
-                answer(&dropped, final_code, bytes, pieces, heads)
+                answer(&mut linked_door, final_code, bytes, pieces, heads),
+                answer(&mut dropped, final_code, bytes, pieces, heads)
             );
         }
     }

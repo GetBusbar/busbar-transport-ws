@@ -1711,6 +1711,10 @@ busbar_contract::plugin_door! {
 }
 
 #[cfg(test)]
+#[path = "../tests/door_host_tests.rs"]
+mod host_tests;
+
+#[cfg(test)]
 #[allow(unsafe_code)]
 #[path = "../tests/door_fill_tests.rs"]
 mod fill_tests;

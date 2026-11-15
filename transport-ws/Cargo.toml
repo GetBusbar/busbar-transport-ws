@@ -54,6 +54,12 @@ workspace = true
 jsonschema = { workspace = true }
 serde_json = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the unit tests enter the door through its host (core's
+# real admission and dispatcher) and watch allocations with its one test allocator, with no unsafe.
+busbar-plugin-test = { workspace = true }
+# The `log` level, turned off while a door slot body's allocations are counted (the image's log
+# capture is the SDK's cost, not the framer's: door_host_tests).
+log = { workspace = true }
 
 [package.metadata.busbar.test-contexts]
 listener_session = [{ path = "tests/root/listener_session.rs" }]
