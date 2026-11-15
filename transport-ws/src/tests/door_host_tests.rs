@@ -108,7 +108,12 @@ impl SafeSlot for Closing {
 
 /// The door's own slot `S`, its body's allocations counted while [`COUNTING`] is set: exactly
 /// what the slot's logic and the framer allocate, as entering the slot directly counted them. The
-/// dispatcher's crossing and the image's trampoline around it are core's and stay outside.
+/// dispatcher's crossing and the image's trampoline around it are core's and stay outside, and so
+/// does the trampoline's log capture: the first crossing makes the image's capture the `log`
+/// logger at every level, so each `trace!` the protocol library writes per frame would be
+/// formatted and kept inside the body (the SDK's cost, not the framer's). While a body is counted,
+/// `log` is off, as it was for the old direct entry, which no logger was installed for, and as it
+/// is for the library's own baseline.
 struct Counted<S>(std::marker::PhantomData<S>);
 impl<S> SafeSlot for Counted<S>
 where
@@ -126,8 +131,11 @@ where
         if !COUNTING.load(Ordering::SeqCst) {
             return S::call(p, i, o);
         }
+        let level = log::max_level();
+        log::set_max_level(log::LevelFilter::Off);
         let mut answered = Outcome::Fault;
         let counted = crate::faults_tests::WATCH.armed_here(b"", || answered = S::call(p, i, o));
+        log::set_max_level(level);
         COUNTED.fetch_add(counted.allocs, Ordering::SeqCst);
         answered
     }
