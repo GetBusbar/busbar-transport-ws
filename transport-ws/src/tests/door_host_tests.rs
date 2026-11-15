@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The door's answer filling and its framings' lifetimes, through the plugin test facade's host
+//! (SDK-SAFE-TEST-HOST 3.2): a test door is opened by core's real admission and dispatcher, and
+//! every crossing is the dispatcher's, judged by the transport kind's own answer checks, with no
+//! `unsafe`. The test door is this door's table with three test slots in it: TIMER fills a queue
+//! the test built ([`Fill`]), DETACH runs a closure on the open instance's state ([`Poke`]), and
+//! CLOSE keeps the door's own answer for the test to read ([`Closing`]). Every other slot is the
+//! door's own.
+
+use super::*;
+use std::cell::{Cell, RefCell};
+
+use busbar_contract::abi::host::service::SCHEME_PLAIN;
+use busbar_contract::abi::mechanism::call::InHead;
+use busbar_contract::abi::transport::{slot, FramePiece, FramerOut as DoorOut, HeadSlots};
+use busbar_plugin_test::{Buf, Called, Host, Image, Loans, Opened, Transport};
+
+use crate::frame::HostTime;
+
+/// What [`Poke`] runs on the instance's state.
+type Poked = Box<dyn FnOnce(&Ws)>;
+
+thread_local! {
+    /// The queue [`Fill`] hands over, what [`Poke`] runs on the instance's state, and what the
+    /// door's CLOSE answered ([`Closing`]). Every crossing runs on the calling thread.
+    static OWED: RefCell<Option<Owed>> = const { RefCell::new(None) };
+    static POKE: RefCell<Option<Poked>> = const { RefCell::new(None) };
+    static CLOSED: Cell<Option<Outcome>> = const { Cell::new(None) };
+}
+
+/// A test slot: [`fill`] of the queue in [`OWED`] into the lent sink, as every framer op answers.
+struct Fill;
+impl SafeSlot for Fill {
+    type Kind = busbar_contract::plugin::markers::TransportKind;
+    type In = FramingIn;
+    type Out = DoorOut;
+    type State = Held<Ws>;
+    fn call(
+        _: Instance<'_, Held<Ws>, busbar_contract::plugin::markers::TransportKind>,
+        i: Lent<'_, FramingIn>,
+        mut o: Out<'_, DoorOut>,
+    ) -> Outcome {
+        OWED.with(|c| {
+            let mut owed = c.borrow_mut();
+            fill(
+                owed.as_mut().expect("a queue to fill from"),
+                i.field(|x| &x.sink),
+                &mut o,
+            );
+        });
+        Outcome::Ready
+    }
+}
+
+/// A test slot: the closure in [`POKE`], run on the open instance's state.
+struct Poke;
+impl SafeSlot for Poke {
+    type Kind = busbar_contract::plugin::markers::TransportKind;
+    type In = FramingIn;
+    type Out = DoorOut;
+    type State = Held<Ws>;
+    fn call(
+        p: Instance<'_, Held<Ws>, busbar_contract::plugin::markers::TransportKind>,
+        _: Lent<'_, FramingIn>,
+        _: Out<'_, DoorOut>,
+    ) -> Outcome {
+        let ws = p.get().map(Held::life).expect("an open instance");
+        POKE.with(|c| c.borrow_mut().take().expect("a closure to run"))(ws);
+        Outcome::Ready
+    }
+}
+
+/// CLOSE, the door's own, its answer kept in [`CLOSED`]: the facade's host closes an instance as
+/// it drops it and answers the test nothing. A close that panics keeps nothing.
+struct Closing;
+impl SafeSlot for Closing {
+    type Kind = busbar_contract::plugin::markers::TransportKind;
+    type In = InHead;
+    type Out = OutHead;
+    type State = Held<Ws>;
+    fn call(
+        p: Instance<'_, Held<Ws>, busbar_contract::plugin::markers::TransportKind>,
+        i: Lent<'_, InHead>,
+        o: Out<'_, OutHead>,
+    ) -> Outcome {
+        let closed = <life::Close<Ws> as SafeSlot>::call(p, i, o);
+        CLOSED.with(|c| c.set(Some(closed)));
+        closed
+    }
+}
+
+busbar_contract::plugin_door! {
+    ops: Ops,
+    statement: STATEMENT,
+    lifecycle: {
+        validate: Safe<life::Validate<Ws>>,
+        open: Safe<life::Open<Ws>>,
+        refresh: Safe<Refresh>,
+        retire: Safe<life::Retire<Ws>>,
+        tick: Safe<life::Tick<Ws>>,
+        drive: Safe<life::Drive<Ws>>,
+        cancel: Safe<policy::Cancel>,
+        release: Safe<life::Release<Ws>>,
+        close: Safe<Closing>,
+    },
+    kind_ops: {
+        listen: Safe<Listen>,
+        accept: Safe<Accept>,
+        dial: Safe<Dial>,
+        read: Safe<Read>,
+        write: Safe<Write>,
+        flush: Safe<Flush>,
+        shut: Safe<Shut>,
+        arrival: Safe<Arrival>,
+        locate: Safe<Locate>,
+        begin: Safe<Begin>,
+        ingest: Safe<Ingest>,
+        emit: Safe<Emit>,
+        encode: Safe<Encode>,
+        refuse: Safe<Refuse>,
+        finish: Safe<Finish>,
+        detach: Safe<Poke>,
+        adopt: Safe<Adopt>,
+        timer: Safe<Fill>,
+    },
+}
+
+/// One answer's lent buffers, by capacity: wire, frame, pieces and heads.
+#[derive(Clone, Copy)]
+struct Lend {
+    wire: usize,
+    frame: usize,
+    pieces: usize,
+    heads: usize,
+}
+
+impl Lend {
+    fn new(wire: usize, frame: usize, pieces: usize, heads: usize) -> Self {
+        Self {
+            wire,
+            frame,
+            pieces,
+            heads,
+        }
+    }
+
+    fn roomy() -> Self {
+        Self::new(64 * 1024, 64 * 1024, 16, 1)
+    }
+
+    /// Lends a sink of these capacities; answers the keys to its buffers.
+    fn sink(self, s: &mut Loans<FramerSink>) -> Keys {
+        Keys {
+            wire: s.wire(self.wire),
+            frame: s.frame(self.frame),
+            pieces: s.pieces(self.pieces),
+            heads: s.heads(self.heads),
+        }
+    }
+}
+
+/// The keys to one crossing's sink buffers.
+struct Keys {
+    wire: Buf<u8>,
+    frame: Buf<u8>,
+    pieces: Buf<FramePiece>,
+    heads: Buf<HeadSlots>,
+}
+
+/// What one answer said: its outcome, its wire bytes, each piece (bytes, flags), each head's reason
+/// phrase, its yield flags, the framing it named, and the whole frame buffer it was lent.
+struct Said {
+    outcome: Outcome,
+    wire: Vec<u8>,
+    pieces: Vec<(Vec<u8>, u16)>,
+    reasons: Vec<Vec<u8>>,
+    flags: u32,
+    framing: u64,
+    frame: Vec<u8>,
+}
+
+/// Reads one crossing's answer. The dispatcher judges every framer answer by the transport kind's
+/// checks (`check_framer`, its field blocks, its head slots) before it hands it back: an answer
+/// that fails them is a FAULT.
+fn said<In>(called: Called<'_, In, DoorOut>, k: &Keys) -> Said {
+    let a = match called {
+        Called::Ready(a) => a,
+        Called::Pending(p) => {
+            p.leak_loans();
+            panic!("a framer answered SHORT");
+        }
+    };
+    let outcome = a.outcome();
+    assert_ne!(
+        outcome,
+        Outcome::Fault,
+        "the answer passes the kind's check: {:?}",
+        a.error().map(String::from_utf8_lossy)
+    );
+    let y = a.get(|o| o.yielded);
+    let frame = a.read(&k.frame);
+    let span = |at: u64, len: u64| frame[at as usize..(at + len) as usize].to_vec();
+    Said {
+        outcome,
+        wire: a.read(&k.wire)[..y.wire_len as usize].to_vec(),
+        pieces: a.read(&k.pieces)[..y.pieces_len as usize]
+            .iter()
+            .map(|p| (span(p.offset, p.len), p.flags))
+            .collect(),
+        reasons: a.read(&k.heads)[..y.heads_len as usize]
+            .iter()
+            .map(|h| span(h.reason.offset, h.reason.len))
+            .collect(),
+        flags: y.flags,
+        framing: a.get(|o| o.framing),
+        frame: frame.to_vec(),
+    }
+}
+
+/// The test door, opened through the facade's host.
+struct Door {
+    // Dropped first (CLOSE runs), then the host that bound it.
+    t: Opened<Transport>,
+    _host: Host,
+}
+
+impl Door {
+    fn open() -> Self {
+        let host = Host::new(busbar_contract::services::test_caller_binding());
+        let t = host
+            .open(
+                Image::<Transport>::linked(MACRO_DOOR.door_fn()),
+                "ws-door-tests",
+                b"{}",
+            )
+            .expect("the test door opens");
+        Self { t, _host: host }
+    }
+
+    /// Closes the instance: the door's CLOSE answers READY.
+    fn shut(self) {
+        CLOSED.with(|c| c.set(None));
+        let Self { t, _host: host } = self;
+        drop(t);
+        assert_eq!(
+            CLOSED.with(Cell::get),
+            Some(Outcome::Ready),
+            "the instance closes"
+        );
+        drop(host);
+    }
+
+    /// [`fill`] `owed` into a sink of `l`, through the door: the answer.
+    fn fill(&mut self, owed: &mut Owed, l: Lend) -> Said {
+        OWED.with(|c| *c.borrow_mut() = Some(std::mem::take(owed)));
+        let mut i = Loans::<FramingIn>::new();
+        let mut keys = None;
+        i.sink(|s| keys = Some(l.sink(s)));
+        let keys = keys.expect("the sink was built");
+        let answer = said(self.t.call::<{ slot::TIMER }>(i), &keys);
+        assert_eq!(answer.outcome, Outcome::Ready);
+        *owed = OWED
+            .with(|c| c.borrow_mut().take())
+            .expect("the queue comes back");
+        answer
+    }
+
+    /// Run `f` on the open instance's state.
+    fn poke(&mut self, f: impl FnOnce(&Ws) + 'static) {
+        POKE.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+        match self.t.call::<{ slot::DETACH }>(Loans::<FramingIn>::new()) {
+            Called::Ready(a) => assert_eq!(a.outcome(), Outcome::Ready, "{:?}", a.error()),
+            Called::Pending(p) => {
+                p.leak_loans();
+                panic!("a poke answered SHORT");
+            }
+        }
+    }
+
+    /// `begin` on `side` toward `target`, with opening `fields`: the answer and the framing.
+    fn begin(
+        &mut self,
+        side: u32,
+        target: &str,
+        fields: &[(&[u8], &[u8])],
+        l: Lend,
+    ) -> (Said, u64) {
+        let mut i = Loans::<BeginIn>::new();
+        let mut keys = None;
+        i.side(side)
+            .scheme(SCHEME_PLAIN)
+            .target(target)
+            .sink(|s| keys = Some(l.sink(s)));
+        if !fields.is_empty() {
+            i.fields(|list| {
+                for &(name, value) in fields {
+                    list.push(|f| {
+                        f.name(name).value(value);
+                    });
+                }
+            });
+        }
+        let keys = keys.expect("the sink was built");
+        let answer = said(self.t.call::<{ slot::BEGIN }>(i), &keys);
+        let framing = answer.framing;
+        (answer, framing)
+    }
+
+    /// `ingest` of `bytes` (`end`: the carrier ended) on framing `token`; no bytes and no end is
+    /// the `YIELD_MORE` re-call.
+    fn ingest(&mut self, token: u64, bytes: &[u8], end: bool, l: Lend) -> Said {
+        let mut i = Loans::<IngestIn>::new();
+        let mut keys = None;
+        i.framing(token)
+            .end(u32::from(end))
+            .sink(|s| keys = Some(l.sink(s)));
+        i.bytes(bytes);
+        let keys = keys.expect("the sink was built");
+        said(self.t.call::<{ slot::INGEST }>(i), &keys)
+    }
+
+    /// `emit` of one whole binary message on framing `token`.
+    fn emit(&mut self, token: u64, bytes: &[u8], l: Lend) -> Said {
+        let mut i = Loans::<EmitIn>::new();
+        let mut keys = None;
+        i.framing(token)
+            .end_of_frame(1)
+            .sink(|s| keys = Some(l.sink(s)));
+        i.bytes(bytes);
+        let keys = keys.expect("the sink was built");
+        said(self.t.call::<{ slot::EMIT }>(i), &keys)
+    }
+
+    /// `finish` of framing `token`, an orderly close.
+    fn finish(&mut self, token: u64, l: Lend) -> Said {
+        let mut i = Loans::<FinishIn>::new();
+        let mut keys = None;
+        i.framing(token).sink(|s| keys = Some(l.sink(s)));
+        let keys = keys.expect("the sink was built");
+        said(self.t.call::<{ slot::FINISH }>(i), &keys)
+    }
+
+    /// An accepted framing past its upgrade.
+    fn accepted(&mut self) -> u64 {
+        let (_, token) = self.begin(SIDE_ACCEPT, "", &[], Lend::roomy());
+        let up = self.ingest(token, UPGRADE, false, Lend::roomy());
+        assert!(up.wire.starts_with(b"HTTP/1.1 101"));
+        token
+    }
+}
+
+const UPGRADE: &[u8] = b"GET /echo HTTP/1.1\r\nHost: svc.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+/// The far end's switching answer to the upgrade request `request`.
+fn switching(request: &[u8]) -> Vec<u8> {
+    let request = String::from_utf8_lossy(request);
+    let key = request
+        .lines()
+        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+        .expect("a key");
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {}\r\n\r\n",
+        tungstenite::handshake::derive_accept_key(key.as_bytes())
+    )
+    .into_bytes()
+}
+
+/// A response reason accompanies only its head's first piece and never stalls that piece.
+#[test]
+fn a_reason_rides_only_beside_its_heads_first_piece() {
+    let head = |reason: &[u8]| {
+        let mut head = Piece::plain(0, b"x-a: 1\r\n".to_vec(), true);
+        head.fields = true;
+        head.reason = Some(reason.to_vec());
+        head
+    };
+    let mut door = Door::open();
+    let mut run = |owed: &mut Owed, cap: usize| {
+        let o = door.fill(owed, Lend::new(0, cap, 4, 2));
+        let phrase = o.reasons.first().cloned();
+        (o.pieces.len(), o.reasons.len(), phrase)
+    };
+
+    let mut owed = Owed::default();
+    owed.pieces.push_back(head(b"Unauthorized"));
+    let (pieces, heads, _) = run(&mut owed, 13);
+    assert!(pieces >= 1, "the head moves");
+    assert_eq!(heads, 0, "without its phrase, which never goes out alone");
+
+    let mut owed = Owed::default();
+    owed.pieces
+        .push_back(Piece::plain(1, b"0123456789".to_vec(), true));
+    owed.pieces.push_back(head(b"Unauthorized"));
+    let (pieces, heads, _) = run(&mut owed, 24);
+    assert_eq!((pieces, heads), (1, 0), "only the first piece went");
+    assert!(owed.pieces[0].reason.is_some(), "the phrase waits");
+    let (pieces, heads, phrase) = run(&mut owed, 24);
+    assert_eq!((pieces, heads), (1, 1));
+    assert_eq!(phrase.as_deref(), Some(&b"Unauthorized"[..]));
+
+    let mut owed = Owed::default();
+    owed.pieces.push_back(head(b"Unauthorized"));
+    let (pieces, heads, phrase) = run(&mut owed, 64);
+    assert_eq!((pieces, heads), (1, 1));
+    assert_eq!(phrase.as_deref(), Some(&b"Unauthorized"[..]));
+    door.shut();
+}
+
+/// Finishing a framing whose operation panicked removes it from the framer.
+#[test]
+fn a_panicked_framing_is_forgotten_by_the_framer_at_its_finish() {
+    let mut door = Door::open();
+    let state = std::rc::Rc::new(std::cell::Cell::new(0));
+    let opened = std::rc::Rc::clone(&state);
+    door.poke(move |inst| {
+        let mut sink_out = Owed::default();
+        let mut c = Collect {
+            owed: &mut sink_out,
+            now: HostTime { unix_nanos: 0 },
+            opening: true,
+            direct: None,
+        };
+        let state = inst
+            .framer
+            .open_with(Side::Dial, "ws://127.0.0.1:9/x", &[], &mut c)
+            .expect("the dial opens");
+        opened.set(state);
+        let slot: OwedSlot = Arc::new(Mutex::new(Owed::default()));
+        inst.queues().insert(state, Arc::clone(&slot));
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = slot.lock();
+            panic!("an op panicked");
+        }));
+        assert!(slot.is_poisoned());
+    });
+    let state = state.get();
+    // A FINISH that lends no sink.
+    let mut i = Loans::<FinishIn>::new();
+    i.framing(state);
+    match door.t.call::<{ slot::FINISH }>(i) {
+        Called::Ready(a) => assert_eq!(a.outcome(), Outcome::Failed),
+        Called::Pending(p) => {
+            p.leak_loans();
+            panic!("a framer answered SHORT");
+        }
+    }
+    door.poke(move |inst| {
+        assert!(
+            !inst.queues().contains_key(&state),
+            "the door's queue is gone"
+        );
+        assert!(!inst.framer.holds(state), "the framer's state is gone too");
+    });
+    door.shut();
+}
+
+/// Hand `owed` over through a sink of the given caps, one fill at a time, until it is dry: every
+/// answer's wire run and frame pieces (bytes, flags), in order.
+fn drain_owed(
+    door: &mut Door,
+    owed: &mut Owed,
+    wire_cap: usize,
+    frame_cap: usize,
+) -> (Vec<u8>, Vec<(Vec<u8>, u16)>) {
+    let (mut wire_out, mut got) = (Vec::new(), Vec::new());
+    for _ in 0..1_000_000 {
+        let o = door.fill(owed, Lend::new(wire_cap, frame_cap, 4, 1));
+        wire_out.extend_from_slice(&o.wire);
+        got.extend(o.pieces);
+        if o.flags & YIELD_MORE == 0 {
+            return (wire_out, got);
+        }
+    }
+    panic!("a re-call never ran dry");
+}
+
+/// Large pieces and wire output are handed over intact and in order across recalls.
+#[test]
+fn a_large_piece_and_wire_are_handed_over_intact_across_recalls() {
+    let message: Vec<u8> = (0..1000_u32).map(|n| (n % 251) as u8).collect();
+    let wire_bytes: Vec<u8> = (0..700_u32).map(|n| (n % 241) as u8 + 1).collect();
+    let mut owed = Owed::default();
+    owed.push(&wire_bytes, true);
+    owed.pieces
+        .push_back(Piece::plain(7, message.clone(), true));
+    let mut door = Door::open();
+    let (wire, got) = drain_owed(&mut door, &mut owed, 100, 64);
+    assert_eq!(wire, wire_bytes);
+    let joined: Vec<u8> = got.iter().flat_map(|(b, _)| b.clone()).collect();
+    assert_eq!(joined, message);
+    assert!(got.len() >= 1000 / 64);
+    let last = got.len() - 1;
+    for (i, (_, flags)) in got.iter().enumerate() {
+        assert_eq!(
+            flags & PIECE_END_OF_FRAME != 0,
+            i == last,
+            "the end of the frame is stated on the last piece only"
+        );
+    }
+    assert!(owed.wire.is_empty() && owed.pieces.is_empty());
+    door.shut();
+}
+
+/// Partial handover retains the buffer without moving its remainder.
+#[test]
+fn handing_over_a_large_piece_or_wire_moves_no_remainder() {
+    let mut owed = Owed::default();
+    owed.push(&[0xAA; 300], true);
+    owed.pieces
+        .push_back(Piece::plain(1, vec![0xBB; 500], true));
+    let ptr = owed.pieces[0].bytes.as_ptr();
+    let mut door = Door::open();
+    let o = door.fill(&mut owed, Lend::new(100, 64, 4, 1));
+    assert_eq!(o.wire.len(), 100);
+    assert_eq!(o.wire, [0xAA; 100]);
+    assert_eq!(o.pieces.len(), 1);
+    assert_eq!(
+        owed.pieces[0].bytes.len(),
+        500,
+        "the piece's buffer is whole"
+    );
+    assert_eq!(owed.pieces[0].bytes.as_ptr(), ptr);
+    assert_eq!(owed.pieces[0].at, 64, "the piece reads on from the offset");
+    assert_eq!(owed.wire_at, 100, "the wire reads on from the offset");
+    assert_eq!(owed.wire.len(), 300, "the wire's buffer is whole");
+    assert!(
+        owed.wire[..100].iter().all(|&b| b == 0),
+        "the handed-over wire is wiped in place"
+    );
+    assert!(owed.wire[100..].iter().all(|&b| b == 0xAA));
+    door.shut();
+}
+
+/// Wire capacity follows its backlog rather than total throughput.
+#[test]
+fn the_wire_s_capacity_follows_its_backlog_not_its_throughput() {
+    let mut owed = Owed::default();
+    for _ in 0..500 {
+        owed.push(&[0x5A; 101], true);
+        owed.consume(100);
+        let backlog = owed.wire_owed().len();
+        assert!(
+            owed.wire.capacity() <= 2 * (backlog + 101),
+            "capacity {} for a backlog of {backlog}",
+            owed.wire.capacity()
+        );
+    }
+}
+
+/// A KEPT PIECE BUFFER GIVES BACK WHAT ONE LARGE MESSAGE GREW IT PAST [`KEEP_BYTES`]: a framing in
+/// steady state holds working-size spares, not its high-water mark eight times over.
+#[test]
+fn a_kept_piece_buffer_is_bounded() {
+    let mut owed = Owed::default();
+    owed.recycle(vec![7; 4 * 1024 * 1024]);
+    owed.recycle(Vec::with_capacity(1024));
+    assert_eq!(owed.spare.len(), 2, "both are kept");
+    for b in &owed.spare {
+        assert!(b.capacity() <= KEEP_BYTES, "kept at {} bytes", b.capacity());
+    }
+    assert!(
+        owed.spare[1].capacity() >= 1024,
+        "a working-size buffer is kept whole"
+    );
+}
+
+/// ONLY THE OPENING IS WIPED (PL10): the bytes a framing's opening owed (a dialled upgrade request
+/// carries its auth's credential lines) are wiped as they are handed over and when the buffer
+/// outgrows them; the message bytes owed after them are handed over as they are, never wiped.
+#[test]
+fn only_the_opening_is_wiped_as_it_is_handed_over() {
+    let mut owed = Owed::default();
+    owed.push(&[0xC5; 40], true);
+    owed.push(&[0x11; 10], false);
+    owed.consume(30);
+    assert!(
+        owed.wire[..30].iter().all(|&b| b == 0),
+        "the handed-over opening is wiped"
+    );
+
+    let big = vec![0x22; 4 * owed.wire.capacity()];
+    owed.push(&big, false);
+    assert_eq!(owed.secret, 10, "the opening bytes still owed stay marked");
+    owed.consume(15);
+    assert!(
+        owed.wire[..10].iter().all(|&b| b == 0),
+        "the rest of the opening is wiped"
+    );
+    assert!(
+        owed.wire[10..15].iter().all(|&b| b == 0x11),
+        "a message byte is handed over as it is"
+    );
+}
+
+/// A drained wire releases capacity grown beyond `KEEP_BYTES`.
+#[test]
+fn a_drained_wire_is_bounded() {
+    let mut owed = Owed::default();
+    owed.push(&vec![0x33; 4 * 1024 * 1024], false);
+    let all = owed.wire_owed().len();
+    owed.consume(all);
+    assert!(
+        owed.wire.capacity() <= KEEP_BYTES,
+        "kept at {} bytes",
+        owed.wire.capacity()
+    );
+    let mut owed = Owed::default();
+    owed.push(&[0x44; 1024], false);
+    let kept = owed.wire.capacity();
+    owed.consume(1024);
+    assert_eq!(
+        owed.wire.capacity(),
+        kept,
+        "a working-size buffer is kept whole"
+    );
+}
+
+/// The carrier's end reaches the framing machine through the plugin door.
+#[test]
+fn the_carriers_end_reaches_the_machine_through_the_door() {
+    let mut door = Door::open();
+    let token = door.accepted();
+    let end = door.ingest(token, &[], true, Lend::roomy());
+    assert_eq!(end.outcome, Outcome::Ready);
+    let (why, flags) = end.pieces.last().expect("an end piece");
+    assert_ne!(flags & PIECE_STREAM_FAILED, 0, "the stream ends failed");
+    assert_eq!(
+        why,
+        b"the carrier ended with no WebSocket closing handshake"
+    );
+    assert_ne!(end.flags & YIELD_ENDED, 0, "the connection ended");
+
+    let (_, token) = door.begin(SIDE_ACCEPT, "", &[], Lend::roomy());
+    let cut = door.ingest(token, b"GET /echo HTTP/1.1\r\nHost", true, Lend::roomy());
+    assert_eq!(cut.outcome, Outcome::Ready);
+    let (why, flags) = cut.pieces.last().expect("an end piece");
+    assert_ne!(flags & PIECE_STREAM_FAILED, 0);
+    assert_eq!(why, b"the WebSocket opening handshake failed");
+    assert_ne!(cut.flags & YIELD_ENDED, 0);
+    door.shut();
+}
+
+/// A finished framing is removed once its owed output drains.
+#[test]
+fn a_finished_framing_is_gone_once_drained() {
+    let mut door = Door::open();
+    let token = door.accepted();
+    let done = door.finish(token, Lend::roomy());
+    assert_eq!(done.flags & YIELD_MORE, 0, "drained");
+    door.poke(move |inst| {
+        assert!(
+            !inst.queues().contains_key(&token),
+            "the door's queue is gone"
+        );
+        assert!(!inst.framer.holds(token), "the framer's state is gone");
+    });
+
+    let token = door.accepted();
+    let first = door.finish(token, Lend::new(1, 64, 4, 1));
+    assert_ne!(first.flags & YIELD_MORE, 0, "the close is still owed");
+    door.poke(move |inst| {
+        assert!(inst.queues().contains_key(&token), "the backlog is kept");
+    });
+    let rest = door.finish(token, Lend::roomy());
+    assert_eq!(rest.flags & YIELD_MORE, 0);
+    assert!(!rest.wire.is_empty(), "the rest of the close went out");
+    door.poke(move |inst| {
+        assert!(!inst.queues().contains_key(&token), "gone once drained");
+    });
+    door.shut();
+}
+
+/// Only a dial's opening is marked secret through the door.
+#[test]
+fn only_a_dials_opening_is_marked_secret_through_the_door() {
+    let mut door = Door::open();
+    let (opened, token) = door.begin(
+        SIDE_DIAL,
+        "ws://svc.test/x",
+        &[(b"authorization", b"Bearer sk-door-secret")],
+        Lend::new(16, 64, 4, 1),
+    );
+    assert_ne!(opened.flags & YIELD_MORE, 0, "most of the request is owed");
+    door.poke(move |inst| {
+        let slot = inst.queues().get(&token).cloned().expect("a queue");
+        let owed = slot.lock().expect("unpoisoned");
+        assert!(owed.secret > owed.wire_at, "the owed opening is marked");
+        assert_eq!(owed.secret, owed.wire.len(), "all of it");
+    });
+    let mut request = opened.wire;
+    loop {
+        let more = door.ingest(token, &[], false, Lend::new(16, 64, 4, 1));
+        request.extend_from_slice(&more.wire);
+        if more.flags & YIELD_MORE == 0 {
+            break;
+        }
+    }
+    door.ingest(token, &switching(&request), false, Lend::roomy());
+    let sent = door.emit(token, &[0x5A; 64], Lend::new(4, 64, 4, 1));
+    assert_ne!(sent.flags & YIELD_MORE, 0, "most of the message is owed");
+    door.poke(move |inst| {
+        let slot = inst.queues().get(&token).cloned().expect("a queue");
+        let owed = slot.lock().expect("unpoisoned");
+        assert!(!owed.wire_owed().is_empty());
+        assert_eq!(owed.secret, 0, "a message is never marked");
+    });
+    door.shut();
+}
+
+/// A dialed response head's reason reaches the host's head slots.
+#[test]
+fn a_dialled_heads_reason_reaches_the_head_slots() {
+    let mut door = Door::open();
+    let (_, token) = door.begin(SIDE_DIAL, "ws://svc.test/x", &[], Lend::roomy());
+    let heard = door.ingest(
+        token,
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+        false,
+        Lend::roomy(),
+    );
+    assert_eq!(heard.reasons, [b"Unauthorized".to_vec()]);
+    assert_ne!(heard.pieces[0].1 & PIECE_FIELDS, 0, "beside the head");
+    door.shut();
+}
+
+/// A head's reason phrase that finds the host's head slots taken is deferred, not dropped.
+#[test]
+fn a_second_heads_reason_is_deferred_when_the_head_slots_are_taken() {
+    let mut door = Door::open();
+    let (_, token) = door.begin(SIDE_DIAL, "ws://svc.test/x", &[], Lend::roomy());
+    let lend = Lend::new(64 * 1024, 64 * 1024, 16, 1);
+    let mut heard = door.ingest(
+        token,
+        b"HTTP/1.1 103 Early Hints\r\nX-Hint: yes\r\n\r\nHTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+        false,
+        lend,
+    );
+    let mut reasons = heard.reasons.clone();
+    for _ in 0..8 {
+        if heard.flags & YIELD_MORE == 0 {
+            break;
+        }
+        heard = door.ingest(token, &[], false, lend);
+        reasons.extend(heard.reasons.clone());
+    }
+    assert_eq!(reasons, [b"Early Hints".to_vec(), b"Unauthorized".to_vec()]);
+    door.shut();
+}
+
+/// An opening buffer is freed and wiped.
+#[test]
+fn an_opening_buffer_is_freed_and_wiped_on_linux() {
+    use crate::faults_tests::freed_wiped;
+    const SECRET: &[u8] = b"Bearer sk-wipe-me";
+    let mut owed = Owed::default();
+    owed.push(SECRET, true);
+    let (at, len) = (owed.wire.as_ptr(), owed.wire.len());
+    let big = vec![0x22; 4 * owed.wire.capacity()];
+    assert_eq!(
+        freed_wiped(at, len, SECRET, || owed.push(&big, false)),
+        Some(true),
+        "the outgrown buffer is freed, and wiped before it is"
+    );
+    let (at, len) = (owed.wire.as_ptr(), owed.wire.len());
+    assert_eq!(
+        freed_wiped(at, len, SECRET, || drop(owed)),
+        Some(true),
+        "the buffer is freed with the queue, and wiped before it is"
+    );
+}
+
+/// A failed piece too big for the room left behind other bytes waits for a fill of its own, and is
+/// cut to that fill's room.
+#[test]
+fn a_failed_piece_too_big_for_the_room_left_waits_for_a_fill_of_its_own() {
+    let mut door = Door::open();
+    let mut run = |owed: &mut Owed| {
+        let o = door.fill(owed, Lend::new(0, 10, 4, 1));
+        let lens: Vec<_> = o.pieces.iter().map(|(bytes, _)| bytes.len()).collect();
+        (lens, o.frame)
+    };
+    let mut owed = Owed::default();
+    owed.pieces
+        .push_back(Piece::plain(1, b"0123".to_vec(), true));
+    let mut failed = Piece::plain(1, vec![b'x'; 20], true);
+    failed.failed = true;
+    owed.pieces.push_back(failed);
+    let (lens, _) = run(&mut owed);
+    assert_eq!(lens, [4], "only the first piece went");
+    assert_eq!(owed.pieces.len(), 1);
+    let (lens, frame) = run(&mut owed);
+    assert_eq!(lens, [10], "the failed piece is cut to the room");
+    assert_eq!(frame, vec![b'x'; 10]);
+    door.shut();
+}

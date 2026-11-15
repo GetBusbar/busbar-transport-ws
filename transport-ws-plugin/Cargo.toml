@@ -36,8 +36,10 @@ busbar-plugin-test = { workspace = true, features = ["target"] }
 # serves the same accept-side wire as the cdylib. Cargo (resolver 2) unifies it onto this
 # workspace's test builds; a shipped build never has it.
 busbar-transport-ws = { path = "../transport-ws", features = ["test-seeded"] }
-# Core's dispatcher, reached directly only by the published Statement suite (`tests/conformance.rs`
-# and its support modules) until its raw-ABI cases move onto the facade's host (handoff p-ws).
+# Core's dispatcher, reached directly only by the published Statement transcript
+# (`tests/support/framer.rs`): it crosses lifecycle slots and an unopened and a closed instance,
+# counts crossings and reads the dropped image's door address, which the facade does not serve yet
+# (core ask, handoff p-ws). Every other suite case runs on the facade.
 busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 
 busbar-contract = { workspace = true, features = ["test-seal"] }

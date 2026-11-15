@@ -1,107 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Fault isolation, secret wiping, and allocation checks for the transport.
+//! Fault isolation, secret wiping, and allocation checks for the transport. Allocations and frees
+//! are watched by the plugin test facade's one test allocator ([`Watch`]), and the door is entered
+//! through the facade's host: core's real admission and dispatcher, with no `unsafe`
+//! (SDK-SAFE-TEST-HOST 3.2, 3.4). The claim rows the door's Statement publishes are read in
+//! `tests/door.rs`: the facade has no safe Statement view yet.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::io::{Read, Write};
-use std::mem::zeroed;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-#[cfg(target_os = "linux")]
-use std::{fs::File, os::unix::fs::FileExt, sync::OnceLock};
 
-use crate::door::{Begin, Emit, Ingest, Ws};
 use crate::frame::{Framed, FramerOut, HostTime, Side};
-use crate::meta;
 use crate::transport::WsFramer;
-use busbar_contract::abi::mechanism::call::{AbiStr, Outcome};
-use busbar_contract::abi::mechanism::lifecycle::{slot as life, OpenIn, OpenOut};
-use busbar_contract::abi::sdk::door::Entry;
-use busbar_contract::abi::sdk::transport::form_codes;
-use busbar_contract::abi::sdk::Safe;
+use busbar_contract::abi::host::service::SCHEME_PLAIN;
+use busbar_contract::abi::mechanism::call::Outcome;
 use busbar_contract::abi::transport::{
-    slot, BeginIn, Claim, EmitIn, FramePiece, FramerOut as DoorOut, FramerSink, IngestIn,
-    TransportTail, SIDE_ACCEPT, UNIT0_UPGRADE, YIELD_MORE,
+    slot, BeginIn, EmitIn, FramerOut as DoorOut, FramerSink, FramerYield, IngestIn, SIDE_ACCEPT,
+    YIELD_MORE,
+};
+use busbar_plugin_test::{
+    Answer, Buf, Called, Host, Image, Loans, Opened, Pending, Transport, Watch,
 };
 use tungstenite::protocol::Role;
 use tungstenite::{Bytes, Message, WebSocket};
 
+/// THE ONE TEST ALLOCATOR of this crate's unit tests: it counts allocations while armed, and reads
+/// a watched block as it is freed.
+#[global_allocator]
+static WATCH: Watch = Watch::new();
+
 const UPGRADE: &[u8] = b"GET /echo HTTP/1.1\r\nHost: svc.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-
-fn text(s: &AbiStr) -> &'static [u8] {
-    if s.len == 0 {
-        return &[];
-    }
-    // SAFETY: the Statement's strings are `'static` plugin data of their stated length.
-    unsafe { std::slice::from_raw_parts(s.ptr, s.len) }
-}
-
-fn claims() -> (Vec<String>, &'static [Claim]) {
-    let st = crate::door::STATEMENT;
-    // SAFETY: the Statement's claim list and kind tail are this crate's `'static` data.
-    let names: &[AbiStr] = unsafe { std::slice::from_raw_parts(st.claims, st.claims_len) };
-    let tail = unsafe { &*st.kind_tail.cast::<TransportTail>() };
-    let rows: &[Claim] =
-        unsafe { std::slice::from_raw_parts(tail.claim_rows, tail.claim_rows_len) };
-    let names = names
-        .iter()
-        .map(|n| String::from_utf8_lossy(text(n)).into_owned())
-        .collect();
-    (names, rows)
-}
-
-/// The transport claims both `ws` and `wss`.
-#[test]
-fn ws_claims_ws_and_wss() {
-    let (names, rows) = claims();
-    assert_eq!(names, ["ws", "wss"]);
-    assert_eq!(rows.len(), names.len(), "one row per claim");
-}
-
-/// Every claim row agrees with the transport's declaration.
-#[test]
-fn every_claim_row_states_the_declaration() {
-    const N: usize = meta::SELECTOR_FORMS.len();
-    let forms: [u8; N] = form_codes(meta::SELECTOR_FORMS);
-    let facts: Vec<&[u8]> = meta::TRANSPORT_FACTS.iter().map(|f| f.as_bytes()).collect();
-    let (_, rows) = claims();
-    assert!(!rows.is_empty());
-    for row in rows {
-        assert_eq!(text(&row.selector_forms), forms, "selector forms");
-        assert!(
-            text(&row.egress_selector_forms).is_empty(),
-            "no egress forms"
-        );
-        // SAFETY: `facts_len` `'static` strings at `facts`.
-        let stated: Vec<&[u8]> = if row.facts_len == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(row.facts, row.facts_len) }
-                .iter()
-                .map(text)
-                .collect()
-        };
-        assert_eq!(stated, facts, "transport facts");
-        assert_eq!(row.session, u8::from(meta::SESSION), "session");
-        assert_eq!(
-            row.session_bound,
-            u8::from(meta::SESSION_BOUND),
-            "session_bound"
-        );
-        assert_eq!(
-            row.unit0_trigger, UNIT0_UPGRADE,
-            "unit 0 opens at the upgrade"
-        );
-        assert_eq!(row.status_at, 0, "no status leg");
-        assert!(
-            text(&row.status_namespace).is_empty(),
-            "no status numbering"
-        );
-    }
-}
 
 /// What one framer call said.
 #[derive(Default)]
@@ -260,341 +189,135 @@ fn a_panic_in_one_framing_leaves_the_others_working() {
     assert!(matches!(later, Ok(Ok(()))), "and writes");
 }
 
-/// Counts every allocation (and reallocation) the CURRENT thread makes while its count is on, so
-/// the tests of this binary running side by side never count each other.
-struct Counting;
-
-/// An allocation's base, its greatest known initialized prefix, and its secret marker.
-type Watch = (usize, usize, &'static [u8]);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Observation {
-    #[cfg(target_os = "linux")]
-    Wiped,
-    #[cfg(target_os = "linux")]
-    Unwiped,
-    #[cfg(target_os = "linux")]
-    Bounds,
-    #[cfg(target_os = "linux")]
-    MissingReader,
-    #[cfg(target_os = "linux")]
-    ShortRead,
-    #[cfg(target_os = "linux")]
-    ReadError,
-    #[cfg(target_os = "linux")]
-    Reentered,
-    #[cfg(not(target_os = "linux"))]
-    Unsupported,
-}
-
-#[cfg(target_os = "linux")]
-static MEMORY: OnceLock<File> = OnceLock::new();
-
-const SECRET_MAX: usize = 128;
-
-thread_local! {
-    static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
-    static WATCH: Cell<Option<Watch>> = const { Cell::new(None) };
-    static WATCHED: Cell<Option<Observation>> = const { Cell::new(None) };
-    #[cfg(target_os = "linux")]
-    static READING: Cell<bool> = const { Cell::new(false) };
-    #[cfg(target_os = "linux")]
-    static REENTERED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Watch a live allocation's base and a prefix known to have been initialized, even if its Vec was
-/// subsequently cleared.
-pub(crate) fn watch_free(ptr: *const u8, len: usize, secret: &'static [u8]) {
-    assert!(!ptr.is_null() && len >= secret.len());
-    assert!((1..=SECRET_MAX).contains(&secret.len()));
-    #[cfg(target_os = "linux")]
-    MEMORY.get_or_init(|| File::open("/proc/self/mem").expect("open the Linux wipe observer"));
-    WATCHED.with(|w| w.set(None));
-    WATCH.with(|w| {
-        let len = match w.get() {
-            Some((address, prior, marker)) => {
-                assert_eq!(
-                    address, ptr as usize,
-                    "the preceding watched allocation has not freed"
-                );
-                assert_eq!(marker, secret);
-                prior.max(len)
-            }
-            None => len,
-        };
-        w.set(Some((ptr as usize, len, secret)));
+/// Whether the block at `at` (its first `len` bytes known initialized) no longer held `secret`
+/// when `free` freed it: `Some(true)` freed wiped, `Some(false)` freed with the secret in it,
+/// `None` not freed by `free`.
+pub(crate) fn freed_wiped(
+    at: *const u8,
+    len: usize,
+    secret: &'static [u8],
+    free: impl FnOnce(),
+) -> Option<bool> {
+    let freed = WATCH.armed(secret, || {
+        WATCH.block(at, len);
+        free();
     });
+    freed.block.map(|b| !b.canary)
 }
 
-/// Require the actual free on every platform and a complete Linux byte observation.
-pub(crate) fn assert_freed_wiped() {
-    let observed = WATCHED.with(Cell::get);
-    assert!(
-        observed.is_some(),
-        "the watched allocation must actually be freed"
-    );
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        observed,
-        Some(Observation::Wiped),
-        "complete pre-free OS observation"
-    );
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert_eq!(observed, Some(Observation::Unsupported));
-        eprintln!(
-            "wipe-proof gap: matched free only; physical-byte proof requires the Linux observer"
-        );
-    }
+/// A roomy sink buffer's bytes.
+const ROOM: usize = 64 * 1024;
+
+/// The sink a roomy host lends: wire and frame buffers of `ROOM` bytes, 64 piece slots. Answers
+/// the keys to the wire and the frame.
+fn roomy(s: &mut Loans<FramerSink>) -> (Buf<u8>, Buf<u8>) {
+    let wire = s.wire(ROOM);
+    let frame = s.frame(ROOM);
+    s.pieces(64);
+    s.now_monotonic_ns(3_000_000_000)
+        .now_unix_ns(1_790_000_000_000_000_000);
+    (wire, frame)
 }
 
-#[cfg(target_os = "linux")]
-fn read_reentered_allocator() -> bool {
-    READING
-        .try_with(|reading| {
-            if reading.get() {
-                let _ = REENTERED.try_with(|flag| flag.set(true));
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false)
+/// A framer answer that must be READY with nothing owed: its yield.
+fn answered<In>(a: &Answer<'_, In, DoorOut>) -> FramerYield {
+    assert_eq!(a.outcome(), Outcome::Ready, "{:?}", a.error());
+    let y = a.get(|o| o.yielded);
+    assert_eq!(y.flags & YIELD_MORE, 0, "a roomy sink holds it all");
+    y
 }
 
-#[cfg(target_os = "linux")]
-fn observe((address, len, secret): Watch, allocation_size: usize) -> Observation {
-    if len > allocation_size || address.checked_add(len).is_none() {
-        return Observation::Bounds;
-    }
-    let Some(memory) = MEMORY.get() else {
-        return Observation::MissingReader;
-    };
-    let Ok(address) = u64::try_from(address) else {
-        return Observation::Bounds;
-    };
-    let mut chunk = [0_u8; 4096 + SECRET_MAX - 1];
-    let (mut offset, mut carried, mut held) = (0, 0, false);
-    while offset < len {
-        let count = (len - offset).min(4096);
-        let Some(at) = address.checked_add(offset as u64) else {
-            return Observation::Bounds;
-        };
-        match memory.read_at(&mut chunk[carried..carried + count], at) {
-            Ok(read) if read == count => {}
-            Ok(_) => return Observation::ShortRead,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Observation::ReadError,
-        }
-        let total = carried + count;
-        held |= chunk[..total]
-            .windows(secret.len())
-            .any(|run| run == secret);
-        carried = total.min(secret.len() - 1);
-        chunk.copy_within(total - carried..total, 0);
-        offset += count;
-    }
-    if held {
-        Observation::Unwiped
-    } else {
-        Observation::Wiped
-    }
+/// A framer answered SHORT, which no framer op may.
+fn short<In, O>(p: Pending<In, O>) -> ! {
+    p.leak_loans();
+    panic!("a framer answered SHORT");
 }
 
-/// The kernel copies only the registered initialized prefix into initialized stack storage, before
-/// the allocator releases it.
-fn inspect(ptr: *mut u8, allocation_size: usize) {
-    let _ = WATCH.try_with(|w| {
-        let Some(watch) = w.get().filter(|(at, _, _)| *at == ptr as usize) else {
-            return;
-        };
-        w.set(None);
-        #[cfg(target_os = "linux")]
-        let observed = READING
-            .try_with(|reading| {
-                if reading.replace(true) {
-                    return Observation::Reentered;
-                }
-                let _ = REENTERED.try_with(|flag| flag.set(false));
-                let observed = observe(watch, allocation_size);
-                reading.set(false);
-                if REENTERED.try_with(Cell::get).unwrap_or(true) {
-                    Observation::Reentered
-                } else {
-                    observed
-                }
-            })
-            .unwrap_or(Observation::Reentered);
-        #[cfg(not(target_os = "linux"))]
-        let observed = {
-            let _ = (watch, allocation_size);
-            Observation::Unsupported
-        };
-        let _ = WATCHED.try_with(|r| r.set(Some(observed)));
-    });
+/// One INGEST of `bytes` on `framing` (none: the bare crossing), its loans built ahead of any
+/// measured scope, and the keys to the wire and frame it reads back.
+fn ingest_loans(framing: u64, bytes: &[u8]) -> (Loans<IngestIn>, (Buf<u8>, Buf<u8>)) {
+    let mut i = Loans::<IngestIn>::new();
+    let mut keys = None;
+    i.framing(framing).sink(|s| keys = Some(roomy(s)));
+    i.bytes(bytes);
+    (i, keys.expect("the sink was built"))
 }
 
-fn bump() {
-    let _ = COUNT.try_with(|c| {
-        if let Some(n) = c.get() {
-            c.set(Some(n + 1));
-        }
-    });
+/// One whole binary message out on `framing`, likewise.
+fn emit_loans(framing: u64, message: &[u8]) -> (Loans<EmitIn>, (Buf<u8>, Buf<u8>)) {
+    let mut i = Loans::<EmitIn>::new();
+    let mut keys = None;
+    i.framing(framing)
+        .end_of_frame(1)
+        .sink(|s| keys = Some(roomy(s)));
+    i.bytes(message);
+    (i, keys.expect("the sink was built"))
 }
 
-// SAFETY: allocation/free layouts are forwarded unchanged to System. A watched realloc uses the
-// trait's allocate/copy/free strategy so its old allocation is observed before physical free.
-// The watch only asks the kernel to copy a registered, previously initialized prefix to initialized
-// stack storage, bounded by the allocator's layout. No Rust source-memory reference is formed.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        #[cfg(target_os = "linux")]
-        read_reentered_allocator();
-        bump();
-        // SAFETY: the caller's layout, passed on.
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        #[cfg(target_os = "linux")]
-        let reentered = read_reentered_allocator();
-        #[cfg(not(target_os = "linux"))]
-        let reentered = false;
-        if !reentered {
-            inspect(ptr, layout.size());
-        }
-        // SAFETY: as allocated above.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        #[cfg(target_os = "linux")]
-        read_reentered_allocator();
-        bump();
-        let watched = WATCH
-            .try_with(|w| w.get().is_some_and(|(at, _, _)| at == ptr as usize))
-            .unwrap_or(false);
-        if watched {
-            // SAFETY: GlobalAlloc's caller guarantees this new layout and nonzero size.
-            let next = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-            // SAFETY: allocate/copy/free is GlobalAlloc's default reallocation strategy. Raw
-            // copying preserves uninitialized bytes without creating a Rust source reference.
-            let grown = unsafe { System.alloc(next) };
-            if !grown.is_null() {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(ptr, grown, layout.size().min(new_size));
-                }
-                unsafe {
-                    self.dealloc(ptr, layout);
-                }
-            }
-            return grown;
-        }
-        // SAFETY: as allocated above.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
-fn z<T>() -> T {
-    // SAFETY: plain C data; all-zero is valid.
-    unsafe { zeroed() }
-}
-
-/// The door's own slots, entered as its trampoline enters them but outside it: the count is the
-/// door's and the framer's logic, not the crossing's log capture (whose cost is the SDK's).
-struct Host {
-    inst: *mut c_void,
-    wire: Vec<u8>,
-    frame: Vec<u8>,
-    pieces: Vec<FramePiece>,
+/// The `ws` door opened through the facade's host, with one accepted framing past its upgrade.
+/// Every crossing is the dispatcher's: its own cost (the frame, the answer's lease, the image's
+/// log capture) is the bare crossing measured below, held apart from the framer's.
+struct Door {
+    // Dropped first (CLOSE runs), then the host that bound it.
+    t: Opened<Transport>,
+    _host: Host,
     framing: u64,
 }
 
-impl Host {
-    /// An open instance with one accepted framing past its upgrade, and roomy buffers.
+impl Door {
     fn accepted() -> Self {
-        let i: OpenIn = z();
-        let mut o: OpenOut = z();
-        // SAFETY: no instance yet, and an `in` lending nothing.
-        let r = unsafe {
-            Safe::<busbar_contract::abi::sdk::life::Open<Ws>>::enter(
-                std::ptr::null_mut(),
-                life::OPEN,
-                &i,
-                &mut o,
-            )
-        };
-        assert_eq!(r, Outcome::Ready);
-        let mut host = Host {
-            inst: o.instance,
-            wire: vec![0; 64 * 1024],
-            frame: vec![0; 64 * 1024],
-            pieces: vec![z(); 64],
+        let host = Host::new(busbar_contract::services::test_caller_binding());
+        let t = host
+            .open(Image::<Transport>::linked(crate::door), "ws-faults", b"{}")
+            .expect("the ws door opens");
+        let mut door = Self {
+            t,
+            _host: host,
             framing: 0,
         };
-        let mut b: BeginIn = z();
-        b.side = SIDE_ACCEPT;
-        b.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-        b.target = AbiStr {
-            ptr: std::ptr::null(),
-            len: 0,
+        let mut b = Loans::<BeginIn>::new();
+        b.side(SIDE_ACCEPT).scheme(SCHEME_PLAIN).sink(|s| {
+            roomy(s);
+        });
+        door.framing = match door.t.call::<{ slot::BEGIN }>(b) {
+            Called::Ready(a) => {
+                assert_eq!(a.outcome(), Outcome::Ready, "{:?}", a.error());
+                a.get(|o| o.framing)
+            }
+            Called::Pending(p) => short(p),
         };
-        b.sink = host.sink();
-        let mut bo: DoorOut = z();
-        // SAFETY: the instance `open` answered, and the host's buffers lent in the sink.
-        let r = unsafe { Safe::<Begin>::enter(host.inst, slot::BEGIN, &b, &mut bo) };
-        assert_eq!(r, Outcome::Ready);
-        host.framing = bo.framing;
-        let answer = host.ingest(UPGRADE);
-        assert!(host.wire[..answer.yielded.wire_len as usize].starts_with(b"HTTP/1.1 101"));
-        host
-    }
-
-    fn sink(&mut self) -> FramerSink {
-        FramerSink {
-            wire: self.wire.as_mut_ptr(),
-            wire_cap: self.wire.len(),
-            frame: self.frame.as_mut_ptr(),
-            frame_cap: self.frame.len(),
-            pieces: self.pieces.as_mut_ptr(),
-            pieces_cap: self.pieces.len(),
-            now_monotonic_ns: 3_000_000_000,
-            now_unix_ns: 1_790_000_000_000_000_000,
-            heads: std::ptr::null_mut(),
-            heads_cap: 0,
+        let (i, (wire, _)) = ingest_loans(door.framing, UPGRADE);
+        match door.t.call::<{ slot::INGEST }>(i) {
+            Called::Ready(a) => {
+                let y = answered(&a);
+                let len = usize::try_from(y.wire_len).expect("a wire length");
+                assert!(a.read(&wire)[..len].starts_with(b"HTTP/1.1 101"));
+            }
+            Called::Pending(p) => short(p),
         }
+        door
     }
 
-    /// One ingest of `bytes` (none: the bare crossing); every answer fits the sink in one call.
-    fn ingest(&mut self, bytes: &[u8]) -> DoorOut {
-        let mut i: IngestIn = z();
-        i.framing = self.framing;
-        i.bytes = bytes.as_ptr();
-        i.len = bytes.len();
-        i.sink = self.sink();
-        let mut o: DoorOut = z();
-        // SAFETY: the instance `open` answered, and the host's buffers lent in the sink.
-        let r = unsafe { Safe::<Ingest>::enter(self.inst, slot::INGEST, &i, &mut o) };
-        assert_eq!(r, Outcome::Ready);
-        assert_eq!(o.yielded.flags & YIELD_MORE, 0, "a roomy sink holds it all");
-        o
-    }
-
-    /// One whole binary message out.
-    fn emit(&mut self, message: &[u8]) -> DoorOut {
-        let mut i: EmitIn = z();
-        i.framing = self.framing;
-        i.bytes = message.as_ptr();
-        i.len = message.len();
-        i.end_of_frame = 1;
-        i.sink = self.sink();
-        let mut o: DoorOut = z();
-        // SAFETY: the instance `open` answered, and the host's buffers lent in the sink.
-        let r = unsafe { Safe::<Emit>::enter(self.inst, slot::EMIT, &i, &mut o) };
-        assert_eq!(r, Outcome::Ready);
-        assert_eq!(o.yielded.flags & YIELD_MORE, 0, "a roomy sink holds it all");
-        o
+    /// Allocations per crossing, in steady state, on this thread: 64 to warm up, then `ROUNDS`
+    /// counted. Each crossing's loans are built before the counted scope: building them is the
+    /// test's cost, not the door's.
+    fn per_crossing<I, K>(
+        &mut self,
+        prepare: impl Fn(u64) -> (Loans<I>, K),
+        cross: impl Fn(&mut Opened<Transport>, Loans<I>, &K),
+    ) -> f64 {
+        for _ in 0..64 {
+            let (loans, keys) = prepare(self.framing);
+            cross(&mut self.t, loans, &keys);
+        }
+        let mut prepared: Vec<(Loans<I>, K)> = (0..ROUNDS).map(|_| prepare(self.framing)).collect();
+        let t = &mut self.t;
+        let counted = WATCH.armed_here(b"", || {
+            while let Some((loans, keys)) = prepared.pop() {
+                cross(&mut *t, loans, &keys);
+            }
+        });
+        counted.allocs as f64 / ROUNDS as f64
     }
 }
 
@@ -616,12 +339,12 @@ fn per_call<T>(state: &mut T, op: &mut dyn FnMut(&mut T)) -> f64 {
     for _ in 0..64 {
         op(state);
     }
-    COUNT.with(|c| c.set(Some(0)));
-    for _ in 0..ROUNDS {
-        op(state);
-    }
-    let n = COUNT.with(|c| c.replace(None)).unwrap_or(0);
-    n as f64 / ROUNDS as f64
+    let counted = WATCH.armed_here(b"", || {
+        for _ in 0..ROUNDS {
+            op(state);
+        }
+    });
+    counted.allocs as f64 / ROUNDS as f64
 }
 
 /// An in-memory socket for the protocol library alone, read and written as the framer's pipe is.
@@ -672,21 +395,32 @@ fn a_steady_framing_adds_no_allocation_of_its_own_per_message() {
         ws.get_mut().outbound.clear();
     });
 
-    let mut host = Host::accepted();
+    let mut door = Door::accepted();
 
-    let crossing = per_call(&mut host, &mut |h| {
-        let o = h.ingest(&[]);
-        assert_eq!(o.yielded.pieces_len, 0);
-    });
-    let inbound = per_call(&mut host, &mut |h| {
-        let o = h.ingest(&frame);
-        assert_eq!(o.yielded.pieces_len, 1, "one message, one piece");
-        assert_eq!(&h.frame[..32], TEXT);
-    });
-    let outbound = per_call(&mut host, &mut |h| {
-        let o = h.emit(&message);
-        assert!(o.yielded.wire_len > 32, "the message goes out");
-    });
+    let crossing = door.per_crossing(
+        |framing| ingest_loans(framing, &[]),
+        |t, i, _| match t.call::<{ slot::INGEST }>(i) {
+            Called::Ready(a) => assert_eq!(answered(&a).pieces_len, 0),
+            Called::Pending(p) => short(p),
+        },
+    );
+    let inbound = door.per_crossing(
+        |framing| ingest_loans(framing, &frame),
+        |t, i, (_, text)| match t.call::<{ slot::INGEST }>(i) {
+            Called::Ready(a) => {
+                assert_eq!(answered(&a).pieces_len, 1, "one message, one piece");
+                assert_eq!(&a.read(text)[..32], TEXT);
+            }
+            Called::Pending(p) => short(p),
+        },
+    );
+    let outbound = door.per_crossing(
+        |framing| emit_loans(framing, &message),
+        |t, i, _| match t.call::<{ slot::EMIT }>(i) {
+            Called::Ready(a) => assert!(answered(&a).wire_len > 32, "the message goes out"),
+            Called::Pending(p) => short(p),
+        },
+    );
     println!(
         "PROOF allocations per call: crossing {crossing}; ingest {inbound} (library {library_in}); \
          emit {outbound} (library {library_out})"
@@ -755,7 +489,7 @@ fn an_emit_after_the_peers_close_finds_the_connection_closed() {
     assert_eq!(r, Err(TransportError::Closed));
 }
 
-/// The pipe containing a dial's upgrade request is freed and wiped after handover on Linux.
+/// The pipe containing a dial's upgrade request is freed and wiped after handover.
 #[test]
 fn the_pipe_that_wrote_the_upgrade_request_is_freed_and_wiped_on_linux() {
     const SECRET: &[u8] = b"Bearer sk-start-secret";
@@ -777,12 +511,13 @@ fn the_pipe_that_wrote_the_upgrade_request_is_freed_and_wiped_on_linux() {
         cap >= initialized,
         "the block that held the complete request"
     );
-    watch_free(ptr, initialized, SECRET);
-    f.forget(s);
-    assert_freed_wiped();
+    assert_eq!(
+        freed_wiped(ptr, initialized, SECRET, || f.forget(s)),
+        Some(true),
+        "the pipe is freed, and wiped before it is"
+    );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_wipe_observer_requires_a_real_free_and_complete_read_of_the_initialized_prefix() {
     use zeroize::Zeroize;
@@ -790,42 +525,49 @@ fn a_wipe_observer_requires_a_real_free_and_complete_read_of_the_initialized_pre
     let mut payload = Vec::with_capacity(16384);
     payload.resize(8193, b'!');
     payload[4090..4090 + SECRET.len()].copy_from_slice(SECRET);
-    watch_free(payload.as_ptr(), payload.len(), SECRET);
-    assert_eq!(WATCHED.with(Cell::get), None, "registration is not a free");
+    let (at, len) = (payload.as_ptr(), payload.len());
+    assert_eq!(
+        freed_wiped(at, len, SECRET, || {}),
+        None,
+        "registration is not a free"
+    );
     payload.zeroize();
-    drop(payload);
-    assert_freed_wiped();
+    assert_eq!(freed_wiped(at, len, SECRET, || drop(payload)), Some(true));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn an_unwiped_old_secret_is_detected_after_clear_and_a_shorter_initialized_reuse() {
     const SECRET: &[u8] = b"observer-secret";
     let mut payload = Vec::with_capacity(16384);
     payload.resize(8193, b'!');
     payload[4090..4090 + SECRET.len()].copy_from_slice(SECRET);
-    watch_free(payload.as_ptr(), payload.len(), SECRET);
-    payload.clear();
-    payload.extend_from_slice(&[0; 32]);
-    watch_free(payload.as_ptr(), payload.len(), SECRET);
-
-    drop(payload);
-    assert_eq!(WATCHED.with(Cell::get), Some(Observation::Unwiped));
+    // The greatest prefix known initialized is watched: the reuse below writes less of it.
+    let (at, len) = (payload.as_ptr(), payload.len());
+    let freed = freed_wiped(at, len, SECRET, || {
+        payload.clear();
+        payload.extend_from_slice(&[0; 32]);
+        drop(payload);
+    });
+    assert_eq!(freed, Some(false));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_watched_growth_observes_the_actual_old_free_before_the_new_payload_is_wiped() {
     use zeroize::Zeroize;
     const SECRET: &[u8] = b"observer-secret";
     let mut payload = SECRET.to_vec();
-    watch_free(payload.as_ptr(), payload.len(), SECRET);
-    payload.reserve(4096);
-    assert_eq!(WATCHED.with(Cell::get), Some(Observation::Unwiped));
-    watch_free(payload.as_ptr(), payload.len(), SECRET);
-    payload.zeroize();
-    drop(payload);
-    assert_freed_wiped();
+    let (at, len) = (payload.as_ptr(), payload.len());
+    assert_eq!(
+        freed_wiped(at, len, SECRET, || payload.reserve(4096)),
+        Some(false),
+        "the growth frees the old block unwiped"
+    );
+    let (at, len) = (payload.as_ptr(), payload.len());
+    let freed = freed_wiped(at, len, SECRET, || {
+        payload.zeroize();
+        drop(payload);
+    });
+    assert_eq!(freed, Some(true));
 }
 
 #[test]
