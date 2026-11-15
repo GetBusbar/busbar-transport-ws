@@ -5,9 +5,11 @@
 //! stream-policy cases below enter the door's slots directly, because the plugin test facade
 //! cannot yet state what they lend. They set an `in`'s head (its `extensions`: the adopted
 //! session, the guest policy; its `ticket`: which unit owns an opening), which `Loans` leaves to
-//! the host, and they serve the host's unit services (`unit_hand_in`, `unit_refuse`) and release
-//! a lease by hand, which the facade's `HostServices` has no row for. Every other door test runs
-//! through the facade's host (`door_host_tests.rs`). Core ask: handoff p-ws, CORE-ASKS.md.
+//! the host, and they serve the host's unit services (`unit_hand_in`, `unit_refuse`), which the
+//! facade's `HostServices` has no row for, and cross CANCEL and RELEASE by hand, which the facade
+//! crosses for no test. Every other door test, and the adopted-session file's tests that lend no
+//! head, run through the facade's host (`door_host_tests.rs`). Core ask: handoff p-ws,
+//! CORE-ASKS.md.
 
 use super::*;
 use std::cell::RefCell;
@@ -17,8 +19,6 @@ use busbar_contract::abi::mechanism::call::InHead;
 use busbar_contract::abi::mechanism::lifecycle::{slot as life_slot, OpenIn, OpenOut};
 use busbar_contract::abi::sdk::door::Entry;
 use busbar_contract::abi::transport::{slot, FramePiece, FramerOut as DoorOut, HeadSlots};
-
-use crate::frame::HostTime;
 
 mod adopted_session_tests;
 mod stream_policy_tests;
