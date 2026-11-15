@@ -22,6 +22,14 @@ crate-type = ["rlib"]
 # crate's dev-dependency enables it, and cargo unifies it onto every test build of the workspace;
 # no shipped build has it (RFC 6455 section 5.3). With it on, the seed is a per-framer switch, so the
 # framer's own tests still run the shipped key and mask path (`WsFramer::unseeded`).
+# ACCEPT-SIDE STATEMENT (SDK-SAFE-TEST-HOST 10.4 item 5): this feature changes NO byte of an accepted
+# connection. Both effects hang off a framer's DIAL: the fixed handshake key is written into the upgrade
+# request `WsFramer::dial` builds, and the all-zero mask is applied by `drain` only to a pipe whose `seeded`
+# flag `dial` alone sets (every other `Pipe` is `Default`: unseeded). A server sends neither a handshake key
+# nor a masked frame, so the linked image Autobahn is served (which carries this feature, being built in the
+# `--all-features --tests` graph) writes the same accept-side wire as the cdylib built without it. Both images
+# are therefore served to Autobahn. The feature is listed in `[workspace.metadata.busbar] test-only-features`
+# (the workspace Cargo.toml), so the suite library core admits never has it.
 test-seeded = []
 
 [dependencies]

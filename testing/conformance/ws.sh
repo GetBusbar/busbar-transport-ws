@@ -27,10 +27,12 @@ tools_rc=0
 export WS_REPORTS_DIR="$CONFORMANCE_OUT/reports"
 rm -rf "$WS_REPORTS_DIR"
 c_rc=0; n_rc=0; s_rc=0
-say "=== leg 1: control"; bash "$RUN" --control >&2 || c_rc=$?
+leg_start=$SECONDS
+leg_done() { say "leg $1 took $((SECONDS - leg_start))s"; leg_start=$SECONDS; }
+say "=== leg 1: control"; bash "$RUN" --control >&2 || c_rc=$?; leg_done control
 say "=== leg 2: negative control"
-if [ "$tools_rc" -ne 0 ]; then say "pinned offline judge/peer bundle is missing: the broken peer cannot start"; n_rc=1; else bash "$RUN" --negative-control >&2 || n_rc=$?; fi
-say "=== leg 3: subject"; bash "$RUN" --subject >&2 || s_rc=$?
+if [ "$tools_rc" -ne 0 ]; then say "pinned offline judge/peer bundle is missing: the broken peer cannot start"; n_rc=1; else bash "$RUN" --negative-control >&2 || n_rc=$?; fi; leg_done negative-control
+say "=== leg 3: subject"; bash "$RUN" --subject >&2 || s_rc=$?; leg_done subject
 say "legs: control=$c_rc negative-control=$n_rc subject=$s_rc"
 
 status_of() { jq -r '.status // "none"' "$WS_REPORTS_DIR/$1/verdict.json" 2>/dev/null || echo none; }
