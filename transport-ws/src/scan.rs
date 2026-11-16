@@ -61,6 +61,14 @@ fn header_size(second: u8) -> usize {
 const SCAN_CHUNK: usize = 512;
 
 impl TextScan {
+    /// A scan of a client's frames, which arrive masked (the session of an accepted upgrade).
+    pub(crate) fn masked() -> Self {
+        TextScan {
+            masked: true,
+            ..TextScan::default()
+        }
+    }
+
     /// Read `bytes`, the next the session ingests. A frame header is gathered whole (its size is
     /// known from its first two bytes) and read here, as the protocol library's parser reads it,
     /// without that parser's per-call trace records.
