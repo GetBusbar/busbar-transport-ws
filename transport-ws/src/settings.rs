@@ -6,6 +6,7 @@
 //! so it is a cold module.
 
 use busbar_plugin_abi::fail::{refused, Fail};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 
 use crate::ERROR_SETTINGS_REFUSED;
@@ -13,16 +14,45 @@ use crate::ERROR_SETTINGS_REFUSED;
 /// The message ceiling a settings document that names none gets: 32 MiB, as 1.5.5's transport body limit.
 pub(crate) const DEFAULT_MAX: u64 = 33_554_432;
 
-/// The settings document: the one key, nothing else. `null` and unknown keys are refused.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The settings document: the one key, nothing else. Only an object is a settings document: `null`, unknown keys,
+/// a repeated key and every other JSON shape are refused. Read by hand, not derived: a derived struct also takes a
+/// JSON array (its elements in field order, a short one filling the defaults), so `[]` would read as the default.
 struct Bag {
-    #[serde(rename = "limits.request_body_max_bytes", default = "default_max")]
     max: u64,
 }
 
-fn default_max() -> u64 {
-    DEFAULT_MAX
+const KEY: &str = "limits.request_body_max_bytes";
+
+impl<'de> Deserialize<'de> for Bag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(BagVisitor)
+    }
+}
+
+struct BagVisitor;
+
+impl<'de> Visitor<'de> for BagVisitor {
+    type Value = Bag;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a settings object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Bag, A::Error> {
+        let mut max = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if key != KEY {
+                return Err(de::Error::unknown_field(&key, &[KEY]));
+            }
+            if max.is_some() {
+                return Err(de::Error::duplicate_field(KEY));
+            }
+            max = Some(map.next_value::<u64>()?);
+        }
+        Ok(Bag {
+            max: max.unwrap_or(DEFAULT_MAX),
+        })
+    }
 }
 
 /// Read the settings (empty bytes mean `{}`): the message ceiling in bytes. A refusal is REFUSED R_CONFIG naming
