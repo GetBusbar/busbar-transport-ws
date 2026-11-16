@@ -1,153 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Hot-path cost of the `ws` door, driven through its own ABI table (`busbar_transport_ws::door`),
-//! the way the host drives it: a dialled framing and an accepted framing on one instance, wired
-//! back to back, so each op's wire bytes become the other side's next `ingest`. One iteration of a
-//! message case is one request message (dial `emit`, accept `ingest`) and one reply (accept
-//! `emit`, dial `ingest`); the session case is a whole connection (two `begin`s, the handshake, a
-//! `finish` on each side).
+//! Hot-path cost of the `ws` door, driven the way the host drives it: through the plugin test
+//! facade's host (SDK-SAFE-TEST-HOST 3.2), core's real admission and dispatcher, a dialled framing
+//! and an accepted framing on one instance, wired back to back, so each op's wire bytes become the
+//! other side's next `ingest`. One iteration of a message case is one request message (dial
+//! `emit`, accept `ingest`) and one reply (accept `emit`, dial `ingest`); the session case is a
+//! whole connection (two `begin`s, the handshake, a `finish` on each side).
 //!
-//! No socket, no runtime, no extra dependency. It prints allocations, bytes allocated and thread
-//! CPU per iteration (the least of 7 runs), which repeat within a few percent on a loaded machine
-//! where wall-clock confidence intervals do not. `BUSBAR_BENCH_SCALE=n` multiplies the iteration
-//! count (for a profiler); a name argument runs only the cases whose name contains it.
+//! Every op is one dispatcher crossing, so the numbers are the door's cost plus core's per-crossing
+//! work and the facade's loans (each crossing is lent its own sink, as the host lends one), not the
+//! door's alone; they compare one build with the next. No socket, no runtime, no `unsafe`. It
+//! prints allocations and bytes allocated on this thread per iteration (one counted run, through
+//! the facade's one test allocator, `Watch`) and thread CPU per iteration (the least of 7 uncounted
+//! runs: a watched allocator scans every freed block, so it is never timed), which repeat within a
+//! few percent on a loaded machine where wall-clock confidence intervals do not.
+//! `BUSBAR_BENCH_SCALE=n` multiplies the iteration count (for a profiler); a name argument runs
+//! only the cases whose name contains it.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::Mutex;
-
-use busbar_contract::abi::mechanism::call::{AbiStr, InHead, Op, OutHead, Outcome};
-use busbar_contract::abi::mechanism::lifecycle::{slot as life, OpenIn, OpenOut};
+use busbar_contract::abi::host::service::SCHEME_PLAIN;
+use busbar_contract::abi::mechanism::call::Outcome;
 use busbar_contract::abi::transport::{
-    slot, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, IngestIn, Ops,
-    CLOSE_NORMAL, EMIT_TEXT, PIECE_END_OF_FRAME, SIDE_ACCEPT, SIDE_DIAL, YIELD_MORE,
+    slot, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, IngestIn, CLOSE_NORMAL,
+    EMIT_TEXT, PIECE_END_OF_FRAME, SIDE_ACCEPT, SIDE_DIAL, YIELD_MORE,
 };
+use busbar_plugin_test::{cpu, Buf, Called, Host, Image, Loans, Opened, Transport, Watch};
 
-struct Counting;
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-/// Bytes allocated and not yet freed: what a connection holds.
-static LIVE: AtomicI64 = AtomicI64::new(0);
-/// `BUSBAR_BENCH_SITES=1`: one extra iteration records a backtrace per allocation.
-static SITES_ON: AtomicBool = AtomicBool::new(false);
-static SITES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-
-fn site(size: usize) {
-    if SITES_ON.swap(false, Ordering::Relaxed) {
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let frames: Vec<&str> = bt
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.contains(": ") && !l.starts_with("at "))
-            .map(|l| l.split_once(": ").map_or(l, |(_, f)| f))
-            .filter(|f| {
-                !(f.starts_with("std::")
-                    || f.starts_with("alloc::")
-                    || f.starts_with("core::")
-                    || f.starts_with("<alloc::")
-                    || f.starts_with("<core::")
-                    || f.starts_with("<std::")
-                    || f.contains("Counting")
-                    || f.starts_with("__rust")
-                    || f.starts_with("hot_paths::site"))
-            })
-            .take(6)
-            .collect();
-        SITES.lock().unwrap().push((size, frames.join(" < ")));
-        SITES_ON.store(true, Ordering::Relaxed);
-    }
-}
-
-// SAFETY: forwards to the system allocator; the counters are relaxed atomics.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(l.size() as u64, Ordering::Relaxed);
-        LIVE.fetch_add(l.size() as i64, Ordering::Relaxed);
-        site(l.size());
-        // SAFETY: the caller's layout, forwarded.
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(l.size() as u64, Ordering::Relaxed);
-        LIVE.fetch_add(l.size() as i64, Ordering::Relaxed);
-        // SAFETY: the caller's layout, forwarded.
-        unsafe { System.alloc_zeroed(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size() as i64, Ordering::Relaxed);
-        // SAFETY: the pointer came from `alloc` with this layout.
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        BYTES.fetch_add(n as u64, Ordering::Relaxed);
-        LIVE.fetch_add(n as i64 - l.size() as i64, Ordering::Relaxed);
-        site(n);
-        // SAFETY: the pointer came from `alloc` with this layout.
-        unsafe { System.realloc(p, l, n) }
-    }
-}
-
+/// The one test allocator: unarmed it is the system allocator; armed it counts this thread's
+/// allocations ([`Watch::armed_here`]).
 #[global_allocator]
-static GLOBAL: Counting = Counting;
-
-#[repr(C)]
-struct Timespec {
-    sec: i64,
-    nsec: i64,
-}
-extern "C" {
-    fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
-}
-#[cfg(target_os = "macos")]
-const THREAD_CPU: i32 = 16;
-#[cfg(not(target_os = "macos"))]
-const THREAD_CPU: i32 = 3;
-
-fn thread_ns() -> u64 {
-    let mut ts = Timespec { sec: 0, nsec: 0 };
-    // SAFETY: a valid out pointer for the call.
-    unsafe { clock_gettime(THREAD_CPU, &mut ts) };
-    ts.sec as u64 * 1_000_000_000 + ts.nsec as u64
-}
-
-fn z<T>() -> T {
-    // SAFETY: plain C data; all-zero is valid.
-    unsafe { zeroed() }
-}
-
-fn call<I, O>(op: Option<Op>, inst: *mut c_void, i: &mut I, o: &mut O, index: u32) -> Outcome {
-    // SAFETY: `I`/`O` lead with their heads.
-    unsafe {
-        let ih = std::ptr::from_mut(i).cast::<InHead>();
-        (*ih).size = size_of::<I>() as u32;
-        (*ih).op = index;
-        (*std::ptr::from_mut(o).cast::<OutHead>()).size = size_of::<O>() as u32;
-    }
-    // SAFETY: matching typed frames for the slot; every lent buffer outlives the call.
-    let r = unsafe {
-        (op.expect("every slot is filled"))(
-            inst,
-            std::ptr::from_ref(i).cast(),
-            std::ptr::from_mut(o).cast(),
-        )
-    };
-    r.outcome()
-}
+static A: Watch = Watch::new();
 
 const CAP: usize = 1 << 20;
 
-struct Host {
-    ops: &'static Ops,
-    inst: *mut c_void,
-    wire: Vec<u8>,
-    frame: Vec<u8>,
-    pieces: Vec<FramePiece>,
+/// The keys to one crossing's sink buffers that the bench reads.
+struct Keys {
+    wire: Buf<u8>,
+    pieces: Buf<FramePiece>,
+}
+
+/// Lends a sink of `CAP` wire and frame bytes and 64 pieces; answers the keys it reads.
+fn lend(s: &mut Loans<FramerSink>) -> Keys {
+    s.frame(CAP);
+    let keys = Keys {
+        wire: s.wire(CAP),
+        pieces: s.pieces(64),
+    };
+    s.now_monotonic_ns(3_000_000_000)
+        .now_unix_ns(1_790_000_000_000_000_000);
+    keys
+}
+
+/// The door, opened through the facade's host.
+struct Bench {
+    // Dropped first (CLOSE runs), then the host that bound it.
+    t: Opened<Transport>,
+    _host: Host,
 }
 
 /// One end: its framing, what it owes the other end, and how many message bytes it heard.
@@ -158,68 +66,58 @@ struct End {
     messages: usize,
 }
 
-impl Host {
+/// Take a READY answer into `end`; `true` = it asked to be called again.
+fn take<In>(called: Called<'_, In, FramerOut>, keys: &Keys, end: &mut End) -> bool {
+    let a = match called {
+        Called::Ready(a) => a,
+        Called::Pending(p) => {
+            p.leak_loans();
+            panic!("a framer answered SHORT");
+        }
+    };
+    assert_eq!(a.outcome(), Outcome::Ready);
+    let y = a.get(|o| o.yielded);
+    end.out
+        .extend_from_slice(&a.read(&keys.wire)[..y.wire_len as usize]);
+    for p in &a.read(&keys.pieces)[..y.pieces_len as usize] {
+        end.heard += p.len as usize;
+        if p.flags & PIECE_END_OF_FRAME != 0 {
+            end.messages += 1;
+        }
+    }
+    // The image's call capture, made on this thread's first crossing, opens `log` to every level
+    // (the host filters); the old direct entry had no logger. Keep the protocol library's per-frame
+    // `trace!` records out of the measurement, as they were.
+    log::set_max_level(log::LevelFilter::Off);
+    y.flags & YIELD_MORE != 0
+}
+
+impl Bench {
     fn open() -> Self {
-        let d = busbar_transport_ws::door();
-        // SAFETY: the door's `'static` table.
-        let ops: &'static Ops = unsafe { &*(*d).ops().cast::<Ops>() };
-        let mut i: OpenIn = z();
-        let mut o: OpenOut = z();
-        assert_eq!(
-            call(
-                ops.head.open,
-                std::ptr::null_mut(),
-                &mut i,
-                &mut o,
-                life::OPEN
-            ),
-            Outcome::Ready
-        );
-        Self {
-            ops,
-            inst: o.instance,
-            wire: vec![0; CAP],
-            frame: vec![0; CAP],
-            pieces: vec![z(); 64],
-        }
+        let host = Host::new(busbar_contract::services::test_caller_binding());
+        let t = host
+            .open(
+                Image::<Transport>::linked(busbar_transport_ws::door),
+                "ws-bench",
+                b"{}",
+            )
+            .unwrap_or_else(|e| panic!("the door opens: {e:?}"));
+        Self { t, _host: host }
     }
 
-    fn sink(&mut self) -> FramerSink {
-        FramerSink {
-            wire: self.wire.as_mut_ptr(),
-            wire_cap: CAP,
-            frame: self.frame.as_mut_ptr(),
-            frame_cap: CAP,
-            pieces: self.pieces.as_mut_ptr(),
-            pieces_cap: 64,
-            now_monotonic_ns: 3_000_000_000,
-            now_unix_ns: 1_790_000_000_000_000_000,
-            heads: std::ptr::null_mut(),
-            heads_cap: 0,
-        }
-    }
-
-    fn take(&mut self, r: Outcome, o: &FramerOut, end: &mut End) -> bool {
-        assert_eq!(r, Outcome::Ready);
-        end.out
-            .extend_from_slice(&self.wire[..o.yielded.wire_len as usize]);
-        for p in &self.pieces[..o.yielded.pieces_len as usize] {
-            end.heard += p.len as usize;
-            if p.flags & PIECE_END_OF_FRAME != 0 {
-                end.messages += 1;
-            }
-        }
-        o.yielded.flags & YIELD_MORE != 0
+    /// `ingest` of `bytes` on `framing` into `end`; `true` = it asked to be called again.
+    fn ingest(&mut self, framing: u64, bytes: &[u8], end: &mut End) -> bool {
+        let mut i = Loans::<IngestIn>::new();
+        let mut keys = None;
+        i.framing(framing).sink(|s| keys = Some(lend(s)));
+        i.bytes(bytes);
+        let keys = keys.expect("the sink was built");
+        take(self.t.call::<{ slot::INGEST }>(i), &keys, end)
     }
 
     fn again(&mut self, mut more: bool, end: &mut End) {
         while more {
-            let mut i: IngestIn = z();
-            i.framing = end.framing;
-            i.sink = self.sink();
-            let mut o: FramerOut = z();
-            let r = call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST);
-            more = self.take(r, &o, end);
+            more = self.ingest(end.framing, &[], end);
         }
     }
 
@@ -230,18 +128,18 @@ impl Host {
             heard: 0,
             messages: 0,
         };
-        let mut i: BeginIn = z();
-        i.side = side;
-        i.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-        i.target = AbiStr {
-            ptr: target.as_ptr(),
-            len: target.len(),
-        };
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.begin, self.inst, &mut i, &mut o, slot::BEGIN);
-        end.framing = o.framing;
-        let more = self.take(r, &o, &mut end);
+        let mut i = Loans::<BeginIn>::new();
+        let mut keys = None;
+        i.side(side)
+            .scheme(SCHEME_PLAIN)
+            .target(target)
+            .sink(|s| keys = Some(lend(s)));
+        let keys = keys.expect("the sink was built");
+        let called = self.t.call::<{ slot::BEGIN }>(i);
+        if let Called::Ready(a) = &called {
+            end.framing = a.get(|o| o.framing);
+        }
+        let more = take(called, &keys, &mut end);
         self.again(more, &mut end);
         end
     }
@@ -250,14 +148,7 @@ impl Host {
     fn carry(&mut self, from: &mut End, to: &mut End, chunk: usize) {
         let bytes = std::mem::take(&mut from.out);
         for part in bytes.chunks(chunk.max(1)) {
-            let mut i: IngestIn = z();
-            i.framing = to.framing;
-            i.bytes = part.as_ptr();
-            i.len = part.len();
-            i.sink = self.sink();
-            let mut o: FramerOut = z();
-            let r = call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST);
-            let more = self.take(r, &o, to);
+            let more = self.ingest(to.framing, part, to);
             self.again(more, to);
         }
         from.out = bytes;
@@ -265,27 +156,26 @@ impl Host {
     }
 
     fn emit(&mut self, end: &mut End, message: &[u8], flags: u32) {
-        let mut i: EmitIn = z();
-        i.framing = end.framing;
-        i.bytes = message.as_ptr();
-        i.len = message.len();
-        i.end_of_frame = 1;
-        i.flags = flags;
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.emit, self.inst, &mut i, &mut o, slot::EMIT);
-        let more = self.take(r, &o, end);
+        let mut i = Loans::<EmitIn>::new();
+        let mut keys = None;
+        i.framing(end.framing)
+            .end_of_frame(1)
+            .flags(flags)
+            .sink(|s| keys = Some(lend(s)));
+        i.bytes(message);
+        let keys = keys.expect("the sink was built");
+        let more = take(self.t.call::<{ slot::EMIT }>(i), &keys, end);
         self.again(more, end);
     }
 
     fn finish(&mut self, end: &mut End) {
-        let mut i: FinishIn = z();
-        i.framing = end.framing;
-        i.reason = CLOSE_NORMAL;
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.finish, self.inst, &mut i, &mut o, slot::FINISH);
-        let more = self.take(r, &o, end);
+        let mut i = Loans::<FinishIn>::new();
+        let mut keys = None;
+        i.framing(end.framing)
+            .reason(CLOSE_NORMAL)
+            .sink(|s| keys = Some(lend(s)));
+        let keys = keys.expect("the sink was built");
+        let more = take(self.t.call::<{ slot::FINISH }>(i), &keys, end);
         self.again(more, end);
     }
 
@@ -298,10 +188,9 @@ impl Host {
         (dial, accept)
     }
 
+    /// Closes the instance (the facade's host runs CLOSE as it drops it).
     fn close(self) {
-        let mut i: InHead = z();
-        let mut o: OutHead = z();
-        call(self.ops.head.close, self.inst, &mut i, &mut o, life::CLOSE);
+        drop(self);
     }
 }
 
@@ -332,7 +221,7 @@ fn fix_utf8(mut v: Vec<u8>) -> Vec<u8> {
     v
 }
 
-fn run_messages(host: &mut Host, c: &Case, dial: &mut End, accept: &mut End, iters: u64) {
+fn run_messages(host: &mut Bench, c: &Case, dial: &mut End, accept: &mut End, iters: u64) {
     let req = if c.text {
         fix_utf8(payload(c.req, true))
     } else {
@@ -352,48 +241,24 @@ fn run_messages(host: &mut Host, c: &Case, dial: &mut End, accept: &mut End, ite
     }
 }
 
-fn measure(name: &str, mut f: impl FnMut(u64), iters: u64) {
+/// Prints `name`'s allocations, bytes and thread CPU per iteration of `f`; answers the bytes the
+/// counted run left allocated (what the calls grew the connection by).
+fn measure(name: &str, mut f: impl FnMut(u64), iters: u64) -> i64 {
     f(iters / 10 + 1);
-    let mut best = (u64::MAX, 0, 0);
+    let mut best = u64::MAX;
     for _ in 0..7 {
-        let (a0, b0) = (
-            ALLOCS.load(Ordering::Relaxed),
-            BYTES.load(Ordering::Relaxed),
-        );
-        let t0 = thread_ns();
+        let t0 = cpu::thread_ns();
         f(iters);
-        let t = thread_ns() - t0;
-        let (a, b) = (
-            ALLOCS.load(Ordering::Relaxed) - a0,
-            BYTES.load(Ordering::Relaxed) - b0,
-        );
-        if t < best.0 {
-            best = (t, a, b);
-        }
+        best = best.min(cpu::thread_ns() - t0);
     }
-    if std::env::var_os("BUSBAR_BENCH_SITES").is_some() {
-        SITES_ON.store(true, Ordering::Relaxed);
-        f(1);
-        SITES_ON.store(false, Ordering::Relaxed);
-        let sites = std::mem::take(&mut *SITES.lock().unwrap());
-        let mut agg: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
-        for (size, key) in sites {
-            let e = agg.entry(key).or_default();
-            e.0 += 1;
-            e.1 += size;
-        }
-        let mut agg: Vec<_> = agg.into_iter().collect();
-        agg.sort_by_key(|e| std::cmp::Reverse(e.1 .0));
-        for (key, (n, bytes)) in agg.iter().take(40) {
-            println!("  {n:>5} x {bytes:>9} B  {key}");
-        }
-    }
+    let counted = A.armed_here(b"", || f(iters));
     println!(
         "{name:<34} {:>10.2} allocs/it {:>12.0} B/it {:>10.3} us/it",
-        best.1 as f64 / iters as f64,
-        best.2 as f64 / iters as f64,
-        best.0 as f64 / iters as f64 / 1000.0
+        counted.allocs as f64 / iters as f64,
+        counted.alloc_bytes as f64 / iters as f64,
+        best as f64 / iters as f64 / 1000.0
     );
+    counted.alloc_bytes as i64 - counted.bytes as i64
 }
 
 fn main() {
@@ -459,11 +324,12 @@ fn main() {
         if filter.as_deref().is_some_and(|f| !c.name.contains(f)) {
             continue;
         }
-        let mut host = Host::open();
-        let before = LIVE.load(Ordering::Relaxed);
-        let (mut dial, mut accept) = host.pair();
-        let opened = LIVE.load(Ordering::Relaxed);
-        measure(
+        let mut host = Bench::open();
+        let mut pair = None;
+        let opening = A.armed_here(b"", || pair = Some(host.pair()));
+        let (mut dial, mut accept) = pair.expect("the pair is connected");
+        let opened = opening.alloc_bytes as i64 - opening.bytes as i64;
+        let grown = measure(
             c.name,
             |n| run_messages(&mut host, c, &mut dial, &mut accept, n),
             c.iters * scale,
@@ -473,8 +339,8 @@ fn main() {
         println!(
             "{:<34} held by the connection pair: opened {} B, after the calls {} B",
             "",
-            opened - before - harness.min(0),
-            LIVE.load(Ordering::Relaxed) - before - harness
+            opened - harness.min(0),
+            opened + grown - harness
         );
         assert!(accept.messages > 0 && dial.messages > 0 && accept.heard > 0);
         host.finish(&mut dial);
@@ -482,7 +348,7 @@ fn main() {
         host.close();
     }
     if filter.as_deref().is_none_or(|f| "session".contains(f)) {
-        let mut host = Host::open();
+        let mut host = Bench::open();
         measure(
             "session (begin x2, handshake, finish x2)",
             |n| {

@@ -36,13 +36,16 @@ busbar-plugin-test = { workspace = true, features = ["target"] }
 # serves the same accept-side wire as the cdylib. Cargo (resolver 2) unifies it onto this
 # workspace's test builds; a shipped build never has it.
 busbar-transport-ws = { path = "../transport-ws", features = ["test-seeded"] }
-# Core's dispatcher, reached directly only by the published Statement transcript
-# (`tests/support/framer.rs`): it crosses lifecycle slots and an unopened and a closed instance,
-# counts crossings and reads the dropped image's door address, which the facade does not serve yet
-# (core ask, handoff p-ws). Every other suite case runs on the facade.
+# STILL NEEDED ONLY by the published Statement transcript (`tests/support/framer_raw.rs`, one test):
+# it crosses lifecycle slots and an unopened and a closed instance, counts crossings and reads the
+# dropped image's door and ops addresses and TransportFacts, which the facade does not serve yet
+# (CORE-ASKS "P-WS 2" items 3-5). Every other suite case runs on the facade. Drop this row when
+# those rows land.
 busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-
+# `test_caller_binding` (the caller binding `Host::new` takes) is behind contract `test-seal`, which
+# the facade does not turn on; drop this row once the facade supplies a caller binding.
 busbar-contract = { workspace = true, features = ["test-seal"] }
+
 [lints]
 workspace = true
 

@@ -7,7 +7,10 @@
 //! `unsafe`. The test door is this door's table with three test slots in it: TIMER fills a queue
 //! the test built ([`Fill`]), DETACH runs a closure on the open instance's state ([`Poke`]), and
 //! CLOSE counts the door's own answers ([`Closing`]); INGEST and EMIT are the door's own, their
-//! bodies' allocations counted on demand ([`Counted`]). Every other slot is the door's own.
+//! bodies' allocations counted on demand ([`Counted`]). Every other slot is the door's own. The
+//! adopted-session file's cases that lend no head (its answer machine's own units, a side neither
+//! accept nor dial, `encode`, a `locate` target that is not text, the Statement's capability) are
+//! here too; the ones that set an `in`'s head stay on raw entry (`door_fill_tests.rs`).
 
 use super::*;
 use std::cell::RefCell;
@@ -16,8 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use busbar_contract::abi::host::service::SCHEME_PLAIN;
 use busbar_contract::abi::mechanism::call::InHead;
+use busbar_contract::abi::mechanism::rendering;
 use busbar_contract::abi::transport::{slot, FramePiece, FramerOut as DoorOut, HeadSlots};
-use busbar_plugin_test::{Buf, Called, Host, Image, Loans, Opened, Transport};
+use busbar_plugin_test::{rendering_of, Buf, Called, Host, Image, Loans, Opened, Transport};
 
 use crate::frame::HostTime;
 
@@ -973,4 +977,328 @@ fn a_steady_framing_adds_no_allocation_of_its_own_per_message() {
         outbound <= crossing + library_out + slack,
         "an outbound message costs {outbound} allocations; the crossing {crossing} and the library {library_out}"
     );
+}
+
+#[test]
+fn the_door_advertises_the_shared_adopted_session_capability() {
+    let stated = rendering::read(&rendering_of(crate::door::door).expect("the door states itself"))
+        .expect("a readable Statement");
+    let bytes: &[u8] = &stated.extensions.bytes;
+    assert_eq!(
+        extensions::get(bytes, EXT_ADOPTED_SESSION),
+        Some(SUPPORT_ADOPTED_SESSION)
+    );
+}
+
+fn awaiting() -> Owed {
+    let mut owed = Owed::default();
+    owed.prewire = Prewire::Awaiting;
+    owed
+}
+
+/// `HttpAnswer::head` with its wire collected into a fresh buffer, for assertions.
+fn head_vec(status: u32, block: &[u8], end: bool) -> Result<(HttpAnswer, Vec<u8>), TransportError> {
+    let mut wire = Vec::new();
+    let answer = HttpAnswer::head(status, block, end, &mut wire)?;
+    Ok((answer, wire))
+}
+
+/// `HttpAnswer::body` with its wire collected into a fresh buffer, for assertions.
+trait BodyVec {
+    fn body_vec(
+        &mut self,
+        bytes: &[u8],
+        end: bool,
+        trailers: bool,
+    ) -> Result<Vec<u8>, TransportError>;
+}
+
+impl BodyVec for HttpAnswer {
+    fn body_vec(
+        &mut self,
+        bytes: &[u8],
+        end: bool,
+        trailers: bool,
+    ) -> Result<Vec<u8>, TransportError> {
+        let mut wire = Vec::new();
+        self.body(bytes, end, trailers, &mut wire)?;
+        Ok(wire)
+    }
+}
+
+fn is_framing<T>(result: Result<T, TransportError>) -> bool {
+    matches!(result, Err(TransportError::Framing))
+}
+
+#[test]
+fn an_http_answer_head_refuses_every_framing_it_cannot_state() {
+    for (status, block, end) in [
+        (200, &b"x-a: b"[..], false),
+        (200, b"content-length: abc\r\n", false),
+        (200, b"content-length: \r\n", false),
+        (200, b"content-length: 1\r\ncontent-length: 2\r\n", false),
+        (200, b"transfer-encoding: gzip\r\n", false),
+        (
+            200,
+            b"transfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n",
+            false,
+        ),
+        (
+            200,
+            b"content-length: 1\r\ntransfer-encoding: chunked\r\n",
+            false,
+        ),
+        (200, b"content-length: 1\r\ntrailer: x\r\n", false),
+        (204, b"content-length: 0\r\n", false),
+        (204, b"transfer-encoding: chunked\r\n", false),
+        (200, b"content-length: 3\r\n", true),
+    ] {
+        assert!(
+            is_framing(head_vec(status, block, end)),
+            "{status} {:?}",
+            String::from_utf8_lossy(block)
+        );
+    }
+}
+
+#[test]
+fn an_http_answer_head_states_chunking_and_ends_it_with_the_head() {
+    let (answer, wire) = head_vec(200, b"transfer-encoding: chunked\r\n", true).unwrap();
+    assert!(answer.chunked);
+    assert_eq!(
+        wire,
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    let (answer, wire) = head_vec(429, b"trailer: x-final\r\n", false).unwrap();
+    assert!(answer.chunked);
+    assert!(wire.ends_with(b"trailer: x-final\r\ntransfer-encoding: chunked\r\n\r\n"));
+    let (answer, wire) = head_vec(304, b"content-length: 7\r\n", true).unwrap();
+    assert!(answer.bodyless);
+    assert_eq!(
+        wire,
+        b"HTTP/1.1 304 Not Modified\r\ncontent-length: 7\r\n\r\n"
+    );
+}
+
+#[test]
+fn an_http_answer_body_keeps_to_its_declared_framing() {
+    let (mut bodyless, _) = head_vec(304, b"", false).unwrap();
+    assert_eq!(bodyless.body_vec(b"", false, false).unwrap(), b"");
+    assert!(is_framing(bodyless.body_vec(b"x", false, false)));
+    assert!(is_framing(bodyless.body_vec(b"", true, true)));
+
+    let (mut plain, _) = head_vec(200, b"content-length: 3\r\n", false).unwrap();
+    assert!(
+        is_framing(plain.body_vec(b"", true, true)),
+        "trailers need chunking"
+    );
+    assert!(
+        is_framing(plain.body_vec(b"four", false, false)),
+        "past its length"
+    );
+    assert_eq!(plain.body_vec(b"ab", false, false).unwrap(), b"ab");
+    assert!(is_framing(plain.body_vec(b"", true, false)), "ended short");
+    assert_eq!(plain.body_vec(b"c", true, false).unwrap(), b"c");
+
+    let (mut chunked, _) = head_vec(200, b"transfer-encoding: chunked\r\n", false).unwrap();
+    assert!(
+        is_framing(chunked.body_vec(b"x: y\r\n", false, true)),
+        "not at the end"
+    );
+    assert!(is_framing(chunked.body_vec(
+        b"connection: close\r\n",
+        true,
+        true
+    )));
+    assert!(is_framing(chunked.body_vec(
+        b"Content-Length: 1\r\n",
+        true,
+        true
+    )));
+    assert!(
+        is_framing(chunked.body_vec(b"bad", true, true)),
+        "not a field block"
+    );
+    assert_eq!(chunked.body_vec(b"", false, false).unwrap(), b"");
+    assert_eq!(
+        chunked.body_vec(b"slow", true, false).unwrap(),
+        b"4\r\nslow\r\n0\r\n\r\n"
+    );
+    assert_eq!(chunked.body_vec(b"", true, false).unwrap(), b"0\r\n\r\n");
+    assert_eq!(
+        chunked.body_vec(b"x-final: 1\r\n", true, true).unwrap(),
+        b"0\r\nx-final: 1\r\n\r\n"
+    );
+}
+
+#[test]
+fn prewire_emit_state_machine_refuses_what_its_state_cannot_take() {
+    let framer = WsFramer::new(0);
+    let legacy = |status, flags| {
+        Owed::default()
+            .prewire_emit(&framer, 1, status, b"", false, flags)
+            .unwrap()
+    };
+    assert!(!legacy(0, 0), "a legacy framing is left to the machine");
+
+    let mut owed = awaiting();
+    assert!(owed.prewire_emit(&framer, 1, 0, b"", false, 0).unwrap());
+    assert!(owed.wire_owed().is_empty() && owed.pieces.is_empty());
+    assert!(is_framing(owed.prewire_emit(&framer, 1, 0, b"x", false, 0)));
+    assert!(is_framing(owed.prewire_emit(&framer, 1, 0, b"", true, 0)));
+    assert!(is_framing(owed.prewire_emit(
+        &framer,
+        1,
+        0,
+        b"",
+        false,
+        EMIT_TRAILERS
+    )));
+    assert!(
+        is_framing(owed.prewire_emit(&framer, 1, 401, b"", true, EMIT_TEXT)),
+        "an HTTP head states no message flags"
+    );
+    assert!(
+        is_framing(owed.prewire_emit(&framer, 1, 101, b"", true, 0)),
+        "no acceptance marker or handshake to commit"
+    );
+    owed.prewire = Prewire::Committed;
+    assert!(
+        is_framing(owed.prewire_emit(&framer, 1, 401, b"", true, 0)),
+        "a committed upgrade cannot become an HTTP answer"
+    );
+}
+
+#[test]
+fn an_http_answer_discards_the_held_upgrade_and_ends_exactly_once() {
+    let framer = WsFramer::new(0);
+    let mut owed = awaiting();
+    owed.push(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", false);
+    let mut held = Piece::plain(0, b"private".to_vec(), true);
+    held.reason = Some(b"private-reason".to_vec());
+    owed.pieces.push_back(held);
+    assert!(owed
+        .prewire_emit(&framer, 1, 401, b"content-length: 2\r\n", false, 0)
+        .unwrap());
+    assert!(owed.pieces.is_empty(), "the held pieces are discarded");
+    assert_eq!(
+        owed.wire_owed(),
+        b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\n\r\n"
+    );
+    assert!(!owed.ended);
+    assert!(is_framing(
+        owed.prewire_emit(&framer, 1, 403, b"", false, 0)
+    ));
+    assert!(is_framing(
+        owed.prewire_emit(&framer, 1, 0, b"no", false, EMIT_TEXT)
+    ));
+    assert!(owed.prewire_emit(&framer, 1, 0, b"no", true, 0).unwrap());
+    assert!(owed.ended);
+    assert!(is_framing(
+        owed.prewire_emit(&framer, 1, 0, b"more", false, 0)
+    ));
+    assert!(is_framing(owed.prewire_emit(&framer, 1, 0, b"", true, 0)));
+}
+
+#[test]
+fn a_kept_piece_buffer_pool_never_holds_more_than_its_cap() {
+    let mut owed = Owed::default();
+    for _ in 0..SPARE_MAX + 4 {
+        owed.recycle(vec![1, 2, 3]);
+    }
+    assert_eq!(owed.spare.len(), SPARE_MAX);
+}
+
+#[test]
+fn a_framed_head_with_no_stated_class_reaches_the_piece_with_no_class() {
+    use crate::frame::FramerOut as _;
+    let mut owed = Owed::default();
+    let mut collect = Collect {
+        owed: &mut owed,
+        now: HostTime::default(),
+        opening: false,
+        direct: None,
+    };
+    collect.frame(Framed {
+        status_code: Some(200),
+        status: None,
+        ..Framed::plain(StreamId(0), b"x: y\r\n", true)
+    });
+    collect.frame(Framed {
+        status_code: Some(502),
+        status: Some(WireStatusClass::FarEndFault),
+        ..Framed::plain(StreamId(0), b"", true)
+    });
+    assert_eq!(owed.pieces[0].status, Some((200, STATUS_NONE)));
+    assert_eq!(owed.pieces[1].status, Some((502, STATUS_FAR_END_FAULT)));
+}
+
+#[test]
+fn begin_and_adopt_refuse_a_side_that_is_neither_accept_nor_dial() {
+    let mut door = Door::open();
+    let (begun, _) = door.begin(99, "", &[], Lend::roomy());
+    assert_eq!(begun.outcome, Outcome::Failed);
+    let (adopted, _) = {
+        let mut i = Loans::<AdoptIn>::new();
+        let mut keys = None;
+        i.side(99).sink(|s| keys = Some(Lend::roomy().sink(s)));
+        let _keys = keys.expect("the sink was built");
+        match door.t.call::<{ slot::ADOPT }>(i) {
+            Called::Ready(a) => (a.outcome(), a.get(|o| o.framing)),
+            Called::Pending(p) => {
+                p.leak_loans();
+                panic!("a framer answered SHORT");
+            }
+        }
+    };
+    assert_eq!(adopted, Outcome::Failed);
+    door.shut();
+}
+
+#[test]
+fn encode_refuses_a_message_larger_than_the_wire_buffer_and_otherwise_copies_it() {
+    let mut door = Door::open();
+    let mut encode = |body: &[u8], wire: usize| {
+        let l = Lend::new(wire, 64, 1, 0);
+        let mut i = Loans::<busbar_contract::abi::transport::EncodeIn>::new();
+        let mut keys = None;
+        i.body(body);
+        i.sink(|s| keys = Some(l.sink(s)));
+        let keys = keys.expect("the sink was built");
+        match door.t.call::<{ slot::ENCODE }>(i) {
+            Called::Ready(a) => (
+                a.outcome(),
+                a.get(|o| o.yielded.wire_len),
+                a.read(&keys.wire).to_vec(),
+            ),
+            Called::Pending(p) => {
+                p.leak_loans();
+                panic!("a framer answered SHORT");
+            }
+        }
+    };
+    let (outcome, _, _) = encode(b"0123456789", 4);
+    assert_eq!(outcome, Outcome::Failed);
+    let (outcome, len, wire) = encode(b"0123456789", 16);
+    assert_eq!(outcome, Outcome::Ready);
+    assert_eq!(len, 10);
+    assert_eq!(&wire[..10], b"0123456789");
+    door.shut();
+}
+
+#[test]
+fn locate_refuses_a_target_that_is_not_text() {
+    let mut door = Door::open();
+    let mut i = Loans::<busbar_contract::abi::transport::LocateIn>::new();
+    let bad = [0xff_u8, 0xfe];
+    i.target(bad);
+    let r = match door.t.call::<{ slot::LOCATE }>(i) {
+        Called::Ready(a) => a.outcome(),
+        Called::Pending(p) => {
+            p.leak_loans();
+            panic!("a locate answered SHORT");
+        }
+    };
+    assert_eq!(r, Outcome::Failed);
+    door.shut();
 }

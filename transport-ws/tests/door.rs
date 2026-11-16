@@ -1,48 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE `ws` DOOR, ON THE TRANSPORT KIND'S TABLE: the same door, compiled in and dropped in, driven the same way.
+//! THE `ws` DOOR, ON THE TRANSPORT KIND'S TABLE: the linked door, opened through the plugin test
+//! facade's host (core's real admission and dispatcher, SDK-SAFE-TEST-HOST 3.1-3.4), every op a
+//! dispatcher crossing with its `in` built by the facade's loans, with no `unsafe`. The cases the
+//! facade cannot cross (a lifecycle slot, an op on no instance, a LOCATE before OPEN, a SHORT
+//! answer read back) are in `door_raw.rs`.
 
-use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
-
-use busbar_contract::abi::mechanism::call::{AbiStr, InHead, Op, OutHead, Outcome};
-use busbar_contract::abi::mechanism::lifecycle::{slot as life, OpenIn, OpenOut};
+use busbar_contract::abi::mechanism::call::Outcome;
+use busbar_contract::abi::mechanism::door::DoorFn;
+use busbar_contract::abi::mechanism::rendering;
 use busbar_contract::abi::transport::check::{check_framer, check_framer_fields};
 use busbar_contract::abi::transport::fields::lines;
 use busbar_contract::abi::transport::{
-    slot, AdoptIn, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, IngestIn, Ops,
-    RefuseIn, CLOSE_NORMAL, EMIT_TEXT, EMIT_TRAILERS, PIECE_CONTINUED, PIECE_END,
+    slot, AdoptIn, BeginIn, EmitIn, FinishIn, FramePiece, FramerOut, FramerSink, FramerYield,
+    IngestIn, RefuseIn, CLOSE_NORMAL, EMIT_TEXT, EMIT_TRAILERS, PIECE_CONTINUED, PIECE_END,
     PIECE_END_OF_FRAME, PIECE_FIELDS, PIECE_HAS_CODE, PIECE_STREAM_FAILED, PIECE_TEXT, SIDE_ACCEPT,
     SIDE_DIAL, STATUS_SUCCESS, YIELD_ENDED, YIELD_MORE,
 };
+use busbar_plugin_test::{rendering_of, zeroed, Buf, Called, Image, Loans, Opened, Transport};
 use tungstenite::handshake::derive_accept_key;
-
-fn z<T>() -> T {
-    // SAFETY: plain C data; all-zero is valid.
-    unsafe { zeroed() }
-}
-
-fn call<I, O>(op: Option<Op>, inst: *mut c_void, i: &mut I, o: &mut O, index: u32) -> Outcome {
-    // SAFETY: `I`/`O` lead with their heads.
-    unsafe {
-        let ih = std::ptr::from_mut(i).cast::<InHead>();
-        (*ih).size = size_of::<I>() as u32;
-        (*ih).op = index;
-        (*std::ptr::from_mut(o).cast::<OutHead>()).size = size_of::<O>() as u32;
-    }
-    // SAFETY: this private harness selects the matching typed ABI frames for each static slot.
-    // The instance is live (or null for lifecycle/static refusal cases), the heads are initialized
-    // above, and every referenced input/output buffer remains borrowed for this crossing.
-    let r = unsafe {
-        (op.expect("every slot is filled"))(
-            inst,
-            std::ptr::from_ref(i).cast(),
-            std::ptr::from_mut(o).cast(),
-        )
-    };
-    r.outcome()
-}
 
 /// One end: its framing, and everything it has said so far.
 #[derive(Default)]
@@ -77,79 +54,110 @@ struct Head {
     retry_after: Option<u64>,
 }
 
-struct Host {
-    ops: &'static Ops,
-    inst: *mut c_void,
-    caps: (usize, usize, usize),
+/// The keys to one crossing's sink buffers.
+struct Keys {
+    wire: Buf<u8>,
+    frame: Buf<u8>,
+    pieces: Buf<FramePiece>,
+}
+
+/// One framer op's answer, copied out of the crossing: its outcome, the door's error text, its
+/// `out`'s yield and framing, and what its sink's buffers hold up to the lengths the yield states.
+struct Answered {
+    outcome: Outcome,
+    error: Option<Vec<u8>>,
+    yielded: FramerYield,
+    framing: u64,
     wire: Vec<u8>,
     frame: Vec<u8>,
     pieces: Vec<FramePiece>,
+}
+
+impl Answered {
+    /// The `out` the kind's checks read: its yield and framing (its head is the host's).
+    fn out(&self) -> FramerOut {
+        let mut out: FramerOut = zeroed();
+        out.yielded = self.yielded;
+        out.framing = self.framing;
+        out
+    }
+}
+
+struct Host {
+    // Dropped first (CLOSE runs), then the host that bound it.
+    t: Opened<Transport>,
+    _core: busbar_plugin_test::Host,
+    caps: (usize, usize, usize),
     /// Every frame byte either end answered, in order: the re-call comparison reads it.
     log: Vec<u8>,
 }
 
 impl Host {
-    fn open(ops: &'static Ops, caps: (usize, usize, usize)) -> Self {
-        let mut i: OpenIn = z();
-        let mut o: OpenOut = z();
-        assert_eq!(
-            call(
-                ops.head.open,
-                std::ptr::null_mut(),
-                &mut i,
-                &mut o,
-                life::OPEN
-            ),
-            Outcome::Ready
-        );
+    fn open(door: DoorFn, caps: (usize, usize, usize)) -> Self {
+        let core = busbar_plugin_test::Host::new(busbar_contract::services::test_caller_binding());
+        let t = core
+            .open(Image::<Transport>::linked(door), "ws-door", b"")
+            .unwrap_or_else(|e| panic!("the door opens: {e:?}"));
         Self {
-            ops,
-            inst: o.instance,
+            t,
+            _core: core,
             caps,
-            wire: vec![0; caps.0],
-            frame: vec![0; caps.1],
-            pieces: vec![z(); caps.2],
             log: Vec::new(),
         }
     }
 
-    fn sink(&mut self) -> FramerSink {
-        FramerSink {
-            wire: self.wire.as_mut_ptr(),
-            wire_cap: self.caps.0,
-            frame: self.frame.as_mut_ptr(),
-            frame_cap: self.caps.1,
-            pieces: self.pieces.as_mut_ptr(),
-            pieces_cap: self.caps.2,
-            now_monotonic_ns: 3_000_000_000,
-            now_unix_ns: 1_790_000_000_000_000_000,
-            heads: std::ptr::null_mut(),
-            heads_cap: 0,
+    /// Lends the host's sink, its buffers `caps` (wire, frame, pieces) long, to one crossing.
+    fn lend(caps: (usize, usize, usize), s: &mut Loans<FramerSink>) -> Keys {
+        let keys = Keys {
+            wire: s.wire(caps.0),
+            frame: s.frame(caps.1),
+            pieces: s.pieces(caps.2),
+        };
+        s.now_monotonic_ns(3_000_000_000)
+            .now_unix_ns(1_790_000_000_000_000_000);
+        keys
+    }
+
+    /// One crossing's answer, copied out. A framer never answers SHORT.
+    fn answered<In>(called: Called<'_, In, FramerOut>, keys: &Keys) -> Answered {
+        let a = match called {
+            Called::Ready(a) => a,
+            Called::Pending(p) => {
+                p.leak_loans();
+                panic!("a framer answered SHORT");
+            }
+        };
+        let y = a.get(|o| o.yielded);
+        let wire = a.read(&keys.wire);
+        let frame = a.read(&keys.frame);
+        let pieces = a.read(&keys.pieces);
+        Answered {
+            outcome: a.outcome(),
+            error: a.error().map(<[u8]>::to_vec),
+            yielded: y,
+            framing: a.get(|o| o.framing),
+            wire: wire[..(y.wire_len as usize).min(wire.len())].to_vec(),
+            frame: frame[..(y.frame_len as usize).min(frame.len())].to_vec(),
+            pieces: pieces[..(y.pieces_len as usize).min(pieces.len())].to_vec(),
         }
     }
 
     /// Take an answer into `end`; `true` = it asked to be called again.
-    fn take(&mut self, r: Outcome, o: &FramerOut, end: &mut End) -> bool {
+    fn take(&mut self, r: Outcome, o: &Answered, end: &mut End) -> bool {
         assert_eq!(r, Outcome::Ready);
-        let n = o.yielded.pieces_len as usize;
         check_framer(
             r,
-            o,
-            &self.pieces[..n],
+            &o.out(),
+            &o.pieces,
             self.caps.0 as u64,
             self.caps.1 as u64,
             self.caps.2 as u64,
         )
         .expect("the answer passes the kind's check");
-        check_framer_fields(
-            &self.pieces[..n],
-            &self.frame[..o.yielded.frame_len as usize],
-        )
-        .expect("no field block carries a pseudo-field");
-        end.wire
-            .extend_from_slice(&self.wire[..o.yielded.wire_len as usize]);
-        for p in &self.pieces[..n] {
-            let b = &self.frame[p.offset as usize..(p.offset + p.len) as usize];
+        check_framer_fields(&o.pieces, &o.frame).expect("no field block carries a pseudo-field");
+        end.wire.extend_from_slice(&o.wire);
+        for p in &o.pieces {
+            let b = &o.frame[p.offset as usize..(p.offset + p.len) as usize];
             self.log.extend_from_slice(b);
             if p.flags & PIECE_STREAM_FAILED != 0 {
                 end.failures.push(b.to_vec());
@@ -200,22 +208,59 @@ impl Host {
         o.yielded.flags & YIELD_MORE != 0
     }
 
+    /// One `begin` on `side`, `target` (`None`: none lent) and opening `fields` (name, value)
+    /// lent: the answer.
+    fn begin_answer(
+        &mut self,
+        side: u32,
+        target: Option<&[u8]>,
+        fields: &[(&[u8], &[u8])],
+    ) -> (Outcome, Answered) {
+        let caps = self.caps;
+        let mut i = Loans::<BeginIn>::new();
+        let mut keys = None;
+        i.side(side)
+            .scheme(busbar_contract::abi::host::service::SCHEME_PLAIN)
+            .sink(|s| keys = Some(Self::lend(caps, s)));
+        if let Some(target) = target {
+            i.target(target);
+        }
+        if !fields.is_empty() {
+            i.fields(|list| {
+                for &(name, value) in fields {
+                    list.push(|f| {
+                        f.name(name).value(value);
+                    });
+                }
+            });
+        }
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::BEGIN }>(i), &keys);
+        (o.outcome, o)
+    }
+
     fn begin(&mut self, side: u32, target: &'static str) -> End {
         let mut end = End::default();
-        let mut i: BeginIn = z();
-        i.side = side;
-        i.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-        i.target = AbiStr {
-            ptr: target.as_ptr(),
-            len: target.len(),
-        };
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.begin, self.inst, &mut i, &mut o, slot::BEGIN);
+        let (r, o) = self.begin_answer(side, Some(target.as_bytes()), &[]);
         end.framing = o.framing;
         let more = self.take(r, &o, &mut end);
         self.again(more, &mut end);
         end
+    }
+
+    /// One `ingest` on `framing` of `bytes` (none lent when empty): the answer.
+    fn ingest(&mut self, framing: u64, bytes: &[u8]) -> (Outcome, Answered) {
+        let caps = self.caps;
+        let mut i = Loans::<IngestIn>::new();
+        let mut keys = None;
+        i.framing(framing)
+            .sink(|s| keys = Some(Self::lend(caps, s)));
+        if !bytes.is_empty() {
+            i.bytes(bytes);
+        }
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::INGEST }>(i), &keys);
+        (o.outcome, o)
     }
 
     /// The `YIELD_MORE` re-call: an `ingest` with no new bytes, until the framing has said it all.
@@ -224,11 +269,7 @@ impl Host {
         while more {
             calls += 1;
             assert!(calls < 100_000, "a re-call never ran dry");
-            let mut i: IngestIn = z();
-            i.framing = end.framing;
-            i.sink = self.sink();
-            let mut o: FramerOut = z();
-            let r = call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST);
+            let (r, o) = self.ingest(end.framing, &[]);
             more = self.take(r, &o, end);
         }
     }
@@ -244,13 +285,7 @@ impl Host {
         if bytes.is_empty() {
             return;
         }
-        let mut i: IngestIn = z();
-        i.framing = to.framing;
-        i.bytes = bytes.as_ptr();
-        i.len = bytes.len();
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST);
+        let (r, o) = self.ingest(to.framing, bytes);
         let more = self.take(r, &o, to);
         self.again(more, to);
     }
@@ -261,8 +296,8 @@ impl Host {
         self.again(more, end);
     }
 
-    /// One whole message from `end`, its `EmitIn::flags` as given; the raw answer.
-    fn emit(&mut self, end: &End, message: &[u8], flags: u32) -> (Outcome, FramerOut) {
+    /// One whole message from `end`, its `EmitIn::flags` as given; the answer.
+    fn emit(&mut self, end: &End, message: &[u8], flags: u32) -> (Outcome, Answered) {
         self.emit_piece(end, message, flags, true)
     }
 
@@ -272,34 +307,63 @@ impl Host {
         message: &[u8],
         flags: u32,
         whole: bool,
-    ) -> (Outcome, FramerOut) {
-        let mut i: EmitIn = z();
-        i.framing = end.framing;
-        i.bytes = message.as_ptr();
-        i.len = message.len();
-        i.end_of_frame = u32::from(whole);
-        i.flags = flags;
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.emit, self.inst, &mut i, &mut o, slot::EMIT);
-        (r, o)
+    ) -> (Outcome, Answered) {
+        let caps = self.caps;
+        let mut i = Loans::<EmitIn>::new();
+        let mut keys = None;
+        i.framing(end.framing)
+            .end_of_frame(u32::from(whole))
+            .flags(flags)
+            .sink(|s| keys = Some(Self::lend(caps, s)));
+        i.bytes(message);
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::EMIT }>(i), &keys);
+        (o.outcome, o)
+    }
+
+    /// One `refuse` on `framing`, its body `bytes` (none lent when empty): the answer.
+    fn refuse(&mut self, framing: u64, bytes: &[u8]) -> (Outcome, Answered) {
+        let caps = self.caps;
+        let mut i = Loans::<RefuseIn>::new();
+        let mut keys = None;
+        i.framing(framing)
+            .sink(|s| keys = Some(Self::lend(caps, s)));
+        if !bytes.is_empty() {
+            i.bytes(bytes);
+        }
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::REFUSE }>(i), &keys);
+        (o.outcome, o)
+    }
+
+    /// One `adopt` on `side` of a connection whose `leftover` bytes are lent: the answer.
+    fn adopt(&mut self, side: u32, leftover: &[u8]) -> (Outcome, Answered) {
+        let caps = self.caps;
+        let mut i = Loans::<AdoptIn>::new();
+        let mut keys = None;
+        i.side(side).sink(|s| keys = Some(Self::lend(caps, s)));
+        i.leftover(leftover);
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::ADOPT }>(i), &keys);
+        (o.outcome, o)
     }
 
     fn finish(&mut self, end: &mut End) {
-        let mut i: FinishIn = z();
-        i.framing = end.framing;
-        i.reason = CLOSE_NORMAL;
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        let r = call(self.ops.finish, self.inst, &mut i, &mut o, slot::FINISH);
-        let more = self.take(r, &o, end);
+        let caps = self.caps;
+        let mut i = Loans::<FinishIn>::new();
+        let mut keys = None;
+        i.framing(end.framing)
+            .reason(CLOSE_NORMAL)
+            .sink(|s| keys = Some(Self::lend(caps, s)));
+        let keys = keys.expect("the sink was built");
+        let o = Self::answered(self.t.call::<{ slot::FINISH }>(i), &keys);
+        let more = self.take(o.outcome, &o, end);
         self.again(more, end);
     }
 
+    /// Closes the instance: the facade's host runs CLOSE as the instance drops.
     fn close(self) {
-        let mut i: InHead = z();
-        let mut o: OutHead = z();
-        call(self.ops.head.close, self.inst, &mut i, &mut o, life::CLOSE);
+        drop(self);
     }
 }
 
@@ -312,7 +376,7 @@ fn texts(e: &End) -> Vec<String> {
 }
 
 /// The whole exchange; answers every frame byte either end said, for the re-call comparison.
-fn exchange(label: &str, ops: &'static Ops, caps: (usize, usize, usize)) -> Vec<u8> {
+fn exchange(label: &str, ops: DoorFn, caps: (usize, usize, usize)) -> Vec<u8> {
     let mut host = Host::open(ops, caps);
     let mut dial = host.begin(SIDE_DIAL, "ws://svc.test/stream");
     let mut accept = host.begin(SIDE_ACCEPT, "");
@@ -360,7 +424,7 @@ fn client_message(opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Text and binary messages retain their kind on every piece.
-fn text_and_binary(label: &str, ops: &'static Ops, caps: (usize, usize, usize)) {
+fn text_and_binary(label: &str, ops: DoorFn, caps: (usize, usize, usize)) {
     let mut host = Host::open(ops, caps);
     let mut dial = host.begin(SIDE_DIAL, "ws://svc.test/stream");
     let mut accept = host.begin(SIDE_ACCEPT, "");
@@ -388,7 +452,7 @@ fn text_and_binary(label: &str, ops: &'static Ops, caps: (usize, usize, usize)) 
 }
 
 /// Emitting with `EMIT_TEXT` writes a message with the text opcode.
-fn written_as_text(label: &str, ops: &'static Ops, caps: (usize, usize, usize)) {
+fn written_as_text(label: &str, ops: DoorFn, caps: (usize, usize, usize)) {
     let mut host = Host::open(ops, caps);
     let mut dial = host.begin(SIDE_DIAL, "ws://svc.test/stream");
     let mut accept = host.begin(SIDE_ACCEPT, "");
@@ -483,7 +547,7 @@ fn switching(request: &[u8], extra: &str) -> Vec<u8> {
 }
 
 /// A silent upgrade still reports its response head through the host's head slots.
-fn a_silent_upgrade_is_answered(label: &str, ops: &'static Ops, caps: (usize, usize, usize)) {
+fn a_silent_upgrade_is_answered(label: &str, ops: DoorFn, caps: (usize, usize, usize)) {
     let mut host = Host::open(ops, caps);
     let mut dial = host.begin(SIDE_DIAL, "ws://svc.test/stream");
     let answer = switching(
@@ -571,10 +635,9 @@ fn an_upgrade_answered_with_no_field_left_is_an_empty_head() {
     }
 }
 
-fn linked() -> &'static Ops {
-    let d = busbar_transport_ws::door();
-    // SAFETY: the door's `'static` table.
-    unsafe { &*(*d).ops().cast::<Ops>() }
+/// The linked door, as the facade's host admits it (`Image::linked`).
+fn linked() -> DoorFn {
+    busbar_transport_ws::door
 }
 
 #[test]
@@ -588,52 +651,117 @@ fn a_recalled_exchange_answers_nothing_twice_and_drops_nothing() {
     );
 }
 
+/// One claim row as the door's Statement rendering carries it.
+struct ClaimRow {
+    selector_forms: Vec<u8>,
+    egress_selector_forms: Vec<u8>,
+    facts: Vec<Vec<u8>>,
+    status_namespace: Vec<u8>,
+    session: u8,
+    session_bound: u8,
+    unit0_trigger: u8,
+    status_at: u8,
+}
+
+/// The transport kind tail's facts as the door's Statement rendering carries them, read up to its
+/// claim rows.
+struct StatedTail {
+    facts: u32,
+    composes_over: Vec<Vec<u8>>,
+    claim_rows: Vec<ClaimRow>,
+}
+
+/// A reader of a rendered kind tail's facts (`abi::mechanism::rendering`'s `transport_tail`):
+/// little-endian integers, a string as a `u32` length and its bytes, a list as a `u32` count and
+/// its items.
+struct TailFacts<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> TailFacts<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let s = self
+            .b
+            .get(self.at..self.at + n)
+            .expect("the rendered tail holds its facts");
+        self.at += n;
+        s
+    }
+
+    fn u8(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+
+    fn u32(&mut self) -> u32 {
+        let s = self.take(4);
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+    }
+
+    fn str(&mut self) -> Vec<u8> {
+        let n = self.u32() as usize;
+        self.take(n).to_vec()
+    }
+
+    fn strs(&mut self) -> Vec<Vec<u8>> {
+        let n = self.u32();
+        (0..n).map(|_| self.str()).collect()
+    }
+}
+
+/// The door's Statement, rendered and read back.
+fn statement() -> rendering::Read {
+    rendering::read(&rendering_of(busbar_transport_ws::door).expect("the door states itself"))
+        .expect("a readable Statement")
+}
+
+/// The door's transport tail, read off its Statement rendering: role, framing, facts and handshake
+/// steps, then its `composes_over` names and its claim rows.
+fn stated_tail() -> StatedTail {
+    let st = statement();
+    let mut f = TailFacts {
+        b: &st.kind_tail,
+        at: 0,
+    };
+    let _role = f.u32();
+    let _framing = f.u32();
+    let facts = f.u32();
+    let _handshake_max_steps = f.u32();
+    let composes_over = f.strs();
+    let n = f.u32();
+    let claim_rows = (0..n)
+        .map(|_| ClaimRow {
+            selector_forms: f.str(),
+            egress_selector_forms: f.str(),
+            facts: f.strs(),
+            status_namespace: f.str(),
+            session: f.u8(),
+            session_bound: f.u8(),
+            unit0_trigger: f.u8(),
+            status_at: f.u8(),
+        })
+        .collect();
+    StatedTail {
+        facts,
+        composes_over,
+        claim_rows,
+    }
+}
+
 #[test]
 fn the_ws_claim_opens_at_the_upgrade_and_composes_over_nothing() {
-    use busbar_contract::abi::transport::{Claim, TransportTail, UNIT0_UPGRADE};
-    // SAFETY: the actual door owns an immutable static Statement.
-    let st = unsafe { *busbar_transport_ws::door().parts().statement };
-    // SAFETY: the Statement's kind tail is this crate's `'static` `TransportTail`, and its claim
-    // rows are `claim_rows_len` `'static` rows.
-    let tail = unsafe { &*st.kind_tail.cast::<TransportTail>() };
-    let rows: &[Claim] =
-        unsafe { std::slice::from_raw_parts(tail.claim_rows, tail.claim_rows_len) };
+    use busbar_contract::abi::transport::UNIT0_UPGRADE;
+    let tail = stated_tail();
+    let rows = &tail.claim_rows;
     assert_eq!(rows.len(), 2, "one entry, two claims: `ws` and `wss`");
     assert!(rows.iter().all(|r| r.unit0_trigger == UNIT0_UPGRADE));
-    assert_eq!(tail.composes_over_len, 0);
+    assert_eq!(tail.composes_over.len(), 0);
 }
 
-/// A Statement string: `'static` plugin data of its stated length.
-fn statement_text(s: &AbiStr) -> &'static [u8] {
-    if s.len == 0 {
-        return &[];
-    }
-    // SAFETY: the Statement's strings are `'static` plugin data of their stated length.
-    unsafe { std::slice::from_raw_parts(s.ptr, s.len) }
-}
-
-/// The claims the door's Statement publishes: their names, and their rows in the transport tail.
-/// Read here, raw, because the plugin test facade has no safe Statement view yet (moved from the
-/// crate's unit tests; core ask in handoff p-ws).
-fn published_claims() -> (
-    Vec<String>,
-    &'static [busbar_contract::abi::transport::Claim],
-) {
-    use busbar_contract::abi::transport::{Claim, TransportTail};
-    // SAFETY: the actual door owns an immutable static Statement.
-    let st = unsafe { *busbar_transport_ws::door().parts().statement };
-    // SAFETY: the Statement's claim names are `claims_len` `'static` strings.
-    let names: &'static [AbiStr] = unsafe { std::slice::from_raw_parts(st.claims, st.claims_len) };
-    // SAFETY: the Statement's kind tail is this crate's `'static` `TransportTail`, and its claim
-    // rows are `claim_rows_len` `'static` rows.
-    let tail = unsafe { &*st.kind_tail.cast::<TransportTail>() };
-    let rows: &'static [Claim] =
-        unsafe { std::slice::from_raw_parts(tail.claim_rows, tail.claim_rows_len) };
-    let names = names
-        .iter()
-        .map(|n| String::from_utf8_lossy(statement_text(n)).into_owned())
-        .collect();
-    (names, rows)
+/// The claims the door's Statement publishes: their names, and their rows in the transport tail,
+/// read off the Statement's rendering (`rendering::read`, the kind tail's facts).
+fn published_claims() -> (Vec<String>, Vec<ClaimRow>) {
+    (statement().claims, stated_tail().claim_rows)
 }
 
 /// The transport claims both `ws` and `wss`, one row each.
@@ -673,21 +801,10 @@ fn every_claim_row_states_the_declaration() {
         .collect();
     let (_, rows) = published_claims();
     assert!(!rows.is_empty());
-    for row in rows {
-        assert_eq!(statement_text(&row.selector_forms), forms, "selector forms");
-        assert!(
-            statement_text(&row.egress_selector_forms).is_empty(),
-            "no egress forms"
-        );
-        let stated: Vec<&[u8]> = if row.facts_len == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: `facts_len` `'static` strings at `facts`.
-            unsafe { std::slice::from_raw_parts(row.facts, row.facts_len) }
-                .iter()
-                .map(statement_text)
-                .collect()
-        };
+    for row in &rows {
+        assert_eq!(row.selector_forms, forms, "selector forms");
+        assert!(row.egress_selector_forms.is_empty(), "no egress forms");
+        let stated: Vec<&[u8]> = row.facts.iter().map(Vec::as_slice).collect();
         assert_eq!(stated, facts, "transport facts");
         assert_eq!(
             row.session,
@@ -700,10 +817,7 @@ fn every_claim_row_states_the_declaration() {
             "unit 0 opens at the upgrade"
         );
         assert_eq!(row.status_at, 0, "no status leg");
-        assert!(
-            statement_text(&row.status_namespace).is_empty(),
-            "no status numbering"
-        );
+        assert!(row.status_namespace.is_empty(), "no status numbering");
     }
 }
 
@@ -728,96 +842,10 @@ fn a_refused_upgrade_s_retry_after_reaches_the_host() {
 fn begin_refuses_a_target_that_is_not_text() {
     let mut host = Host::open(linked(), (64 * 1024, 64 * 1024, 64));
     let target: &'static [u8] = b"ws://svc.test/\xff\xfe";
-    let mut i: BeginIn = z();
-    i.side = SIDE_DIAL;
-    i.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-    i.target = AbiStr {
-        ptr: target.as_ptr(),
-        len: target.len(),
-    };
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.begin, host.inst, &mut i, &mut o, slot::BEGIN);
+    let (r, o) = host.begin_answer(SIDE_DIAL, Some(target), &[]);
     assert_eq!(r, Outcome::Failed, "a target that is not text is refused");
-    // SAFETY: the door's error text, valid until the next call.
-    let why = unsafe { std::slice::from_raw_parts(o.head.error.ptr, o.head.error.len) };
+    let why = o.error.as_deref().unwrap_or_default();
     assert_eq!(why, b"begin: the target is not text");
-    host.close();
-}
-
-/// Locate returns the accepting listener's protocol offer.
-#[test]
-fn locate_for_a_listener_answers_the_accepting_offer() {
-    use busbar_contract::abi::transport::{LocateIn, LocateOut};
-    let host = Host::open(linked(), (1024, 1024, 4));
-    let mut alpn = [0_u8; 16];
-    let mut i: LocateIn = z();
-    i.accept = 1;
-    i.alpn_buf = alpn.as_mut_ptr();
-    i.alpn_cap = alpn.len();
-    let mut o: LocateOut = z();
-    let r = call(host.ops.locate, host.inst, &mut i, &mut o, slot::LOCATE);
-    assert_eq!(r, Outcome::Ready, "a listener is located");
-    assert_eq!((o.authority_written, o.name_written, o.has_name), (0, 0, 0));
-    assert_eq!(o.secure, 0);
-    assert_eq!(&alpn[..o.alpn_written as usize], b"\x08http/1.1");
-
-    i.alpn_cap = 3;
-    let mut o: LocateOut = z();
-    let r = call(host.ops.locate, host.inst, &mut i, &mut o, slot::LOCATE);
-    assert_eq!(r, Outcome::Failed);
-    assert_eq!(o.alpn_needed, 9);
-    host.close();
-}
-
-/// Secure dial location has the same authority, certificate name, ALPN and buffer requirements
-/// before OPEN as it does with an opened instance (the SDK's pure pre-open LOCATE contract).
-#[test]
-fn locate_for_a_secure_dial_reports_every_output_and_short_buffer() {
-    use busbar_contract::abi::transport::{LocateIn, LocateOut};
-    let host = Host::open(linked(), (1024, 1024, 4));
-    let target = b"wss://svc.test/stream";
-    for instance in [std::ptr::null_mut(), host.inst] {
-        for caps in [[0, 64, 16], [64, 0, 16], [64, 64, 0], [64, 64, 16]] {
-            let mut authority = [0_u8; 64];
-            let mut name = [0_u8; 64];
-            let mut alpn = [0_u8; 16];
-            let mut i: LocateIn = z();
-            i.target = AbiStr {
-                ptr: target.as_ptr(),
-                len: target.len(),
-            };
-            i.authority_buf = authority.as_mut_ptr();
-            i.authority_cap = caps[0];
-            i.name_buf = name.as_mut_ptr();
-            i.name_cap = caps[1];
-            i.alpn_buf = alpn.as_mut_ptr();
-            i.alpn_cap = caps[2];
-            let mut o: LocateOut = z();
-            let r = call(host.ops.locate, instance, &mut i, &mut o, slot::LOCATE);
-            assert_eq!((o.secure, o.has_name), (1, 1));
-            if caps.contains(&0) {
-                assert_eq!(r, Outcome::Failed);
-                assert_eq!(
-                    (o.authority_needed, o.name_needed, o.alpn_needed),
-                    (12, 8, 9)
-                );
-                assert_eq!(
-                    (o.authority_written, o.name_written, o.alpn_written),
-                    (0, 0, 0)
-                );
-            } else {
-                assert_eq!(r, Outcome::Ready);
-                assert_eq!(
-                    (o.authority_needed, o.name_needed, o.alpn_needed),
-                    (0, 0, 0)
-                );
-                assert_eq!(&authority[..o.authority_written as usize], b"svc.test:443");
-                assert_eq!(&name[..o.name_written as usize], b"svc.test");
-                assert_eq!(&alpn[..o.alpn_written as usize], b"\x08http/1.1");
-            }
-        }
-    }
     host.close();
 }
 
@@ -844,69 +872,11 @@ fn a_refused_upgrade_s_retry_after_http_date_reaches_the_host() {
     host.close();
 }
 
-/// Validate and open refuse a zero message ceiling.
-#[test]
-fn a_zero_message_ceiling_is_refused_by_validate_and_open() {
-    use busbar_contract::abi::mechanism::call::Blob;
-    use busbar_contract::abi::mechanism::lifecycle::ValidateIn;
-    let settings = br#"{"limits.request_body_max_bytes": 0}"#;
-    let l = linked();
-    let mut i: ValidateIn = z();
-    i.settings = Blob {
-        ptr: settings.as_ptr(),
-        len: settings.len(),
-        ..z()
-    };
-    let mut o: OutHead = z();
-    let r = call(
-        l.head.validate,
-        std::ptr::null_mut(),
-        &mut i,
-        &mut o,
-        life::VALIDATE,
-    );
-    assert_eq!(r, Outcome::Failed, "validate refuses a zero ceiling");
-    // SAFETY: the door's error text, valid until the next call.
-    let why = unsafe { std::slice::from_raw_parts(o.error.ptr, o.error.len) };
-    assert_eq!(
-        why,
-        b"settings: limits.request_body_max_bytes must be a count of bytes above 0"
-    );
-    let mut oi: OpenIn = z();
-    oi.settings = Blob {
-        ptr: settings.as_ptr(),
-        len: settings.len(),
-        ..z()
-    };
-    let mut oo: OpenOut = z();
-    let r = call(
-        l.head.open,
-        std::ptr::null_mut(),
-        &mut oi,
-        &mut oo,
-        life::OPEN,
-    );
-    assert_eq!(r, Outcome::Failed, "open refuses a zero ceiling");
-}
-
 /// `begin` dialling `target`; the refusal's text.
 fn refused_begin(host: &mut Host, target: &'static str) -> String {
-    let mut i: BeginIn = z();
-    i.side = SIDE_DIAL;
-    i.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-    i.target = AbiStr {
-        ptr: target.as_ptr(),
-        len: target.len(),
-    };
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.begin, host.inst, &mut i, &mut o, slot::BEGIN);
+    let (r, o) = host.begin_answer(SIDE_DIAL, Some(target.as_bytes()), &[]);
     assert_eq!(r, Outcome::Failed, "the open is refused");
-    // SAFETY: the door's error text, valid until the next call.
-    String::from_utf8(
-        unsafe { std::slice::from_raw_parts(o.head.error.ptr, o.head.error.len) }.to_vec(),
-    )
-    .expect("the reason is text")
+    String::from_utf8(o.error.unwrap_or_default()).expect("the reason is text")
 }
 
 /// A refused open says its own cause: a target carrying userinfo is refused in those words.
@@ -971,18 +941,12 @@ fn a_refused_emit_with_a_backlog_fails_the_op_and_keeps_the_connection() {
         client_message(0x1, b"second"),
     ]
     .concat();
-    let mut i: IngestIn = z();
-    i.framing = accept.framing;
-    i.bytes = heard.as_ptr();
-    i.len = heard.len();
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.ingest, host.inst, &mut i, &mut o, slot::INGEST);
+    let (r, o) = host.ingest(accept.framing, &heard);
     assert!(host.take(r, &o, &mut accept), "pieces are still owed");
     let big = vec![b'x'; 32 * 1024 * 1024 + 1];
     let (r, o) = host.emit(&accept, &big, 0);
     assert_eq!(r, Outcome::Failed, "the refused message fails the op");
-    assert!(o.head.error.len > 0, "and says why");
+    assert!(o.error.as_ref().map_or(0, Vec::len) > 0, "and says why");
     host.say(&mut accept, "ok");
     host.carry(&mut accept, &mut dial);
     assert_eq!(texts(&dial), ["ok"], "a later message goes out");
@@ -1066,13 +1030,7 @@ fn an_adopted_connection_whose_leftover_is_refused_is_answered() {
     ] {
         let mut host = Host::open(linked(), (64 * 1024, 64 * 1024, 8));
         let mut accept = End::default();
-        let mut i: AdoptIn = z();
-        i.side = SIDE_ACCEPT;
-        i.leftover = request.as_ptr();
-        i.leftover_len = request.len();
-        i.sink = host.sink();
-        let mut o: FramerOut = z();
-        let r = call(host.ops.adopt, host.inst, &mut i, &mut o, slot::ADOPT);
+        let (r, o) = host.adopt(SIDE_ACCEPT, &request);
         accept.framing = o.framing;
         let more = host.take(r, &o, &mut accept);
         host.again(more, &mut accept);
@@ -1089,25 +1047,14 @@ fn an_op_after_a_refuse_fails_and_does_not_end_the_stream_again() {
     let mut dial = host.begin(SIDE_DIAL, "ws://svc.test/stream");
     let mut accept = host.begin(SIDE_ACCEPT, "");
     host.carry(&mut dial, &mut accept);
-    let mut i: RefuseIn = z();
-    i.framing = accept.framing;
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.refuse, host.inst, &mut i, &mut o, slot::REFUSE);
+    let (r, o) = host.refuse(accept.framing, &[]);
     assert_eq!(r, Outcome::Ready);
     let more = host.take(r, &o, &mut accept);
     host.again(more, &mut accept);
     let bytes = client_message(0x1, b"late");
-    let mut i: IngestIn = z();
-    i.framing = accept.framing;
-    i.bytes = bytes.as_ptr();
-    i.len = bytes.len();
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.ingest, host.inst, &mut i, &mut o, slot::INGEST);
+    let (r, o) = host.ingest(accept.framing, &bytes);
     assert_eq!(r, Outcome::Failed, "the op fails");
-    // SAFETY: the door's error text, valid until the next call.
-    let why = unsafe { std::slice::from_raw_parts(o.head.error.ptr, o.head.error.len) };
+    let why = o.error.as_deref().unwrap_or_default();
     assert_eq!(why, b"ingest: the connection is closed");
     assert_eq!(
         o.yielded.pieces_len, 0,
@@ -1133,13 +1080,7 @@ fn a_re_called_refuse_hands_over_the_whole_refusal_and_the_close() {
     while more {
         calls += 1;
         assert!(calls < 1000, "a re-call never ran dry");
-        let mut i: RefuseIn = z();
-        i.framing = accept.framing;
-        i.bytes = body.as_ptr();
-        i.len = body.len();
-        i.sink = host.sink();
-        let mut o: FramerOut = z();
-        let r = call(host.ops.refuse, host.inst, &mut i, &mut o, slot::REFUSE);
+        let (r, o) = host.refuse(accept.framing, &body);
         assert_eq!(r, Outcome::Ready, "call {calls}");
         more = host.take(r, &o, &mut accept);
     }
@@ -1163,13 +1104,7 @@ fn an_emit_after_a_refuse_with_a_backlog_fails_and_the_backlog_still_drains() {
     accept.wire.clear();
     let body = [b'r'; 100];
     let refuse = |host: &mut Host, accept: &mut End| {
-        let mut i: RefuseIn = z();
-        i.framing = accept.framing;
-        i.bytes = body.as_ptr();
-        i.len = body.len();
-        i.sink = host.sink();
-        let mut o: FramerOut = z();
-        let r = call(host.ops.refuse, host.inst, &mut i, &mut o, slot::REFUSE);
+        let (r, o) = host.refuse(accept.framing, &body);
         assert_eq!(r, Outcome::Ready);
         host.take(r, &o, accept)
     };
@@ -1177,8 +1112,7 @@ fn an_emit_after_a_refuse_with_a_backlog_fails_and_the_backlog_still_drains() {
     assert!(more, "the refusal is still owed");
     let (r, o) = host.emit(&accept, b"new data", 0);
     assert_eq!(r, Outcome::Failed, "new data on a closed framing fails");
-    // SAFETY: the door's error text, valid until the next call.
-    let why = unsafe { std::slice::from_raw_parts(o.head.error.ptr, o.head.error.len) };
+    let why = o.error.as_deref().unwrap_or_default();
     assert_eq!(why, b"emit: the connection is closed");
     let mut calls = 0;
     while more {
@@ -1194,208 +1128,34 @@ fn an_emit_after_a_refuse_with_a_backlog_fails_and_the_backlog_still_drains() {
 }
 
 /// The text an answer's head names.
-fn said(error: &AbiStr) -> String {
-    if error.ptr.is_null() {
+fn said(error: Option<&[u8]>) -> String {
+    let Some(error) = error else {
         return String::new();
-    }
-    // SAFETY: the door's error text, valid until the next call.
-    String::from_utf8(unsafe { std::slice::from_raw_parts(error.ptr, error.len) }.to_vec())
-        .expect("the reason is text")
-}
-
-/// `validate` over `settings`, a reason buffer lent: its outcome and its text.
-fn validate(settings: &[u8]) -> (Outcome, String) {
-    use busbar_contract::abi::mechanism::call::Blob;
-    use busbar_contract::abi::mechanism::lifecycle::ValidateIn;
-    let mut buf = [0_u8; 256];
-    let mut i: ValidateIn = z();
-    i.settings = Blob {
-        ptr: settings.as_ptr(),
-        len: settings.len(),
-        ..z()
     };
-    i.err_buf = buf.as_mut_ptr();
-    i.err_cap = buf.len();
-    let mut o: OutHead = z();
-    let r = call(
-        linked().head.validate,
-        std::ptr::null_mut(),
-        &mut i,
-        &mut o,
-        life::VALIDATE,
-    );
-    (r, said(&o.error))
-}
-
-/// `open` over `settings`, a reason buffer lent: its outcome and its text (the instance, if one
-/// opened, is closed).
-fn open_with(settings: &[u8]) -> (Outcome, String) {
-    use busbar_contract::abi::mechanism::call::Blob;
-    let mut buf = [0_u8; 256];
-    let mut i: OpenIn = z();
-    i.settings = Blob {
-        ptr: settings.as_ptr(),
-        len: settings.len(),
-        ..z()
-    };
-    i.err_buf = buf.as_mut_ptr();
-    i.err_cap = buf.len();
-    let mut o: OpenOut = z();
-    let r = call(
-        linked().head.open,
-        std::ptr::null_mut(),
-        &mut i,
-        &mut o,
-        life::OPEN,
-    );
-    let text = said(&o.head.error);
-    if r == Outcome::Ready {
-        let mut ci: InHead = z();
-        let mut co: OutHead = z();
-        call(
-            linked().head.close,
-            o.instance,
-            &mut ci,
-            &mut co,
-            life::CLOSE,
-        );
-    } else if !text.is_empty() && o.head.error.ptr == buf.as_ptr() {
-        assert_eq!(o.err_len, text.len(), "an open states its reason's length");
-    }
-    (r, text)
-}
-
-/// SETTINGS ARE A JSON OBJECT: a number, an array or a string is refused, by `validate` and `open`.
-#[test]
-fn settings_that_are_not_a_json_object_are_refused() {
-    for settings in [&b"5"[..], b"[]", b"\"x\"", b"not json"] {
-        for (r, text) in [validate(settings), open_with(settings)] {
-            assert_eq!(
-                r,
-                Outcome::Failed,
-                "{:?}",
-                String::from_utf8_lossy(settings)
-            );
-            assert_eq!(text, "settings: must be a JSON object");
-        }
-    }
-    assert_eq!(validate(b"").0, Outcome::Ready, "empty settings are `{{}}`");
-    assert_eq!(validate(b"{}").0, Outcome::Ready);
-}
-
-/// An undeclared setting is refused by name.
-#[test]
-fn an_undeclared_setting_is_refused() {
-    let settings = br#"{"limits.request_body_max_bytes": 5, "nope": 1}"#;
-    for (r, text) in [validate(settings), open_with(settings)] {
-        assert_eq!(r, Outcome::Failed);
-        assert_eq!(text, "settings: nope is not a setting this transport reads");
-    }
-}
-
-/// An invalid message ceiling returns the canonical explanation.
-#[test]
-fn a_bad_message_ceiling_says_the_canonical_text() {
-    for value in ["0", "-1", "\"8\"", "1.5", "null", "true"] {
-        let settings = format!(r#"{{"limits.request_body_max_bytes": {value}}}"#);
-        for (r, text) in [
-            validate(settings.as_bytes()),
-            open_with(settings.as_bytes()),
-        ] {
-            assert_eq!(r, Outcome::Failed, "{value}");
-            assert_eq!(
-                text,
-                "settings: limits.request_body_max_bytes must be a count of bytes above 0"
-            );
-        }
-    }
-}
-
-/// `refresh` on `inst` with `settings`: its outcome and its text.
-fn refresh(inst: *mut c_void, settings: &[u8]) -> (Outcome, String) {
-    use busbar_contract::abi::mechanism::call::Blob;
-    use busbar_contract::abi::mechanism::lifecycle::RefreshIn;
-    let mut i: RefreshIn = z();
-    i.settings = Blob {
-        ptr: settings.as_ptr(),
-        len: settings.len(),
-        ..z()
-    };
-    let mut o: OutHead = z();
-    let r = call(linked().head.refresh, inst, &mut i, &mut o, life::REFRESH);
-    (r, said(&o.error))
-}
-
-/// A connected pair on `host`: the dialled end and the accepted one, past the upgrade.
-fn pair(host: &mut Host) -> (End, End) {
-    let mut dial = host.begin(SIDE_DIAL, "ws://svc.test/stream");
-    let mut accept = host.begin(SIDE_ACCEPT, "");
-    host.carry(&mut dial, &mut accept);
-    host.carry(&mut accept, &mut dial);
-    (dial, accept)
-}
-
-/// REFRESH RE-READS THE SETTINGS: a bad blob is refused with the validate texts and the old ceiling
-/// stays; a good one applies to framings begun after it, and one begun before keeps its own.
-#[test]
-fn refresh_rereads_the_settings_for_framings_begun_after_it() {
-    let mut host = Host::open(linked(), (64 * 1024, 64 * 1024, 64));
-    let (_, before) = pair(&mut host);
-    for (settings, text) in [
-        (&b"[]"[..], "settings: must be a JSON object"),
-        (
-            br#"{"x": 1}"#,
-            "settings: x is not a setting this transport reads",
-        ),
-        (
-            br#"{"limits.request_body_max_bytes": 0}"#,
-            "settings: limits.request_body_max_bytes must be a count of bytes above 0",
-        ),
-    ] {
-        assert_eq!(
-            refresh(host.inst, settings),
-            (Outcome::Failed, text.to_owned())
-        );
-    }
-
-    let (_, kept) = pair(&mut host);
-    assert_eq!(host.emit(&kept, b"hello", 0).0, Outcome::Ready);
-    assert_eq!(
-        refresh(host.inst, br#"{"limits.request_body_max_bytes": 4}"#),
-        (Outcome::Ready, String::new())
-    );
-    let (_, after) = pair(&mut host);
-    assert_eq!(
-        host.emit(&after, b"hello", 0).0,
-        Outcome::Failed,
-        "a framing begun after the refresh holds the new ceiling"
-    );
-    assert_eq!(
-        host.emit(&before, b"hello", 0).0,
-        Outcome::Ready,
-        "a framing begun before keeps its own"
-    );
-    host.close();
+    String::from_utf8(error.to_vec()).expect("the reason is text")
 }
 
 /// A CARRIER OP IS REFUSED BY NAME: the ws framer serves none of them, and says which op it was
 /// asked for.
 #[test]
 fn a_carrier_op_is_refused_by_name() {
+    use busbar_contract::abi::mechanism::call::OutHead;
     use busbar_contract::abi::transport::{
         AcceptIn, AcceptOut, ArrivalIn, ArrivalOut, ConnIn, ConnOut, DialIn, FramingIn, IoOut,
         ListenIn, ListenOut, ReadIn, ShutIn, WriteIn,
     };
-    let host = Host::open(linked(), (1024, 1024, 4));
-    let ops = host.ops;
+    let mut host = Host::open(linked(), (1024, 1024, 4));
     macro_rules! refused {
         ($field:ident, $slot:ident, $in:ty, $out:ty, $text:literal) => {{
-            let mut i: $in = z();
-            let mut o: $out = z();
-            let r = call(ops.$field, host.inst, &mut i, &mut o, slot::$slot);
-            // SAFETY: every `out` leads with its head.
-            let head = unsafe { &*std::ptr::from_ref(&o).cast::<OutHead>() };
-            assert_eq!((r, said(&head.error)), (Outcome::Refused, $text.to_owned()));
+            let called: Called<'_, $in, $out> = host.t.call::<{ slot::$slot }>(Loans::<$in>::new());
+            let answered = match called {
+                Called::Ready(a) => (a.outcome(), said(a.error())),
+                Called::Pending(p) => {
+                    p.leak_loans();
+                    panic!(concat!(stringify!($field), " answered SHORT"));
+                }
+            };
+            assert_eq!(answered, (Outcome::Refused, $text.to_owned()));
         }};
     }
     refused!(
@@ -1464,196 +1224,14 @@ fn a_carrier_op_is_refused_by_name() {
     host.close();
 }
 
-/// A stateful operation without an instance fails by name without reading a null pointer.
-/// LOCATE is pure before OPEN and is covered by the location tests above.
-#[test]
-fn an_op_with_no_instance_fails_by_name() {
-    use busbar_contract::abi::mechanism::lifecycle::RefreshIn;
-    use busbar_contract::abi::transport::FramingIn;
-    let ops = linked();
-    let none = std::ptr::null_mut();
-    macro_rules! failed {
-        ($field:ident, $slot:expr, $in:ty, $out:ty, $text:literal) => {{
-            let mut i: $in = z();
-            let mut o: $out = z();
-            let r = call($field, none, &mut i, &mut o, $slot);
-            // SAFETY: every `out` leads with its head.
-            let head = unsafe { &*std::ptr::from_ref(&o).cast::<OutHead>() };
-            assert_eq!((r, said(&head.error)), (Outcome::Failed, $text.to_owned()));
-        }};
-    }
-    let (begin, adopt, ingest) = (ops.begin, ops.adopt, ops.ingest);
-    let (emit, refuse, finish, timer) = (ops.emit, ops.refuse, ops.finish, ops.timer);
-    let refresh = ops.head.refresh;
-    failed!(
-        begin,
-        slot::BEGIN,
-        BeginIn,
-        FramerOut,
-        "begin: no open instance"
-    );
-    failed!(
-        adopt,
-        slot::ADOPT,
-        AdoptIn,
-        FramerOut,
-        "adopt: no open instance"
-    );
-    failed!(
-        ingest,
-        slot::INGEST,
-        IngestIn,
-        FramerOut,
-        "ingest: no open instance"
-    );
-    failed!(
-        emit,
-        slot::EMIT,
-        EmitIn,
-        FramerOut,
-        "emit: no open instance"
-    );
-    failed!(
-        refuse,
-        slot::REFUSE,
-        RefuseIn,
-        FramerOut,
-        "refuse: no open instance"
-    );
-    failed!(
-        finish,
-        slot::FINISH,
-        FinishIn,
-        FramerOut,
-        "finish: no open instance"
-    );
-    failed!(
-        timer,
-        slot::TIMER,
-        FramingIn,
-        FramerOut,
-        "timer: no open instance"
-    );
-    failed!(
-        refresh,
-        life::REFRESH,
-        RefreshIn,
-        OutHead,
-        "refresh: no open instance"
-    );
-}
-
 /// An operation on an unknown framing names the failed operation.
 #[test]
 fn an_unknown_framing_fails_by_op() {
     let mut host = Host::open(linked(), (1024, 1024, 4));
-    let mut i: IngestIn = z();
-    i.framing = 77;
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.ingest, host.inst, &mut i, &mut o, slot::INGEST);
+    let (r, o) = host.ingest(77, &[]);
     assert_eq!(
-        (r, said(&o.head.error)),
+        (r, said(o.error.as_deref())),
         (Outcome::Failed, "ingest: no such framing".to_owned())
-    );
-    host.close();
-}
-
-/// A target carrying userinfo is refused without repeating any of its bytes.
-#[test]
-fn locate_refuses_a_target_carrying_userinfo() {
-    use busbar_contract::abi::transport::{LocateIn, LocateOut};
-    let host = Host::open(linked(), (1024, 1024, 4));
-    let target = "wss://user:hunter2@svc.test/";
-    let (mut auth, mut name) = ([0_u8; 64], [0_u8; 64]);
-    let mut i: LocateIn = z();
-    i.target = AbiStr {
-        ptr: target.as_ptr(),
-        len: target.len(),
-    };
-    i.authority_buf = auth.as_mut_ptr();
-    i.authority_cap = auth.len();
-    i.name_buf = name.as_mut_ptr();
-    i.name_cap = name.len();
-    for instance in [std::ptr::null_mut(), host.inst] {
-        let mut o: LocateOut = z();
-        let r = call(host.ops.locate, instance, &mut i, &mut o, slot::LOCATE);
-        assert_eq!(
-            (r, said(&o.head.error)),
-            (
-                Outcome::Failed,
-                "locate: the target carries userinfo; credentials never ride a URL".to_owned()
-            )
-        );
-    }
-    host.close();
-}
-
-/// AN UNDECLARED KEY WITH NOWHERE TO PUT ITS NAME SAYS SO IN THE SDK'S WORDS: `validate` and `open`
-/// with no reason buffer lent answer the lifecycle SDK's text for a reason that was not kept, as
-/// every door on `abi::sdk::life` does.
-#[test]
-fn an_undeclared_key_with_no_reason_buffer_says_the_reason_was_not_kept() {
-    use busbar_contract::abi::mechanism::call::Blob;
-    use busbar_contract::abi::mechanism::lifecycle::ValidateIn;
-    use busbar_contract::abi::sdk::out::NO_REASON_BUFFER;
-    let settings = br#"{"nope": 1}"#;
-    let blob = Blob {
-        ptr: settings.as_ptr(),
-        len: settings.len(),
-        ..z()
-    };
-    let mut vi: ValidateIn = z();
-    vi.settings = blob;
-    let mut vo: OutHead = z();
-    let r = call(
-        linked().head.validate,
-        std::ptr::null_mut(),
-        &mut vi,
-        &mut vo,
-        life::VALIDATE,
-    );
-    assert_eq!(
-        (r, said(&vo.error)),
-        (Outcome::Failed, NO_REASON_BUFFER.to_owned())
-    );
-    let mut oi: OpenIn = z();
-    oi.settings = blob;
-    let mut oo: OpenOut = z();
-    let r = call(
-        linked().head.open,
-        std::ptr::null_mut(),
-        &mut oi,
-        &mut oo,
-        life::OPEN,
-    );
-    assert_eq!(
-        (r, said(&oo.head.error)),
-        (Outcome::Failed, NO_REASON_BUFFER.to_owned())
-    );
-}
-
-/// A RELEASE OF A LEASE THE INSTANCE NEVER HANDED OUT IS REFUSED, in the lifecycle SDK's words
-/// (`release: no such lease`): the door leases nothing, so every release names a lease it does not
-/// hold, a host bug.
-#[test]
-fn a_release_of_a_lease_never_handed_out_is_refused() {
-    use busbar_contract::abi::mechanism::lifecycle::ReleaseIn;
-    use busbar_contract::abi::sdk::life::NO_SUCH_LEASE;
-    let host = Host::open(linked(), (1024, 1024, 4));
-    let mut i: ReleaseIn = z();
-    i.lease = 7;
-    let mut o: OutHead = z();
-    let r = call(
-        host.ops.head.release,
-        host.inst,
-        &mut i,
-        &mut o,
-        life::RELEASE,
-    );
-    assert_eq!(
-        (r, said(&o.error)),
-        (Outcome::Refused, NO_SUCH_LEASE.to_owned())
     );
     host.close();
 }
@@ -1665,33 +1243,8 @@ fn begin_with_fields(
     target: &'static str,
     fields: &[(&[u8], &[u8])],
 ) -> Option<String> {
-    use busbar_contract::abi::mechanism::call::Field;
-    let fields: Vec<Field> = fields
-        .iter()
-        .map(|(n, v)| Field {
-            name: AbiStr {
-                ptr: n.as_ptr(),
-                len: n.len(),
-            },
-            value: AbiStr {
-                ptr: v.as_ptr(),
-                len: v.len(),
-            },
-        })
-        .collect();
-    let mut i: BeginIn = z();
-    i.side = SIDE_DIAL;
-    i.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-    i.target = AbiStr {
-        ptr: target.as_ptr(),
-        len: target.len(),
-    };
-    i.fields = fields.as_ptr();
-    i.fields_len = fields.len();
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.begin, host.inst, &mut i, &mut o, slot::BEGIN);
-    (r == Outcome::Failed).then(|| said(&o.head.error))
+    let (r, o) = host.begin_answer(SIDE_DIAL, Some(target.as_bytes()), fields);
+    (r == Outcome::Failed).then(|| said(o.error.as_deref()))
 }
 
 /// A dial requesting an extension is refused with an explanation.
@@ -1713,11 +1266,8 @@ fn a_dial_asking_for_an_extension_is_refused_in_words() {
 /// The tail declares the operations the door serves.
 #[test]
 fn the_tail_states_the_ops_the_door_serves() {
-    use busbar_contract::abi::transport::{TransportTail, FACT_ACCEPTS, FACT_ADOPTS, FACT_DIALS};
-    // SAFETY: the actual door owns an immutable static Statement.
-    let st = unsafe { *busbar_transport_ws::door().parts().statement };
-    // SAFETY: the Statement's kind tail is this crate's `'static` `TransportTail`.
-    let tail = unsafe { &*st.kind_tail.cast::<TransportTail>() };
+    use busbar_contract::abi::transport::{FACT_ACCEPTS, FACT_ADOPTS, FACT_DIALS};
+    let tail = stated_tail();
     assert_eq!(tail.facts, FACT_ACCEPTS | FACT_DIALS | FACT_ADOPTS);
 }
 
@@ -1741,16 +1291,10 @@ fn an_opening_field_the_upgrade_cannot_carry_is_refused_as_such() {
 fn a_dialling_end_adopts_nothing() {
     let mut host = Host::open(linked(), (64 * 1024, 64 * 1024, 8));
     let leftover = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
-    let mut i: AdoptIn = z();
-    i.side = SIDE_DIAL;
-    i.leftover = leftover.as_ptr();
-    i.leftover_len = leftover.len();
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.adopt, host.inst, &mut i, &mut o, slot::ADOPT);
+    let (r, o) = host.adopt(SIDE_DIAL, leftover);
     assert_eq!(r, Outcome::Failed);
     assert_eq!(
-        said(&o.head.error),
+        said(o.error.as_deref()),
         "adopt: the stream handed over is not one this end can adopt"
     );
     host.close();
@@ -1770,26 +1314,8 @@ fn the_field_checks_are_a_dials_and_a_bad_target_says_so_first() {
             "{field:?}"
         );
     }
-    use busbar_contract::abi::mechanism::call::Field;
     let (n, v) = (b"bad name", b"v");
-    let fields = [Field {
-        name: AbiStr {
-            ptr: n.as_ptr(),
-            len: n.len(),
-        },
-        value: AbiStr {
-            ptr: v.as_ptr(),
-            len: v.len(),
-        },
-    }];
-    let mut i: BeginIn = z();
-    i.side = SIDE_ACCEPT;
-    i.scheme = busbar_contract::abi::host::service::SCHEME_PLAIN;
-    i.fields = fields.as_ptr();
-    i.fields_len = fields.len();
-    i.sink = host.sink();
-    let mut o: FramerOut = z();
-    let r = call(host.ops.begin, host.inst, &mut i, &mut o, slot::BEGIN);
-    assert_eq!(r, Outcome::Ready, "{}", said(&o.head.error));
+    let (r, o) = host.begin_answer(SIDE_ACCEPT, None, &[(&n[..], &v[..])]);
+    assert_eq!(r, Outcome::Ready, "{}", said(o.error.as_deref()));
     host.close();
 }
