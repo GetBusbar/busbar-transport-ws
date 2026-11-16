@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
@@ -26,7 +27,7 @@ use busbar_plugin_abi::transport::{
 };
 use tungstenite::error::ProtocolError;
 use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
+use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig};
 use tungstenite::{Bytes, Error as WsError, Message, WebSocket};
 
 use crate::handshake::{self, Dechunk};
@@ -144,14 +145,10 @@ pub(crate) struct Pipe {
     outbound: Vec<u8>,
     /// The open session's text payload as it arrives, judged at the first invalid byte ([`TextScan`]).
     scan: Option<TextScan>,
-    /// The test harness's seed is on for this dialled end (`test-seeded`): its frames go out under the all-zero
-    /// mask.
-    #[cfg(feature = "test-seeded")]
-    seeded: bool,
 }
 
 impl Pipe {
-    /// An empty pipe whose open session's text is judged by `scan` (a dialled end is seeded under `test-seeded`).
+    /// An empty pipe whose open session's text is judged by `scan`.
     /// Built whole, never by struct update: `Pipe` wipes on drop, so its fields cannot be moved out of a default.
     fn scanning(scan: TextScan) -> Pipe {
         Pipe {
@@ -159,16 +156,7 @@ impl Pipe {
             ended: false,
             outbound: Vec::new(),
             scan: Some(scan),
-            #[cfg(feature = "test-seeded")]
-            seeded: false,
         }
-    }
-
-    /// This dialled end runs under the test harness's seed.
-    #[cfg(feature = "test-seeded")]
-    fn seeded(mut self) -> Pipe {
-        self.seeded = true;
-        self
     }
 }
 
@@ -213,6 +201,43 @@ impl Drop for Pipe {
     }
 }
 
+/// Mask bytes a dialled session may hold: [`Session::stock`] tops the stock up to this from the host, and a
+/// frame takes four.
+const MASK_STOCK: usize = 4096;
+
+/// The stock level under which the next call tops it up: a call that sends more than this many frames
+/// (one mask each) fails closed rather than draw from nothing.
+const MASK_LOW: usize = 2048;
+
+/// The frame masks a dialled end's protocol machine draws (RFC 6455 section 5.3): the host's random bytes, drawn
+/// at the start of each call that holds the host (the tungstenite fork's `MaskSource`), so no frame is masked by a
+/// crate's own generator and the library links no `rand`. Shared between the session, which fills it, and the
+/// machine, which takes four bytes per client frame; it fails the send when it runs dry, never a short or
+/// repeated mask.
+#[derive(Clone, Default)]
+struct Masks(Arc<Mutex<VecDeque<u8>>>);
+
+impl Masks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<u8>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl MaskSource for Masks {
+    fn fill(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        let mut stock = self.lock();
+        if stock.len() < buf.len() {
+            return Err(std::io::Error::other("ws: the mask stock ran out"));
+        }
+        for byte in buf {
+            *byte = stock.pop_front().unwrap_or_default();
+        }
+        Ok(())
+    }
+}
+
 /// The test harness's seed (`test-seeded`; never in a shipped build, where the handshake key and every
 /// frame's mask stay random as RFC 6455 section 5.3 requires): a dial's key is fixed and a dialled end's frames
 /// carry the all-zero mask, so the bytes a scripted dial writes are the same every run.
@@ -220,44 +245,6 @@ impl Drop for Pipe {
 pub(crate) mod seeded {
     /// The handshake key a seeded dial sends (RFC 6455 section 1.3's own example).
     pub(crate) const KEY: &str = concat!("dGhlIHNhbXBs", "ZSBub25jZQ==");
-
-    /// Rewrite each whole client frame in `wire` to the all-zero mask, its payload unmasked.
-    pub(crate) fn unmask(wire: &mut [u8]) {
-        let mut at = 0;
-        while at + 2 <= wire.len() {
-            let masked = wire[at + 1] & 0x80 != 0;
-            let (len, head) = match wire[at + 1] & 0x7f {
-                126 if at + 4 <= wire.len() => (
-                    usize::from(u16::from_be_bytes([wire[at + 2], wire[at + 3]])),
-                    4,
-                ),
-                127 if at + 10 <= wire.len() => {
-                    let mut l = [0_u8; 8];
-                    l.copy_from_slice(&wire[at + 2..at + 10]);
-                    (
-                        usize::try_from(u64::from_be_bytes(l)).unwrap_or(usize::MAX),
-                        10,
-                    )
-                }
-                l @ 0..=125 => (usize::from(l), 2),
-                _ => return,
-            };
-            let key_at = at + head;
-            let body = key_at + if masked { 4 } else { 0 };
-            if body.saturating_add(len) > wire.len() {
-                return;
-            }
-            if masked {
-                let mut key = [0_u8; 4];
-                key.copy_from_slice(&wire[key_at..body]);
-                for (k, b) in wire[body..body + len].iter_mut().enumerate() {
-                    *b ^= key[k % 4];
-                }
-                wire[key_at..body].fill(0);
-            }
-            at = body + len;
-        }
-    }
 }
 
 /// The protocol machine's configuration under the message ceiling `max` (`0` = none: the library's defaults).
@@ -393,6 +380,8 @@ pub struct Session {
     paused: bool,
     /// Reading stopped at the high-water mark: more may be held in the machine, and the next pump reads it.
     more: bool,
+    /// The masks a dialled end's frames carry (empty and unused on an accepted end).
+    masks: Masks,
 }
 
 impl std::fmt::Debug for Session {
@@ -410,6 +399,8 @@ pub(crate) trait Crypto {
     fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail>;
     /// The 16 random bytes of a fresh handshake key.
     fn key_bytes(&self) -> Result<[u8; 16], Fail>;
+    /// Fill `buf` with random bytes (a client frame's masks, RFC 6455 section 5.3).
+    fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail>;
 }
 
 impl Crypto for Host {
@@ -418,6 +409,9 @@ impl Crypto for Host {
     }
     fn key_bytes(&self) -> Result<[u8; 16], Fail> {
         Ok(self.random::<16>()?)
+    }
+    fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail> {
+        Ok(self.random_into(buf)?)
     }
 }
 
@@ -435,6 +429,7 @@ impl Session {
             queued: 0,
             paused: false,
             more: false,
+            masks: Masks::default(),
         }
     }
 
@@ -469,6 +464,28 @@ impl Session {
             session.ingest(h, leftover)?;
         }
         Ok(session)
+    }
+
+    /// Top the dialled end's mask stock up from the host when it runs low: every call that can write a frame
+    /// holds the host, so the machine never reaches for a generator of its own. An accepted end sends unmasked
+    /// frames and draws nothing. The test seed (`test-seeded`) stocks the all-zero mask instead, so a scripted
+    /// dial writes the same bytes every run.
+    fn stock(&mut self, h: &impl Crypto) -> Result<(), Fail> {
+        if self.end != End::Dialled {
+            return Ok(());
+        }
+        let mut stock = self.masks.lock();
+        if stock.len() >= MASK_LOW {
+            return Ok(());
+        }
+        let mut fresh = vec![0_u8; MASK_STOCK - stock.len()];
+        #[cfg(not(feature = "test-seeded"))]
+        h.mask_bytes(&mut fresh)?;
+        #[cfg(feature = "test-seeded")]
+        let _ = h;
+        stock.extend(fresh.iter());
+        wipe(&mut fresh);
+        Ok(())
     }
 
     /// The session of a dialled conn: nothing goes out until `emit(E_HEAD)`.
@@ -516,10 +533,6 @@ impl Session {
         if pipe.outbound.is_empty() {
             return;
         }
-        #[cfg(feature = "test-seeded")]
-        if pipe.seeded {
-            seeded::unmask(&mut pipe.outbound);
-        }
         let mut wire = std::mem::take(&mut pipe.outbound);
         for chunk in wire.chunks(PIECE) {
             self.queued += chunk.len();
@@ -530,6 +543,7 @@ impl Session {
 
     /// Bytes read from the conn (empty = the carrier's end).
     pub(crate) fn ingest(&mut self, h: &impl Crypto, bytes: &[u8]) -> Result<(), Fail> {
+        self.stock(h)?;
         match &mut self.state {
             State::Open(open) => {
                 let pipe = open.ws.get_mut();
@@ -714,9 +728,8 @@ impl Session {
                 records: head_records(&answer)?,
             });
             let pipe = Pipe::scanning(TextScan::default());
-            #[cfg(feature = "test-seeded")]
-            let pipe = pipe.seeded();
-            let ws = WebSocket::from_raw_socket(pipe, Role::Client, Some(config_for(self.max)));
+            let mut ws = WebSocket::from_raw_socket(pipe, Role::Client, Some(config_for(self.max)));
+            ws.set_mask_source(self.masks.clone());
             self.state = State::Open(Open {
                 ws: Box::new(ws),
                 message: Vec::new(),
@@ -886,6 +899,7 @@ impl Session {
         arg: u32,
         bytes: &[u8],
     ) -> Result<(), Fail> {
+        self.stock(h)?;
         match piece {
             E_HEAD => self.open_request(h, bytes),
             E_BODY => self.body(arg, bytes),
@@ -1037,8 +1051,10 @@ impl Session {
     }
 
     /// The WAKE_AT time passed: read what the machine still holds, write what was queued.
-    pub(crate) fn timer(&mut self) {
+    pub(crate) fn timer(&mut self, h: &impl Crypto) -> Result<(), Fail> {
+        self.stock(h)?;
         self.pump();
+        Ok(())
     }
 
     /// Write as many queued items as the answer takes. What does not fit stays queued, with the wake that writes

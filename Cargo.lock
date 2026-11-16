@@ -1813,11 +1813,10 @@ dependencies = [
 [[package]]
 name = "tungstenite"
 version = "0.29.0"
-source = "git+https://github.com/MattJackson/tungstenite-rs?rev=893a21f1f98011a2665840231330c473836c9a0a#893a21f1f98011a2665840231330c473836c9a0a"
+source = "git+https://github.com/MattJackson/tungstenite-rs?rev=58324e9c4dfa46fa69ea900ee6471fb2e8e3b3dc#58324e9c4dfa46fa69ea900ee6471fb2e8e3b3dc"
 dependencies = [
  "bytes",
  "log",
- "rand",
  "thiserror",
 ]
 

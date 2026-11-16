@@ -21,7 +21,7 @@ crate-type = ["rlib"]
 # published conformance suite's scripted dial reads the same bytes every run. The plugin crate's
 # dev-dependency enables it, and cargo unifies it onto every test build of the workspace; no shipped build has
 # it (RFC 6455 section 5.3). It touches only a DIALLED session: the fixed key goes into the request
-# `Session::open_request` writes, and the zero mask is applied only to the pipe a dialled session's 101 opens.
+# `Session::open_request` writes, and the zero mask is the one the dialled session's mask stock holds (every frame's mask otherwise comes from `Host::random_into` through the tungstenite fork's `MaskSource`).
 # An accepted conn's bytes are the same with it on or off. It is listed in `[workspace.metadata.busbar]
 # test-only-features` (the workspace Cargo.toml), so the suite library core admits never has it.
 test-seeded = []
