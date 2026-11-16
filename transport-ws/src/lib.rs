@@ -135,7 +135,7 @@ impl Transport for Ws {
 
     /// The WAKE_AT time passed: write what an earlier answer could not hold.
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
-        s.timer();
+        s.timer(h)?;
         s.flush(h.mono_ns(), out)
     }
 

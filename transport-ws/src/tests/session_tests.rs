@@ -27,6 +27,13 @@ impl Crypto for Example {
     fn key_bytes(&self) -> Result<[u8; 16], Fail> {
         Ok(STANDARD.decode(KEY).unwrap().try_into().unwrap())
     }
+    /// A counting pattern, so a test can read which host bytes a frame carries.
+    fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail> {
+        for (at, byte) in buf.iter_mut().enumerate() {
+            *byte = 0xa0 + (at % 16) as u8;
+        }
+        Ok(())
+    }
 }
 
 /// A masked client frame.
@@ -427,4 +434,95 @@ fn a_dial_the_carrier_ends_before_the_answer_fails() {
     s.take();
     s.ingest(&Example, b"HTTP/1.1 101 ").unwrap();
     assert!(s.ingest(&Example, b"").is_err());
+}
+
+/// The host's crypto with a mask draw that fails or must never happen.
+struct HostMasks(Option<Fail>);
+
+impl Crypto for HostMasks {
+    fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail> {
+        Example.sha1(data)
+    }
+    fn key_bytes(&self) -> Result<[u8; 16], Fail> {
+        Example.key_bytes()
+    }
+    fn mask_bytes(&self, _: &mut [u8]) -> Result<(), Fail> {
+        match &self.0 {
+            Some(fail) => Err(fail.clone()),
+            None => panic!("a mask was drawn"),
+        }
+    }
+}
+
+/// The mask key and the unmasked payload of a client frame (short, so a 7-bit length).
+fn read_masked(wire: &[u8]) -> ([u8; 4], Vec<u8>) {
+    assert_ne!(wire[1] & 0x80, 0, "a client frame is masked");
+    let len = usize::from(wire[1] & 0x7f);
+    let key: [u8; 4] = wire[2..6].try_into().unwrap();
+    let payload = wire[6..6 + len]
+        .iter()
+        .enumerate()
+        .map(|(k, b)| b ^ key[k % 4])
+        .collect();
+    (key, payload)
+}
+
+#[test]
+fn a_dialled_frames_masks_are_the_hosts_bytes_one_fresh_mask_per_frame() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.take();
+    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"one")
+        .unwrap();
+    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"two")
+        .unwrap();
+    s.ingest(&Example, &answer_101()).unwrap();
+    let writes: Vec<Vec<u8>> = s
+        .take()
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Write(w) => Some(w),
+            _ => None,
+        })
+        .collect();
+    let wire: Vec<u8> = writes.concat();
+    let (first, payload) = read_masked(&wire);
+    assert_eq!(payload, b"one");
+    let (second, payload) = read_masked(&wire[6 + 3..]);
+    assert_eq!(payload, b"two");
+    #[cfg(not(feature = "test-seeded"))]
+    {
+        // The stock is the host's pattern, taken four bytes a frame in order.
+        assert_eq!(first, [0xa0, 0xa1, 0xa2, 0xa3]);
+        assert_eq!(second, [0xa4, 0xa5, 0xa6, 0xa7]);
+    }
+    #[cfg(feature = "test-seeded")]
+    {
+        // The test seed: the all-zero mask, so a scripted dial writes the same bytes every run.
+        assert_eq!((first, second), ([0; 4], [0; 4]));
+    }
+}
+
+#[cfg(not(feature = "test-seeded"))]
+#[test]
+fn a_host_that_cannot_draw_masks_fails_the_dial_never_a_predictable_mask() {
+    let mut s = Session::dialled(0);
+    let broken = HostMasks(Some(Fail::failed_because(
+        failed::F_UNAVAILABLE,
+        "no entropy",
+    )));
+    let fail = s.emit(&broken, 0, E_HEAD, 0, &dial_head()).unwrap_err();
+    assert_eq!(fail.code(), failed::F_UNAVAILABLE);
+    assert!(s.take().is_empty(), "no request goes out");
+}
+
+#[test]
+fn an_accepted_end_draws_no_masks() {
+    // `HostMasks(None)` panics if asked for a byte; an accepted end sends unmasked frames.
+    let mut s = Session::accept(&HostMasks(None), &head(&good(), &[]), b"", 0).unwrap();
+    s.take();
+    s.ingest(&HostMasks(None), &frame(true, 9, b"p")).unwrap();
+    s.emit(&HostMasks(None), STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"out")
+        .unwrap();
+    s.timer(&HostMasks(None)).unwrap();
 }
