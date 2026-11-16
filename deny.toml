@@ -54,7 +54,7 @@ deny = [
     # THE ONE LOAD CHOKEPOINT (LINT-RULES LR-123, ABI-DECISION §3.1; mirrors busbar deny.toml): a
     # dynamic library is loaded only by busbar-plugin-loader's stage, so libloading enters a plugin's
     # graph only through the loader, and no other dlopen crate at all. Plugins never dlopen.
-    { crate = "libloading", wrappers = ["busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -236,6 +236,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = ["https://github.com/GetBusbar/busbar",
+    "https://github.com/GetBusbar/busbar",
     # MattJackson/tungstenite-rs@893a21f1f9: Existing core-approved tungstenite patch, matching core Cargo.lock and the WS workspace patch at the same full revision.
     "https://github.com/MattJackson/tungstenite-rs",
     # MattJackson/serde-saphyr@61b12ca454 and MattJackson/granit-parser@8c5ec50275: busbar's root [patch.crates-io] at a425d51fae builds busbar_contract::yaml against these forks
@@ -246,4 +247,8 @@ allow-git = ["https://github.com/GetBusbar/busbar",
     "https://github.com/MattJackson/jobserver-rs",
     "https://github.com/MattJackson/dunce",
     "https://github.com/MattJackson/fs_extra",
+    # busbar's root [patch.crates-io] at the pin: h2, sonic-rs and olpc-cjson, aligned (plugin-checks check 3).
+    "https://github.com/MattJackson/h2",
+    "https://github.com/MattJackson/sonic-rs",
+    "https://github.com/MattJackson/olpc-cjson",
 ]
