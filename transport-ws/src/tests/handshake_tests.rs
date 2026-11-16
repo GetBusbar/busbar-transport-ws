@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The opening handshake, both ends, over plain bytes: RFC 6455 section 1.3's own example key and accept.
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+
+use super::*;
+
+/// RFC 6455 section 1.3's example key, and the accept it derives.
+pub(crate) const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+pub(crate) const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+/// An accepted upgrade's head records: the request (`lines` after the method, path and host), H_STATUS(101), and
+/// the plane's `respond` lines.
+pub(crate) fn head(lines: &[(&str, &str)], respond: &[(&str, &str)]) -> Vec<u8> {
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/echo").unwrap();
+    r.put_text(tag::H_AUTHORITY, "svc.test").unwrap();
+    for (name, value) in lines {
+        r.put_pair(tag::PAIR, name, value.as_bytes()).unwrap();
+    }
+    r.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    for (name, value) in respond {
+        r.put_pair(tag::PAIR, name, value.as_bytes()).unwrap();
+    }
+    r.as_bytes().to_vec()
+}
+
+/// The request lines of a good upgrade.
+pub(crate) fn good() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("host", "svc.test"),
+        ("upgrade", "websocket"),
+        ("connection", "keep-alive, Upgrade"),
+        ("sec-websocket-key", KEY),
+        ("sec-websocket-version", "13"),
+    ]
+}
+
+fn without(name: &str) -> Vec<(&'static str, &'static str)> {
+    good().into_iter().filter(|(n, _)| *n != name).collect()
+}
+
+#[test]
+fn a_good_upgrade_is_read_with_its_key_and_the_planes_lines() {
+    let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
+    let upgrade = read_upgrade(&bytes).expect("a good upgrade");
+    assert_eq!(upgrade.key, KEY.as_bytes());
+    assert_eq!(upgrade.respond, [("sec-websocket-protocol", &b"chat"[..])]);
+}
+
+#[test]
+fn the_plane_cannot_make_the_101_state_the_handshakes_own_lines() {
+    let bytes = head(
+        &good(),
+        &[
+            ("connection", "close"),
+            ("sec-websocket-accept", "x"),
+            ("content-length", "5"),
+            ("x-room", "7"),
+        ],
+    );
+    let upgrade = read_upgrade(&bytes).expect("a good upgrade");
+    assert_eq!(upgrade.respond, [("x-room", &b"7"[..])]);
+}
+
+#[test]
+fn a_missing_or_wrong_version_is_the_version_refusal() {
+    assert_eq!(
+        read_upgrade(&head(&without("sec-websocket-version"), &[])).unwrap_err(),
+        Refuse::Version
+    );
+    let mut lines = without("sec-websocket-version");
+    lines.push(("sec-websocket-version", "8"));
+    assert_eq!(
+        read_upgrade(&head(&lines, &[])).unwrap_err(),
+        Refuse::Version
+    );
+}
+
+#[test]
+fn a_malformed_missing_or_repeated_key_is_refused() {
+    for key in [
+        "short",
+        "dGhlIHNhbXBsZSBub25jZQ=",
+        "dGhlIHNhbXBsZSBub25jZQ!=",
+    ] {
+        let mut lines = without("sec-websocket-key");
+        lines.push(("sec-websocket-key", key));
+        assert!(matches!(
+            read_upgrade(&head(&lines, &[])),
+            Err(Refuse::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        read_upgrade(&head(&without("sec-websocket-key"), &[])),
+        Err(Refuse::Invalid(_))
+    ));
+    let mut twice = good();
+    twice.push(("sec-websocket-key", KEY));
+    assert!(matches!(
+        read_upgrade(&head(&twice, &[])),
+        Err(Refuse::Invalid(_))
+    ));
+}
+
+#[test]
+fn an_opening_that_is_not_a_websocket_upgrade_is_refused() {
+    assert!(matches!(
+        read_upgrade(&head(&without("upgrade"), &[])),
+        Err(Refuse::Invalid(_))
+    ));
+    assert!(matches!(
+        read_upgrade(&head(&without("connection"), &[])),
+        Err(Refuse::Invalid(_))
+    ));
+    let mut lines = without("upgrade");
+    lines.push(("upgrade", "h2c"));
+    assert!(matches!(
+        read_upgrade(&head(&lines, &[])),
+        Err(Refuse::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_committed_status_other_than_101_is_refused() {
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_AUTHORITY, "svc.test").unwrap();
+    r.put_pod(tag::H_STATUS, &U32Rec { value: 200, _r: 0 })
+        .unwrap();
+    assert!(matches!(
+        read_upgrade(r.as_bytes()),
+        Err(Refuse::Invalid(_))
+    ));
+}
+
+#[test]
+fn the_accept_is_the_base64_sha1_of_the_key_and_the_guid() {
+    // The digest of `KEY` + GUID is RFC 6455's example answer; the transport only encodes what the host computed.
+    let digest = STANDARD.decode(ACCEPT).unwrap();
+    assert_eq!(accept_value(&digest), ACCEPT);
+    assert_eq!(&accept_input(KEY.as_bytes())[..24], KEY.as_bytes());
+    assert!(accept_input(KEY.as_bytes()).ends_with(b"5AB0DC85B11"));
+}
+
+#[test]
+fn the_101_states_its_own_lines_then_the_planes() {
+    let wire = response(ACCEPT, &[("sec-websocket-protocol", b"chat")]);
+    assert_eq!(
+        wire,
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: chat\r\n\r\n"
+        )
+        .into_bytes()
+    );
+}
+
+/// A dialled head: path, authority, then `pairs`.
+fn dial_head(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/v1/realtime?model=x").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    for (name, value) in pairs {
+        r.put_pair(tag::PAIR, name, value.as_bytes()).unwrap();
+    }
+    r.as_bytes().to_vec()
+}
+
+#[test]
+fn a_dialled_request_adds_exactly_the_four_handshake_lines() {
+    let (wire, offered) = request(
+        &dial_head(&[
+            ("authorization", "Bearer t"),
+            ("sec-websocket-protocol", "realtime, other"),
+        ]),
+        KEY,
+    )
+    .expect("a request");
+    assert_eq!(offered, ["realtime", "other"]);
+    assert_eq!(
+        String::from_utf8(wire).unwrap(),
+        format!(
+            "GET /v1/realtime?model=x HTTP/1.1\r\nhost: api.test\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: {KEY}\r\nauthorization: Bearer t\r\nsec-websocket-protocol: realtime, other\r\n\r\n"
+        )
+    );
+}
+
+#[test]
+fn a_handshake_line_in_the_head_is_not_written_twice() {
+    let (wire, _) = request(
+        &dial_head(&[
+            ("sec-websocket-key", "forged"),
+            ("Upgrade", "x"),
+            ("x-a", "1"),
+        ]),
+        KEY,
+    )
+    .expect("a request");
+    let text = String::from_utf8(wire).unwrap();
+    assert_eq!(text.matches("sec-websocket-key").count(), 1);
+    assert!(!text.contains("forged") && !text.contains("upgrade: x"));
+    assert!(text.contains("x-a: 1\r\n"));
+}
+
+#[test]
+fn a_dialled_head_with_a_line_break_is_refused() {
+    let bad = dial_head(&[("x-a", "1\r\nx-b: 2")]);
+    assert!(request(&bad, KEY).is_err());
+}
+
+#[test]
+fn an_answer_is_read_once_its_head_is_whole() {
+    let wire = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x00";
+    assert!(read_answer(&wire[..30]).unwrap().is_none());
+    let answer = read_answer(wire).unwrap().expect("whole");
+    assert_eq!(
+        (answer.status, answer.reason.as_str()),
+        (101, "Switching Protocols")
+    );
+    assert_eq!(&wire[answer.head_len..], b"\x81\x00");
+    check_switch(&answer, ACCEPT, &[]).expect("a good 101");
+    assert!(check_switch(&answer, "other", &[]).is_err());
+}
+
+#[test]
+fn a_101_that_names_an_extension_nobody_offered_is_refused() {
+    let wire = format!(
+        "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n"
+    );
+    let answer = read_answer(wire.as_bytes()).unwrap().unwrap();
+    assert!(check_switch(&answer, ACCEPT, &[]).is_err());
+}
+
+#[test]
+fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_have_been_offered() {
+    assert!(request(
+        &dial_head(&[("sec-websocket-extensions", "permessage-deflate")]),
+        KEY
+    )
+    .is_err());
+    let wire = format!(
+        "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: realtime\r\n\r\n"
+    );
+    let answer = read_answer(wire.as_bytes()).unwrap().unwrap();
+    assert!(check_switch(&answer, ACCEPT, &["realtime".to_owned()]).is_ok());
+    assert!(check_switch(&answer, ACCEPT, &["other".to_owned()]).is_err());
+    assert!(check_switch(&answer, ACCEPT, &[]).is_err());
+}
+
+#[test]
+fn a_malformed_answer_head_is_an_error_not_a_wait() {
+    assert!(read_answer(b"SMTP/1.1 220 hi\r\n\r\n").is_err());
+    assert!(read_answer(b"HTTP/1.1 20 x\r\n\r\n").is_err());
+    assert!(read_answer(b"HTTP/1.1 200 x\r\nno colon\r\n\r\n").is_err());
+    assert!(read_answer(&vec![b'a'; HEAD_MAX + 1]).is_err());
+}
+
+#[test]
+fn an_answers_body_framing_is_its_declared_length_or_one_chunked_coding() {
+    let a = read_answer(b"HTTP/1.1 403 x\r\ncontent-length: 5, 5\r\n\r\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(content_length(&a), Ok(Some(5)));
+    let a = read_answer(b"HTTP/1.1 403 x\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(content_length(&a), Err(()));
+    let a = read_answer(b"HTTP/1.1 403 x\r\ntransfer-encoding: chunked\r\n\r\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunked(&a), Ok(true));
+    let a = read_answer(b"HTTP/1.1 403 x\r\ntransfer-encoding: gzip, chunked\r\n\r\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunked(&a), Err(()));
+}
+
+#[test]
+fn a_chunked_body_is_decoded_across_feeds() {
+    let mut decoder = Dechunk::default();
+    let mut inbound: VecDeque<u8> = b"5\r\nhel".iter().copied().collect();
+    let mut body = Vec::new();
+    assert_eq!(decoder.feed(&mut inbound, &mut body), None);
+    inbound.extend(b"lo\r\n0\r\nx: y\r\n\r\n");
+    assert_eq!(decoder.feed(&mut inbound, &mut body), Some(true));
+    assert_eq!(body, b"hello");
+}
+
+#[test]
+fn a_malformed_chunk_size_ends_the_body_unwhole() {
+    let mut decoder = Dechunk::default();
+    let mut inbound: VecDeque<u8> = b"zz\r\n".iter().copied().collect();
+    assert_eq!(decoder.feed(&mut inbound, &mut Vec::new()), Some(false));
+}
