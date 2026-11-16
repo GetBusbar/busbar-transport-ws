@@ -450,10 +450,7 @@ impl Session {
         let digest = h.sha1(&handshake::accept_input(upgrade.key))?;
         let accept = handshake::accept_value(&digest);
         let wire = handshake::response(&accept, &upgrade.respond);
-        let pipe = Pipe::scanning(TextScan {
-            masked: true,
-            ..TextScan::default()
-        });
+        let pipe = Pipe::scanning(TextScan::masked());
         let ws = WebSocket::from_raw_socket(pipe, Role::Server, Some(config_for(max)));
         let mut session = Session::new(
             End::Accepted,
