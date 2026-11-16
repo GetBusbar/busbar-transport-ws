@@ -821,6 +821,110 @@ fn every_claim_row_states_the_declaration() {
     }
 }
 
+/// A Statement string: `'static` plugin data of its stated length.
+fn statement_text(s: &AbiStr) -> &'static [u8] {
+    if s.len == 0 {
+        return &[];
+    }
+    // SAFETY: the Statement's strings are `'static` plugin data of their stated length.
+    unsafe { std::slice::from_raw_parts(s.ptr, s.len) }
+}
+
+/// The claims the door's Statement publishes: their names, and their rows in the transport tail.
+/// Read here, raw, because the plugin test facade has no safe Statement view yet (moved from the
+/// crate's unit tests; core ask in handoff p-ws).
+fn published_claims() -> (
+    Vec<String>,
+    &'static [busbar_contract::abi::transport::Claim],
+) {
+    use busbar_contract::abi::transport::{Claim, TransportTail};
+    // SAFETY: the actual door owns an immutable static Statement.
+    let st = unsafe { *busbar_transport_ws::door().parts().statement };
+    // SAFETY: the Statement's claim names are `claims_len` `'static` strings.
+    let names: &'static [AbiStr] = unsafe { std::slice::from_raw_parts(st.claims, st.claims_len) };
+    // SAFETY: the Statement's kind tail is this crate's `'static` `TransportTail`, and its claim
+    // rows are `claim_rows_len` `'static` rows.
+    let tail = unsafe { &*st.kind_tail.cast::<TransportTail>() };
+    let rows: &'static [Claim] =
+        unsafe { std::slice::from_raw_parts(tail.claim_rows, tail.claim_rows_len) };
+    let names = names
+        .iter()
+        .map(|n| String::from_utf8_lossy(statement_text(n)).into_owned())
+        .collect();
+    (names, rows)
+}
+
+/// The transport claims both `ws` and `wss`, one row each.
+#[test]
+fn ws_claims_ws_and_wss() {
+    let (names, rows) = published_claims();
+    assert_eq!(names, ["ws", "wss"]);
+    assert_eq!(rows.len(), names.len(), "one row per claim");
+}
+
+/// Every claim row states the transport's declaration (`meta.rs`, `claims.rs`): the ingress
+/// selector forms, no egress forms, the facts it writes, a session that caches its principal, unit
+/// 0 at the upgrade, and no status leg.
+#[test]
+fn every_claim_row_states_the_declaration() {
+    use busbar_contract::abi::transport::UNIT0_UPGRADE;
+    use busbar_contract::grammar::SelectorForm;
+    use busbar_contract::transport::registry::facts as tfacts;
+    const FORMS: &[SelectorForm] = &[
+        SelectorForm::ExactPath,
+        SelectorForm::PrefixOneLevel,
+        SelectorForm::PathPattern,
+        SelectorForm::PathSuffix,
+        SelectorForm::PathContains,
+        SelectorForm::HeaderExact,
+        SelectorForm::HeaderPresent,
+        SelectorForm::HeaderPrefix,
+        SelectorForm::Sni,
+        SelectorForm::Alpn,
+        SelectorForm::Port,
+    ];
+    const N: usize = FORMS.len();
+    let forms: [u8; N] = busbar_contract::abi::sdk::transport::form_codes(FORMS);
+    let facts: Vec<&[u8]> = [tfacts::PATH, tfacts::PEER]
+        .iter()
+        .map(|f| f.as_bytes())
+        .collect();
+    let (_, rows) = published_claims();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(statement_text(&row.selector_forms), forms, "selector forms");
+        assert!(
+            statement_text(&row.egress_selector_forms).is_empty(),
+            "no egress forms"
+        );
+        let stated: Vec<&[u8]> = if row.facts_len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `facts_len` `'static` strings at `facts`.
+            unsafe { std::slice::from_raw_parts(row.facts, row.facts_len) }
+                .iter()
+                .map(statement_text)
+                .collect()
+        };
+        assert_eq!(stated, facts, "transport facts");
+        assert_eq!(
+            row.session,
+            u8::from(busbar_transport_ws::linked::SESSION),
+            "session"
+        );
+        assert_eq!(row.session_bound, 1, "the session caches its principal");
+        assert_eq!(
+            row.unit0_trigger, UNIT0_UPGRADE,
+            "unit 0 opens at the upgrade"
+        );
+        assert_eq!(row.status_at, 0, "no status leg");
+        assert!(
+            statement_text(&row.status_namespace).is_empty(),
+            "no status numbering"
+        );
+    }
+}
+
 /// A refused upgrade's `Retry-After` reaches the host through the ABI.
 #[test]
 fn a_refused_upgrade_s_retry_after_reaches_the_host() {
