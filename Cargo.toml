@@ -5,7 +5,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
-# (crate `busbar-transport-ws-plugin`). Its runtime busbar dependency is busbar-contract; busbar-plugin-loader
+# (crate `busbar-transport-ws-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
 # is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
@@ -58,9 +58,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "9a71f54f074271c65bb99ef0d8cf27aba7240af8" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "9a71f54f074271c65bb99ef0d8cf27aba7240af8" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "9a71f54f074271c65bb99ef0d8cf27aba7240af8" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -126,7 +125,7 @@ tikv-jemalloc-sys = { version = "0.6", default-features = false }
 tikv-jemallocator = "0.6"
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "0.29", default-features = false }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
 tower = "0.5"
 tracing = "0.1.44"

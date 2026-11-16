@@ -7,10 +7,8 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 18446744073709551615,
-      "default": 33554432,
-      "x-busbar-integer-token": "unsigned"
+      "default": 33554432
     }
   },
-  "description": "Instance lifecycle settings only. Empty ABI bytes mean {}. Unknown keys and null are refused. Counts are encoded as unsigned JSON integer tokens; protocol, destination and binding inputs are supplied separately by the host.",
-  "x-busbar-settings-profile": "integer-token-v1"
+  "description": "Instance lifecycle settings only. An empty document means {}. Unknown keys and null are refused. The one setting is the largest message, in bytes, this transport reads or writes; protocol, destination and binding inputs are core's."
 }

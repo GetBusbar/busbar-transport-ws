@@ -9,54 +9,39 @@ description = "First-party signed kind:transport plugin cdylib: the `ws` transpo
 license = "Apache-2.0"
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance test
-# loads (a cdylib-only package builds a trivial test harness and never produces the library).
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what `cargo test` links (a cdylib-only package builds a trivial test harness and never
+# produces the library). The conformance suites admit the release cdylib `BUSBAR_PLUGIN_CDYLIB` names.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; CI's release cdylib step turns it on for the shipped artifact.
+dropped-in = []
+
 [dependencies]
-# THE LOGIC, same repo: its `door::door` is the door this image exports. A busbar build that LINKS
-# the transport names the logic crate, which exports no symbol.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-ws = { path = "../transport-ws" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-base64 = { workspace = true }
-tungstenite = { workspace = true, features = ["handshake"] }
-serde_json = { workspace = true }
+# The SDK conformance suites and the safe test host: the one busbar dev-dependency (IF §15 rule 1b).
+busbar-plugin-test = { workspace = true }
 sha2 = { workspace = true }
-# The plugin test facade (SDK-SAFE-TEST-HOST): the safe host and the stream target. A test crosses
-# core's real dispatcher through it with no unsafe and no sibling edge. Dev-only, never shipped.
-busbar-plugin-test = { workspace = true, features = ["target"] }
-# THE TEST SEED (`test-seeded`): a fixed handshake key and an all-zero mask on a DIALLED end's
-# frames, so the published suite's scripted dial reads the same bytes every run. It is listed in
-# `[workspace.metadata.busbar] test-only-features`, so the suite library core admits is built
-# without it. It touches only the dial path (`WsFramer::dial` and `Pipe::seeded`, set nowhere
-# else), never an accepted connection's bytes: the linked image Autobahn is served carries it and
-# serves the same accept-side wire as the cdylib. Cargo (resolver 2) unifies it onto this
-# workspace's test builds; a shipped build never has it.
+# THE TEST SEED (`test-seeded`): a fixed handshake key and an all-zero mask on a DIALLED end's frames, so the
+# suite's scripted dial reads the same bytes every run. It is listed in `[workspace.metadata.busbar]
+# test-only-features`, so the suite library core admits is built without it. It touches only the dial path
+# (a dialled session's key and the frames of a pipe only that session sets), never an accepted conn's bytes.
+# Cargo (resolver 2) unifies it onto this workspace's test builds; a shipped build never has it.
 busbar-transport-ws = { path = "../transport-ws", features = ["test-seeded"] }
-# STILL NEEDED ONLY by the published Statement transcript (`tests/support/framer_raw.rs`, one test):
-# it crosses lifecycle slots and an unopened and a closed instance, counts crossings and reads the
-# dropped image's door and ops addresses and TransportFacts, which the facade does not serve yet
-# (CORE-ASKS "P-WS 2" items 3-5). Every other suite case runs on the facade. Drop this row when
-# those rows land.
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-# `test_caller_binding` (the caller binding `Host::new` takes) is behind contract `test-seal`, which
-# the facade does not turn on; drop this row once the facade supplies a caller binding.
-busbar-contract = { workspace = true, features = ["test-seal"] }
 
 [lints]
 workspace = true
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_WS_CDYLIB"]
-
-# The Autobahn|Testsuite subject: this repo's own ws door, linked and as its cdylib, served by the
-# facade's stream target. TEST-ONLY (an example, never shipped). `--mutant` is its negative-control leg.
-[[example]]
-name = "ws_target"
-path = "examples/ws_target.rs"
 
 # The strict reference peer: a std-only echo server sharing nothing with the framer. TEST-ONLY.
 [[example]]

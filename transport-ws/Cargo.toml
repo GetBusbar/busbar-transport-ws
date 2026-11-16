@@ -5,68 +5,41 @@ version = "1.6.0"
 publish = false            # a first-party plugin crate; shipped linked into busbar or as a signed tarball
 edition = "2021"
 rust-version.workspace = true
-description = "The WebSocket transport: duplex message frames over an HTTP upgrade."
+description = "The WebSocket transport: duplex message frames over an HTTP upgrade, as a kind:transport plugin on the MIN-3 interface."
 license = "Apache-2.0"
 
 [lib]
 name = "busbar_transport_ws"
 path = "src/lib.rs"
-# rlib: the LINKED door (`door::door`, which a busbar build names as a compiled-in row) and the
-# tests. The dropped-in door is the sibling `busbar-transport-ws-plugin` cdylib, which exports this
-# same door as its one symbol; this crate exports none.
+# rlib: the LINKED plugin, which a busbar build registers as a compiled-in row (`PLUGIN`). The dropped-in
+# image is the sibling `busbar-transport-ws-plugin` cdylib, which exports this same `PLUGIN` as its one
+# symbol; this crate exports none.
 crate-type = ["rlib"]
 
 [features]
-# TEST HARNESS ONLY: a dial's handshake key is fixed and a dialled end's frames carry the all-zero
-# mask, so the published conformance suite's scripted dial reads the same bytes every run. The plugin
-# crate's dev-dependency enables it, and cargo unifies it onto every test build of the workspace;
-# no shipped build has it (RFC 6455 section 5.3). With it on, the seed is a per-framer switch, so the
-# framer's own tests still run the shipped key and mask path (`WsFramer::unseeded`).
-# ACCEPT-SIDE STATEMENT (SDK-SAFE-TEST-HOST 10.4 item 5): this feature changes NO byte of an accepted
-# connection. Both effects hang off a framer's DIAL: the fixed handshake key is written into the upgrade
-# request `WsFramer::dial` builds, and the all-zero mask is applied by `drain` only to a pipe whose `seeded`
-# flag `dial` alone sets (every other `Pipe` is `Default`: unseeded). A server sends neither a handshake key
-# nor a masked frame, so the linked image Autobahn is served (which carries this feature, being built in the
-# `--all-features --tests` graph) writes the same accept-side wire as the cdylib built without it. Both images
-# are therefore served to Autobahn. The feature is listed in `[workspace.metadata.busbar] test-only-features`
-# (the workspace Cargo.toml), so the suite library core admits never has it.
+# TEST HARNESS ONLY: a dial's handshake key is fixed and a dialled end's frames carry the all-zero mask, so the
+# published conformance suite's scripted dial reads the same bytes every run. The plugin crate's
+# dev-dependency enables it, and cargo unifies it onto every test build of the workspace; no shipped build has
+# it (RFC 6455 section 5.3). It touches only a DIALLED session: the fixed key goes into the request
+# `Session::open_request` writes, and the zero mask is applied only to the pipe a dialled session's 101 opens.
+# An accepted conn's bytes are the same with it on or off. It is listed in `[workspace.metadata.busbar]
+# test-only-features` (the workspace Cargo.toml), so the suite library core admits never has it.
 test-seeded = []
 
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi and nothing else; third-party crates come
+# from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. A transport opens no
+# socket, dials nothing and does no TLS (core's), and states no endpoint. JSON is sonic-rs. The SHA-1 of the
+# handshake and its random key come from the host (`Host::digest`, `Host::random`), never a crate here.
 [dependencies]
-# The ONE busbar crate a plugin names. Pinned by git rev to the busbar commit in `.busbar-ref`; a
-# busbar build that links this crate `[patch]`es the busbar git source to its own tree, so ONE copy
-# of the contract links.
-busbar-contract = { workspace = true }
-# The protocol machine the framer drives over its in-memory pipe (`tungstenite`, sync; no runtime),
-# with its handshake machines.
-tungstenite = { workspace = true, features = ["handshake"] }
-# The dialled upgrade request may carry an auth's credential lines: wiped once sent.
-zeroize = { workspace = true }
-# The HTTP-date a refused upgrade's Retry-After states, read by the protocol library.
-httpdate = { workspace = true }
-# The request path's hash maps and sets: the fleet's shared foldhash aliases, not SipHash.
-foldhash = { workspace = true }
+busbar-plugin-abi = { workspace = true }
+# The protocol machine the session drives over its in-memory pipe (`tungstenite`, sync; no runtime). The
+# handshake is this crate's own (`handshake.rs`), so the library's handshake machines are not built.
+tungstenite = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+sonic-rs = { workspace = true }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-jsonschema = { workspace = true }
-serde_json = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-# The plugin test facade (SDK-SAFE-TEST-HOST): the unit tests enter the door through its host (core's
-# real admission and dispatcher) and watch allocations with its one test allocator, with no unsafe.
-busbar-plugin-test = { workspace = true }
-# The `log` level, turned off while a door slot body's allocations are counted (the image's log
-# capture is the SDK's cost, not the framer's: door_host_tests).
-log = { workspace = true }
-
-[package.metadata.busbar.test-contexts]
-listener_session = [{ path = "tests/root/listener_session.rs" }]
-boot_session_locate = [{ path = "tests/root/boot_locate.rs" }]
-
-# The hot-path bench (no criterion: it reports allocations and thread CPU per op itself, which a
-# loaded machine reproduces where wall time does not). `cargo bench -p busbar-transport-ws`.
-[[bench]]
-name = "hot_paths"
-harness = false
