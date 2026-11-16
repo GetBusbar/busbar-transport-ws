@@ -163,7 +163,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-tungstenite = { git = "https://github.com/MattJackson/tungstenite-rs", rev = "58324e9c4dfa46fa69ea900ee6471fb2e8e3b3dc" }
+tungstenite = { git = "https://github.com/MattJackson/tungstenite-rs", rev = "357a1896b7bb87f4c446262d0cb48272de8c0c46" }
 # busbar's root [patch.crates-io] at the pin: serde-saphyr and granit-parser carry the opt-in
 # serde_yaml-compatibility options busbar_contract::yaml sets; busbar-contract builds only against them.
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
