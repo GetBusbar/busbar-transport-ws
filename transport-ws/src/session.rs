@@ -150,6 +150,28 @@ pub(crate) struct Pipe {
     seeded: bool,
 }
 
+impl Pipe {
+    /// An empty pipe whose open session's text is judged by `scan` (a dialled end is seeded under `test-seeded`).
+    /// Built whole, never by struct update: `Pipe` wipes on drop, so its fields cannot be moved out of a default.
+    fn scanning(scan: TextScan) -> Pipe {
+        Pipe {
+            inbound: VecDeque::new(),
+            ended: false,
+            outbound: Vec::new(),
+            scan: Some(scan),
+            #[cfg(feature = "test-seeded")]
+            seeded: false,
+        }
+    }
+
+    /// This dialled end runs under the test harness's seed.
+    #[cfg(feature = "test-seeded")]
+    fn seeded(mut self) -> Pipe {
+        self.seeded = true;
+        self
+    }
+}
+
 impl Read for Pipe {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.inbound.is_empty() {
@@ -428,13 +450,10 @@ impl Session {
         let digest = h.sha1(&handshake::accept_input(upgrade.key))?;
         let accept = handshake::accept_value(&digest);
         let wire = handshake::response(&accept, &upgrade.respond);
-        let pipe = Pipe {
-            scan: Some(TextScan {
-                masked: true,
-                ..TextScan::default()
-            }),
-            ..Pipe::default()
-        };
+        let pipe = Pipe::scanning(TextScan {
+            masked: true,
+            ..TextScan::default()
+        });
         let ws = WebSocket::from_raw_socket(pipe, Role::Server, Some(config_for(max)));
         let mut session = Session::new(
             End::Accepted,
@@ -697,12 +716,9 @@ impl Session {
                 end: false,
                 records: head_records(&answer)?,
             });
-            let pipe = Pipe {
-                scan: Some(TextScan::default()),
-                #[cfg(feature = "test-seeded")]
-                seeded: true,
-                ..Pipe::default()
-            };
+            let pipe = Pipe::scanning(TextScan::default());
+            #[cfg(feature = "test-seeded")]
+            let pipe = pipe.seeded();
             let ws = WebSocket::from_raw_socket(pipe, Role::Client, Some(config_for(self.max)));
             self.state = State::Open(Open {
                 ws: Box::new(ws),
