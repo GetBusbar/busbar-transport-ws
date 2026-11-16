@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! A WebSocket conn end to end, without a host: a fixed `Crypto` answers the SHA-1 and the key (RFC 6455
+//! section 1.3's example), and every call's answer is read as the queue of items it owes core.
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use busbar_plugin_abi::records::{tag, Reply, Writer};
+use busbar_plugin_abi::transport::E_REFUSE_HEAD_SENT;
+
+use super::*;
+use crate::handshake::tests::{good, head, ACCEPT, KEY};
+
+/// The host's crypto as RFC 6455's example uses it: the one key, the one digest.
+struct Example;
+
+impl Crypto for Example {
+    fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail> {
+        assert_eq!(
+            data,
+            handshake::accept_input(KEY.as_bytes()),
+            "only the example key is hashed"
+        );
+        Ok(STANDARD.decode(ACCEPT).unwrap())
+    }
+    fn key_bytes(&self) -> Result<[u8; 16], Fail> {
+        Ok(STANDARD.decode(KEY).unwrap().try_into().unwrap())
+    }
+}
+
+/// A masked client frame.
+fn frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    let mut f = vec![(u8::from(fin) << 7) | opcode];
+    match payload.len() {
+        n if n < 126 => f.push(0x80 | n as u8),
+        n if n <= 0xffff => {
+            f.push(0x80 | 126);
+            f.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            f.push(0x80 | 127);
+            f.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    f.extend_from_slice(&mask);
+    f.extend(payload.iter().enumerate().map(|(k, b)| b ^ mask[k % 4]));
+    f
+}
+
+/// An unmasked server frame, as the far end of a dial writes it.
+fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x80 | opcode, payload.len() as u8];
+    f.extend_from_slice(payload);
+    f
+}
+
+fn accepted(max: usize) -> Session {
+    let mut s = Session::accept(&Example, &head(&good(), &[]), b"", max).expect("accepts");
+    let first = s.take();
+    assert!(matches!(first.as_slice(), [Item::Write(w)] if w.starts_with(b"HTTP/1.1 101 ")));
+    s
+}
+
+/// The close code in a server close frame the queue holds as its one Write.
+fn close_code(items: &[Item]) -> Option<u16> {
+    items.iter().find_map(|item| match item {
+        Item::Write(w) if w.len() >= 4 && w[0] & 0x0f == 0x8 => {
+            Some(u16::from_be_bytes([w[2], w[3]]))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn an_upgrade_is_answered_with_the_101_and_the_planes_lines() {
+    let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
+    let mut s = Session::accept(&Example, &bytes, b"", 0).unwrap();
+    let items = s.take();
+    let [Item::Write(wire)] = items.as_slice() else {
+        panic!("one write: {items:?}")
+    };
+    let text = String::from_utf8(wire.clone()).unwrap();
+    assert!(text.contains(&format!("sec-websocket-accept: {ACCEPT}\r\n")));
+    assert!(text.contains("sec-websocket-protocol: chat\r\n") && text.ends_with("\r\n\r\n"));
+}
+
+#[test]
+fn a_bad_upgrade_is_refused_before_any_write() {
+    let mut lines = good();
+    lines.retain(|(n, _)| *n != "sec-websocket-version");
+    let fail = Session::accept(&Example, &head(&lines, &[]), b"", 0).unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID);
+}
+
+#[test]
+fn bytes_that_rode_in_with_the_head_are_the_first_message() {
+    let mut s = Session::accept(&Example, &head(&good(), &[]), &frame(true, 1, b"hi"), 0).unwrap();
+    let items = s.take();
+    assert!(matches!(&items[0], Item::Write(_)));
+    assert_eq!(
+        items[1],
+        Item::Body {
+            flags: MSG_TEXT | MSG_FIN,
+            bytes: b"hi".to_vec()
+        }
+    );
+}
+
+#[test]
+fn text_and_binary_messages_keep_their_kind() {
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(true, 1, b"hello")).unwrap();
+    s.ingest(&Example, &frame(true, 2, &[0, 1, 2])).unwrap();
+    assert_eq!(
+        s.take(),
+        [
+            Item::Body {
+                flags: MSG_TEXT | MSG_FIN,
+                bytes: b"hello".to_vec()
+            },
+            Item::Body {
+                flags: MSG_BINARY | MSG_FIN,
+                bytes: vec![0, 1, 2]
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_fragmented_message_arrives_whole_and_a_ping_between_is_answered() {
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(false, 1, b"ab")).unwrap();
+    s.ingest(&Example, &frame(true, 9, b"?")).unwrap();
+    s.ingest(&Example, &frame(true, 0, b"cd")).unwrap();
+    let items = s.take();
+    assert_eq!(items[0], Item::Write(server_frame(10, b"?")), "the pong");
+    assert_eq!(
+        items[1],
+        Item::Body {
+            flags: MSG_TEXT | MSG_FIN,
+            bytes: b"abcd".to_vec()
+        }
+    );
+}
+
+#[test]
+fn a_message_over_the_ceiling_ends_the_stream_failed_with_1009() {
+    let mut s = accepted(8);
+    s.ingest(&Example, &frame(true, 2, &[7; 9])).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1009));
+    assert!(items.contains(&Item::Reset(1009)));
+    assert_eq!(items.last(), Some(&Item::Close { abort: false }));
+}
+
+#[test]
+fn text_that_turns_invalid_fails_at_the_bad_byte_with_1007() {
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(false, 1, b"ok\xff")).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1007));
+    assert!(items.contains(&Item::Reset(1007)));
+    assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
+}
+
+#[test]
+fn a_code_point_split_across_fragments_is_accepted() {
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(false, 1, b"\xe2\x82")).unwrap();
+    s.ingest(&Example, &frame(true, 0, b"\xac")).unwrap();
+    assert_eq!(
+        s.take(),
+        [Item::Body {
+            flags: MSG_TEXT | MSG_FIN,
+            bytes: "\u{20ac}".as_bytes().to_vec()
+        }]
+    );
+}
+
+#[test]
+fn the_peers_close_ends_the_stream_cleanly_and_is_echoed() {
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(true, 8, &[0x03, 0xe8])).unwrap();
+    let items = s.take();
+    assert!(close_code(&items).is_some(), "the close is echoed");
+    assert_eq!(
+        &items[items.len() - 2..],
+        [Item::End, Item::Close { abort: false }]
+    );
+}
+
+#[test]
+fn the_carriers_end_with_no_close_handshake_is_an_abnormal_1006() {
+    let mut s = accepted(0);
+    s.ingest(&Example, b"").unwrap();
+    assert_eq!(s.take(), [Item::Reset(1006), Item::Close { abort: true }]);
+}
+
+#[test]
+fn a_protocol_break_fails_with_1002() {
+    let mut s = accepted(0);
+    // An unmasked client frame breaks RFC 6455 section 5.1.
+    s.ingest(&Example, &server_frame(1, b"x")).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1002));
+    assert!(items.contains(&Item::Reset(1002)));
+}
+
+#[test]
+fn a_message_core_sends_goes_out_as_one_frame() {
+    let mut s = accepted(0);
+    s.emit(&Example, STREAM, E_BODY, MSG_TEXT, b"he").unwrap();
+    assert!(s.take().is_empty(), "held until its last fragment");
+    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"llo")
+        .unwrap();
+    assert_eq!(s.take(), [Item::Write(server_frame(1, b"hello"))]);
+    s.emit(&Example, STREAM, E_BODY, MSG_BINARY | MSG_FIN, &[1, 2])
+        .unwrap();
+    assert_eq!(s.take(), [Item::Write(server_frame(2, &[1, 2]))]);
+}
+
+#[test]
+fn a_text_message_that_is_not_utf8_is_refused_not_sent() {
+    let mut s = accepted(0);
+    let fail = s
+        .emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"\xff")
+        .unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID);
+    assert!(s.take().is_empty());
+}
+
+#[test]
+fn a_message_over_the_ceiling_is_not_buffered() {
+    let mut s = accepted(4);
+    let fail = s
+        .emit(&Example, STREAM, E_BODY, MSG_BINARY | MSG_FIN, &[0; 5])
+        .unwrap_err();
+    assert_eq!(fail.code(), failed::F_LIMIT);
+}
+
+#[test]
+fn a_big_inbound_message_is_cut_into_records_with_fin_on_the_last() {
+    let mut s = accepted(0);
+    let big = vec![b'a'; PIECE * 2 + 5];
+    s.ingest(&Example, &frame(true, 2, &big)).unwrap();
+    let items = s.take();
+    let flags: Vec<u32> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Body { flags, .. } => Some(*flags),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(flags, [MSG_BINARY, MSG_BINARY, MSG_BINARY | MSG_FIN]);
+}
+
+#[test]
+fn core_ending_the_conn_writes_the_close_frame_its_reason_maps_to() {
+    for (reason, code) in [
+        (CR_DRAIN, 1012),
+        (CR_NORMAL, 1000),
+        (t::CR_REVOKED, 1008),
+        (t::CR_TIMEOUT, 1013),
+    ] {
+        let mut s = accepted(0);
+        s.emit(&Example, 0, E_CLOSE, reason, b"").unwrap();
+        let items = s.take();
+        assert!(
+            items.iter().all(|i| matches!(i, Item::Write(_))),
+            "WRITE only: {items:?}"
+        );
+        assert_eq!(close_code(&items), Some(code), "reason {reason}");
+    }
+}
+
+#[test]
+fn a_refusal_after_the_101_is_a_close_frame_with_the_status_mapped_and_the_text_cut() {
+    let mut s = accepted(0);
+    s.emit(&Example, STREAM, E_REFUSE, 403, b"no entry")
+        .unwrap();
+    let items = s.take();
+    let [Item::Write(wire)] = items.as_slice() else {
+        panic!("one write: {items:?}")
+    };
+    assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 1008);
+    assert_eq!(&wire[4..], b"no entry");
+
+    let mut s = accepted(0);
+    s.emit(
+        &Example,
+        STREAM,
+        E_REFUSE,
+        503 | E_REFUSE_HEAD_SENT,
+        &vec![b'x'; 400],
+    )
+    .unwrap();
+    let items = s.take();
+    let [Item::Write(wire)] = items.as_slice() else {
+        panic!("one write: {items:?}")
+    };
+    assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 1011);
+    assert_eq!(wire.len(), 2 + 2 + 123, "the reason is cut to 123 bytes");
+}
+
+#[test]
+fn the_end_of_the_stream_sends_a_normal_close() {
+    let mut s = accepted(0);
+    s.emit(&Example, STREAM, E_END, 0, b"").unwrap();
+    assert_eq!(close_code(&s.take()), Some(1000));
+}
+
+/// A dialled head with the realtime path, authority and one line.
+fn dial_head() -> Vec<u8> {
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/rt").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    r.put_pair(tag::PAIR, "authorization", b"Bearer t").unwrap();
+    r.as_bytes().to_vec()
+}
+
+fn answer_101() -> Vec<u8> {
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_dial_writes_its_request_and_opens_stream_one() {
+    let mut s = Session::dialled(0);
+    assert!(s.take().is_empty(), "nothing goes out before the head");
+    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    let items = s.take();
+    assert_eq!(items[0], Item::Opened);
+    let Item::Write(wire) = &items[1] else {
+        panic!("the request: {items:?}")
+    };
+    let text = String::from_utf8(wire.clone()).unwrap();
+    assert!(text.starts_with("GET /rt HTTP/1.1\r\nhost: api.test\r\n"));
+    assert!(
+        text.contains(&format!("sec-websocket-key: {KEY}\r\n"))
+            && text.contains("authorization: Bearer t\r\n")
+    );
+}
+
+#[test]
+fn a_dials_101_opens_the_session_and_what_follows_is_frames() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.take();
+    // The answer arrives in two reads; a message rides behind the head.
+    let mut wire = answer_101();
+    wire.extend_from_slice(&server_frame(1, b"hi"));
+    let (a, b) = wire.split_at(20);
+    s.ingest(&Example, a).unwrap();
+    assert!(s.take().is_empty(), "the head is not whole");
+    s.ingest(&Example, b).unwrap();
+    let items = s.take();
+    assert!(matches!(&items[0], Item::Head { end: false, .. }));
+    assert_eq!(
+        items[1],
+        Item::Body {
+            flags: MSG_TEXT | MSG_FIN,
+            bytes: b"hi".to_vec()
+        }
+    );
+}
+
+#[test]
+fn messages_written_before_the_101_go_out_after_it() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.take();
+    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"early")
+        .unwrap();
+    assert!(s.take().is_empty(), "held");
+    s.ingest(&Example, &answer_101()).unwrap();
+    let items = s.take();
+    let Some(Item::Write(wire)) = items.iter().find(|i| matches!(i, Item::Write(_))) else {
+        panic!("the held message is written: {items:?}")
+    };
+    assert_eq!(wire[0], 0x81, "a text frame, masked by the dialled end");
+    assert_ne!(wire[1] & 0x80, 0);
+}
+
+#[test]
+fn a_101_with_the_wrong_accept_fails_the_exchange() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.take();
+    let bad = String::from_utf8(answer_101())
+        .unwrap()
+        .replace(ACCEPT, "AAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    let fail = s.ingest(&Example, bad.as_bytes()).unwrap_err();
+    assert_eq!(fail.code(), failed::F_PROTOCOL);
+}
+
+#[test]
+fn a_refused_upgrade_hands_up_its_head_and_body() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.take();
+    s.ingest(
+        &Example,
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\nretry-after: 7\r\n\r\nnope",
+    )
+    .unwrap();
+    let items = s.take();
+    assert!(matches!(&items[0], Item::Head { end: false, .. }));
+    assert_eq!(
+        items[1],
+        Item::Body {
+            flags: 0,
+            bytes: b"nope".to_vec()
+        }
+    );
+    assert_eq!(&items[2..], [Item::End, Item::Close { abort: false }]);
+}
+
+#[test]
+fn a_dial_the_carrier_ends_before_the_answer_fails() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.take();
+    s.ingest(&Example, b"HTTP/1.1 101 ").unwrap();
+    assert!(s.ingest(&Example, b"").is_err());
+}
