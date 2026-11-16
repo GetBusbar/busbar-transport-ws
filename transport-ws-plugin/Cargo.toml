@@ -42,9 +42,3 @@ workspace = true
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_WS_CDYLIB"]
-
-# The strict reference peer: a std-only echo server sharing nothing with the framer. TEST-ONLY.
-[[example]]
-name = "ws_conformance_reference"
-path = "examples/ws_conformance_reference/main.rs"
-test = true

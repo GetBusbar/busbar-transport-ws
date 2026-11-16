@@ -34,9 +34,12 @@ transport adds exactly the four handshake lines (`upgrade`, `connection`, `sec-w
 selected subprotocol to be one the head offered. The host connector supplies sockets and TLS for `wss`; this
 plugin frames the bytes.
 
-The Autobahn harness (`testing/ws-conformance`) grades a std-only control peer. Its subject leg needs a
-MIN-3 stream target in `busbar-plugin-test`, which the SDK does not ship yet (the old one drove the removed
-facade door); until it does the subject and negative-control legs have no subject.
+The Autobahn suite (`testing/conformance/ws.sh`, harness in `testing/ws-conformance`) runs Autobahn|Testsuite
+from its pinned, cached image against core's published test-harness binary at `.busbar-ref` with this plugin
+dropped in as its packaged cdylib; nothing in it builds anything. The control and negative-control legs grade
+Autobahn's own testee server, bare and behind a corrupting relay. The subject and mutant legs need core to serve
+MIN-3 transports on its listener and its harness ws echo route (`BUSBAR_TEST_HARNESS_WS_ECHO`, #11); until core at
+the pin has both, they are red and say so.
 
 ## Build
 

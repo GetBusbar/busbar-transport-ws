@@ -1,0 +1,5 @@
+# Other plugins the ws suite boots core with (busbar-release ci/conformance.yml packs each from its newest
+# green dev package and exports BUSBAR_CONFORMANCE_PACK_<REPO>): the HTTP transport the upgrade arrives on, and the
+# store core needs to serve.
+busbar-transport-http
+busbar-store-memory

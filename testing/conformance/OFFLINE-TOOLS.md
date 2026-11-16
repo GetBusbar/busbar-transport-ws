@@ -1,13 +1,15 @@
-# Offline ws conformance tools
+# ws conformance instrument
 
-The controller stages Autobahn Testsuite 25.10.1 (the existing pinned image), PyPy 2.7, and locked ws 8.21.3 before admitting a candidate. Run this from the reviewed source checkout, with both destinations outside the candidate tree:
+Autobahn|Testsuite 25.10.1 runs from its own published image, `crossbario/autobahn-testsuite` at
+`sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074` (core's
+`testing/fleet-fixtures/service-images.tsv` row `autobahn`). The conformance job stages it once with
+busbar-release `ci/instruments/ws-stage.sh` (the `ws` row of `ci/instruments.tsv`): the image is pulled through
+mirror.gcr.io by that digest, saved to `/opt/busbar-conformance/ws/autobahn-testsuite.tar.gz` with its image id in
+`image-id`, described by `ws-inputs.json`, and restored from the job cache after that. No stager code lives in this
+repository and nothing here builds anything.
 
-```sh
-python3 testing/conformance/stage-tools.py --output /controller/tools/ws --cache /controller/public-downloads
-```
-
-The stager verifies the immutable public OCI manifests and layers and each NPM lockfile's SHA-512 integrity before unpacking. It executes no downloaded code or package scripts. It writes `ws-inputs.json` beside the bundle using `busbar.native-conformance-inputs/1`: every regular file has a SHA-256 and executable-mode flag, and public input provenance is retained. Symlink and hardlink aliases become separate regular files. Supply this manifest through the controller's protected `BUSBAR_CONFORMANCE_INPUTS` interface; the controller independently verifies the tree and mounts it read-only at `/opt/busbar-conformance/ws`.
-
-The suite executes only that fixed mount. Its subjects and external judges communicate over the candidate's private loopback interface. Missing tools fail the required evaluation. No candidate package manager, Docker socket, host network, shared host IPC, or privilege is used. Existing control, negative-control, and subject grading criteria remain authoritative.
-
-The previous report label `autobahn-testsuite 0.8.2` was stale: the existing image digest `519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074` contains Testsuite 25.10.1. The report now names the actual pinned instrument; the protocol case selection and parser criteria are unchanged.
+`testing/ws-conformance/scripts/run.sh` loads that image and runs `wstest` from it on the job's loopback: the
+fuzzingclient against each leg's peer, and the testee server for the control and negative-control legs. The
+negative control's relay is busybox at the digest busbar-release's CI pins. Reports are judged by
+`testing/ws-conformance/bin/judge.sh` (jq). Docker, jq and curl are on the runner. A missing instrument fails the
+suite; it never skips.
