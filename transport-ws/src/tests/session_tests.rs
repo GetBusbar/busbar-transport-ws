@@ -28,6 +28,7 @@ impl Crypto for Example {
         Ok(STANDARD.decode(KEY).unwrap().try_into().unwrap())
     }
     /// A counting pattern, so a test can read which host bytes a frame carries.
+    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail> {
         for (at, byte) in buf.iter_mut().enumerate() {
             *byte = 0xa0 + (at % 16) as u8;
@@ -437,7 +438,19 @@ fn a_dial_the_carrier_ends_before_the_answer_fails() {
 }
 
 /// The host's crypto with a mask draw that fails or must never happen.
-struct HostMasks(Option<Fail>);
+struct HostMasks {
+    #[cfg(not(feature = "test-seeded"))]
+    failure: Option<Fail>,
+}
+
+impl HostMasks {
+    fn no_masks() -> Self {
+        Self {
+            #[cfg(not(feature = "test-seeded"))]
+            failure: None,
+        }
+    }
+}
 
 impl Crypto for HostMasks {
     fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail> {
@@ -446,8 +459,9 @@ impl Crypto for HostMasks {
     fn key_bytes(&self) -> Result<[u8; 16], Fail> {
         Example.key_bytes()
     }
+    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, _: &mut [u8]) -> Result<(), Fail> {
-        match &self.0 {
+        match &self.failure {
             Some(fail) => Err(fail.clone()),
             None => panic!("a mask was drawn"),
         }
@@ -507,10 +521,9 @@ fn a_dialled_frames_masks_are_the_hosts_bytes_one_fresh_mask_per_frame() {
 #[test]
 fn a_host_that_cannot_draw_masks_fails_the_dial_never_a_predictable_mask() {
     let mut s = Session::dialled(0);
-    let broken = HostMasks(Some(Fail::failed_because(
-        failed::F_UNAVAILABLE,
-        "no entropy",
-    )));
+    let broken = HostMasks {
+        failure: Some(Fail::failed_because(failed::F_UNAVAILABLE, "no entropy")),
+    };
     let fail = s.emit(&broken, 0, E_HEAD, 0, &dial_head()).unwrap_err();
     assert_eq!(fail.code(), failed::F_UNAVAILABLE);
     assert!(s.take().is_empty(), "no request goes out");
@@ -518,11 +531,12 @@ fn a_host_that_cannot_draw_masks_fails_the_dial_never_a_predictable_mask() {
 
 #[test]
 fn an_accepted_end_draws_no_masks() {
-    // `HostMasks(None)` panics if asked for a byte; an accepted end sends unmasked frames.
-    let mut s = Session::accept(&HostMasks(None), &head(&good(), &[]), b"", 0).unwrap();
+    // This host panics if asked for a mask byte; an accepted end sends unmasked frames.
+    let host = HostMasks::no_masks();
+    let mut s = Session::accept(&host, &head(&good(), &[]), b"", 0).unwrap();
     s.take();
-    s.ingest(&HostMasks(None), &frame(true, 9, b"p")).unwrap();
-    s.emit(&HostMasks(None), STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"out")
+    s.ingest(&host, &frame(true, 9, b"p")).unwrap();
+    s.emit(&host, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"out")
         .unwrap();
-    s.timer(&HostMasks(None)).unwrap();
+    s.timer(&host).unwrap();
 }

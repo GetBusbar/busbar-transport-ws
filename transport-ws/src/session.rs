@@ -400,6 +400,7 @@ pub(crate) trait Crypto {
     /// The 16 random bytes of a fresh handshake key.
     fn key_bytes(&self) -> Result<[u8; 16], Fail>;
     /// Fill `buf` with random bytes (a client frame's masks, RFC 6455 section 5.3).
+    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail>;
 }
 
@@ -410,6 +411,7 @@ impl Crypto for Host {
     fn key_bytes(&self) -> Result<[u8; 16], Fail> {
         Ok(self.random::<16>()?)
     }
+    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail> {
         Ok(self.random_into(buf)?)
     }
@@ -560,7 +562,7 @@ impl Session {
             State::Dialling(dial) => {
                 dial.seen.extend_from_slice(bytes);
                 dial.ended |= bytes.is_empty();
-                self.answer(h)?;
+                self.answer()?;
             }
             State::Answered(answered) => {
                 answered.inbound.extend(bytes);
@@ -687,7 +689,7 @@ impl Session {
 
     /// A dialled conn's answer: once its head is whole, either the 101 (open the session, release the held
     /// messages, read what follows as frames) or a refusal (hand the head and body up).
-    fn answer(&mut self, h: &impl Crypto) -> Result<(), Fail> {
+    fn answer(&mut self) -> Result<(), Fail> {
         let State::Dialling(dial) = &mut self.state else {
             return Ok(());
         };
@@ -706,7 +708,7 @@ impl Session {
         if (100..200).contains(&answer.status) && answer.status != 101 {
             // An informational head before the final answer: dropped, the final one follows.
             dial.seen.drain(..answer.head_len);
-            return self.answer(h);
+            return self.answer();
         }
         let State::Dialling(dial) = std::mem::replace(&mut self.state, State::Done) else {
             return Ok(());
@@ -1119,12 +1121,6 @@ impl Session {
         }
         self.queue.clear();
         self.queued = 0;
-    }
-
-    /// The queued items (tests).
-    #[cfg(test)]
-    pub(crate) fn queue(&self) -> &VecDeque<Item> {
-        &self.queue
     }
 
     /// Take the whole queue (tests drive the session without an answer buffer).

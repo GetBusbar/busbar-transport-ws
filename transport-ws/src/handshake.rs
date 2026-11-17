@@ -338,6 +338,7 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<u8>, Vec<String>), 
 #[derive(Debug)]
 pub(crate) struct Answer {
     pub(crate) status: u16,
+    #[cfg(test)]
     pub(crate) reason: String,
     pub(crate) headers: Vec<(String, Vec<u8>)>,
     pub(crate) head_len: usize,
@@ -382,6 +383,7 @@ pub(crate) fn read_answer(seen: &[u8]) -> Result<Option<Answer>, &'static str> {
     let status: u16 = code
         .parse()
         .map_err(|_| "the status code is not a number")?;
+    #[cfg(test)]
     let reason = parts.next().unwrap_or_default().to_owned();
     let mut headers = Vec::new();
     for line in lines {
@@ -400,6 +402,7 @@ pub(crate) fn read_answer(seen: &[u8]) -> Result<Option<Answer>, &'static str> {
     }
     Ok(Some(Answer {
         status,
+        #[cfg(test)]
         reason,
         headers,
         head_len,
