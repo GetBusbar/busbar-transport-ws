@@ -169,6 +169,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitflags"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -196,11 +202,12 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=5781ab52ba6f35e913944d202cd23adb81cb3b6a#5781ab52ba6f35e913944d202cd23adb81cb3b6a"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "busbar-crypto",
+ "busbar-secure",
  "bytes",
  "ciborium",
  "foldhash",
@@ -212,6 +219,7 @@ dependencies = [
  "libc",
  "memchr",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -231,7 +239,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=5781ab52ba6f35e913944d202cd23adb81cb3b6a#5781ab52ba6f35e913944d202cd23adb81cb3b6a"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -244,7 +252,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=6c95cb9be2411d2e0d7a8a58597eec2e046d738b#6c95cb9be2411d2e0d7a8a58597eec2e046d738b"
+source = "git+https://github.com/GetBusbar/busbar?rev=557f1865b1e94008aa19853eac3fbae47cf36c76#557f1865b1e94008aa19853eac3fbae47cf36c76"
 dependencies = [
  "aws-lc-rs",
  "curve25519-dalek",
@@ -259,7 +267,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=5781ab52ba6f35e913944d202cd23adb81cb3b6a#5781ab52ba6f35e913944d202cd23adb81cb3b6a"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
 dependencies = [
  "libloading",
  "loom",
@@ -270,13 +278,14 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-abi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=5781ab52ba6f35e913944d202cd23adb81cb3b6a#5781ab52ba6f35e913944d202cd23adb81cb3b6a"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
 dependencies = [
  "aho-corasick",
  "arc-swap",
  "base64 0.22.1",
  "busbar-crypto",
  "busbar-ffi",
+ "busbar-secure",
  "crossbeam-queue",
  "hex",
  "percent-encoding",
@@ -287,12 +296,13 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=5781ab52ba6f35e913944d202cd23adb81cb3b6a#5781ab52ba6f35e913944d202cd23adb81cb3b6a"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
 dependencies = [
  "arc-swap",
  "busbar-contract",
  "busbar-ffi",
  "busbar-plugin-abi",
+ "busbar-ports",
  "flate2",
  "foldhash",
  "futures",
@@ -314,13 +324,32 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-test"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=5781ab52ba6f35e913944d202cd23adb81cb3b6a#5781ab52ba6f35e913944d202cd23adb81cb3b6a"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
 dependencies = [
  "busbar-contract",
  "busbar-plugin-abi",
  "busbar-plugin-loader",
+ "busbar-ports",
  "tokio",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "busbar-ports"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-abi",
+ "zeroize",
+]
+
+[[package]]
+name = "busbar-secure"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=0f36542c0fe5945bea6bca9a505d22dd9307abb9#0f36542c0fe5945bea6bca9a505d22dd9307abb9"
+dependencies = [
  "zeroize",
 ]
 
@@ -616,6 +645,16 @@ name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+
+[[package]]
+name = "errno"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "faststr"
@@ -960,6 +999,12 @@ dependencies = [
  "cfg-if",
  "windows-link",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "log"
@@ -1399,6 +1444,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1813,10 +1871,11 @@ dependencies = [
 [[package]]
 name = "tungstenite"
 version = "0.29.0"
-source = "git+https://github.com/MattJackson/tungstenite-rs?rev=357a1896b7bb87f4c446262d0cb48272de8c0c46#357a1896b7bb87f4c446262d0cb48272de8c0c46"
+source = "git+https://github.com/MattJackson/tungstenite-rs?rev=893a21f1f98011a2665840231330c473836c9a0a#893a21f1f98011a2665840231330c473836c9a0a"
 dependencies = [
  "bytes",
  "log",
+ "rand",
  "thiserror",
 ]
 
