@@ -4,7 +4,6 @@
 //! The opening handshake, both ends, over plain bytes: RFC 6455 section 1.3's own example key and accept.
 
 use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
 
 use super::*;
