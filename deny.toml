@@ -249,6 +249,12 @@ allow-git = ["https://github.com/GetBusbar/busbar",
     "https://github.com/MattJackson/fs_extra",
     # busbar's root [patch.crates-io] at the pin: h2, sonic-rs and olpc-cjson, aligned (plugin-checks check 3).
     "https://github.com/MattJackson/h2",
+    # busbar root [patch.crates-io] at the pin: the adopted native HTTP projection and serializer cohort, and the
+    # adopted TLS output/ticket storage fork, aligned (plugin-checks check 3).
+    "https://github.com/MattJackson/http",
+    "https://github.com/MattJackson/hyper",
+    "https://github.com/MattJackson/hyper-util",
+    "https://github.com/MattJackson/rustls",
     "https://github.com/MattJackson/sonic-rs",
     "https://github.com/MattJackson/olpc-cjson",
 ]
