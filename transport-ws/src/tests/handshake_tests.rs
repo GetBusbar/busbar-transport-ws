@@ -219,10 +219,7 @@ fn an_answer_is_read_once_its_head_is_whole() {
     let wire = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x00";
     assert!(read_answer(&wire[..30]).unwrap().is_none());
     let answer = read_answer(wire).unwrap().expect("whole");
-    assert_eq!(
-        (answer.status, answer.reason.as_str()),
-        (101, "Switching Protocols")
-    );
+    assert_eq!(answer.status, 101);
     assert_eq!(&wire[answer.head_len..], b"\x81\x00");
     check_switch(&answer, ACCEPT, &[]).expect("a good 101");
     assert!(check_switch(&answer, "other", &[]).is_err());

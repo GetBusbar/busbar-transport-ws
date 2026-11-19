@@ -16,10 +16,9 @@ use tungstenite::protocol::frame::coding::CloseCode;
 /// opcode, a fragment out of order, a fragmented or oversized control frame) is the library's to
 /// fail with 1002 as it completes, so the scan switches off at its header and never judges it.
 #[derive(Default)]
-#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 pub(crate) struct TextScan {
     /// The peer's frames are masked: it is the client (RFC 6455 section 5.3).
-    pub(crate) masked: bool,
+    masked: bool,
     /// A fragmented message is under way: the next data frame must continue it.
     in_message: bool,
     /// Header bytes of the frame being read (at most 14), and how many.
