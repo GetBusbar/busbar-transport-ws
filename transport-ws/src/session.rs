@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! One WebSocket conn: the session `Transport::begin` returns (IF §8.7). It holds the protocol machine
-//! (`tungstenite`, sync, over an in-memory [`Pipe`]) and a queue of the records the next answer owes core.
-//! Every method does its protocol work, pushes [`Item`]s, and the caller (`crate::Ws`) writes as many as
-//! the answer buffer takes with [`Session::flush`]; what does not fit stays queued, reading is paused, and a
-//! WAKE_AT brings the `timer` call that writes the rest, so no answer ever exceeds core's `max_out` and no
-//! side buffers without bound.
+//! (`tungstenite`'s context, sync, driven over one call's [`Wire`]) and a [`Queue`] of the records the next
+//! answer owes core. Every method does its protocol work and queues [`Item`]s, and the caller (`crate::Ws`)
+//! writes as many as the answer buffer takes with [`Session::flush`]; what does not fit stays queued, reading is
+//! paused, and a WAKE_AT brings the `timer` call that writes the rest, so no answer ever exceeds core's
+//! `max_out` and no side buffers without bound.
 //!
 //! The stream core sees is stream 1 (RFC 6455 carries one message stream per connection). Server role: the
 //! conn was adopted from an upgrade, the 101 is `begin`'s first WRITE. Client role: `emit(E_HEAD)` on stream 0
@@ -21,14 +21,14 @@ use busbar_plugin_abi::host::{Hash, Host, HostExt};
 use busbar_plugin_abi::records::{tag as rec, Full, Out, U32Rec, Writer};
 use busbar_plugin_abi::transport::{
     self as t, tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
-    CLOSE_GRACEFUL, CR_CAPACITY_EXHAUSTED, CR_DRAIN, CR_NORMAL, CR_POISONED, CR_REVOKED,
-    CR_TIMEOUT, CR_TRANSPORT_FAILED, E_BODY, E_CLOSE, E_END, E_HEAD, E_REFUSE, E_REFUSE_HEAD_SENT,
-    E_RESET, E_TRAILERS, MSG_BINARY, MSG_FIN, MSG_TEXT, RESET_STALLED, SH_END_STREAM,
+    CLOSE_GRACEFUL, CR_CAPACITY_EXHAUSTED, CR_DRAIN, CR_NORMAL, CR_REVOKED, CR_TIMEOUT, E_BODY,
+    E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TRAILERS, MSG_BINARY, MSG_FIN, MSG_TEXT,
+    RESET_STALLED, SH_END_STREAM,
 };
 use tungstenite::error::ProtocolError;
 use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig};
-use tungstenite::{Bytes, Error as WsError, Message, WebSocket};
+use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig, WebSocketContext};
+use tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes};
 
 use crate::handshake::{self, Dechunk};
 use crate::scan::TextScan;
@@ -36,7 +36,7 @@ use crate::scan::TextScan;
 /// The one stream a WebSocket conn carries.
 pub(crate) const STREAM: u64 = 1;
 
-/// How much the protocol machine reads from its pipe at once, and the read buffer a session starts with
+/// How much the protocol machine reads from its wire at once, and the read buffer a session starts with
 /// (4 KiB measured best: the library zero-fills this much before every read).
 const READ_CHUNK: usize = 4 * 1024;
 
@@ -65,8 +65,8 @@ pub(crate) enum Item {
     Write(Vec<u8>),
     /// A stream's head: nested head records.
     Head { end: bool, records: Vec<u8> },
-    /// A message fragment, flags as STREAM_BODY's.
-    Body { flags: u32, bytes: Vec<u8> },
+    /// A message fragment, flags as STREAM_BODY's: a view of the message's one buffer.
+    Body { flags: u32, bytes: Bytes },
     /// The stream ended cleanly.
     End,
     /// The stream ended failed with this code.
@@ -80,9 +80,8 @@ pub(crate) enum Item {
 impl Item {
     fn weight(&self) -> usize {
         match self {
-            Item::Write(bytes) | Item::Body { bytes, .. } | Item::Head { records: bytes, .. } => {
-                bytes.len()
-            }
+            Item::Write(bytes) | Item::Head { records: bytes, .. } => bytes.len(),
+            Item::Body { bytes, .. } => bytes.len(),
             _ => 0,
         }
     }
@@ -128,76 +127,126 @@ impl Item {
     }
 }
 
-/// Overwrite `buf` with zeros and empty it: a dialled head can carry credentials.
-pub(crate) fn wipe(buf: &mut Vec<u8>) {
+impl Drop for Item {
+    /// Bytes for the far end are zeroed however the item goes (written, abandoned at a close, or dropped with
+    /// its session): a dialled head can carry credentials.
+    fn drop(&mut self) {
+        if let Item::Write(bytes) = self {
+            wipe(bytes);
+        }
+    }
+}
+
+/// Overwrite `buf` with zeros and empty it.
+fn wipe(buf: &mut Vec<u8>) {
     buf.fill(0);
     std::hint::black_box(&mut *buf);
     buf.clear();
 }
 
-/// The in-memory stream the protocol machine reads and writes: what core ingested and the machine has not
-/// consumed, whether the carrier's end followed it, what the machine wrote and core has not been handed, and
-/// the text scan over the open session's inbound bytes.
+/// The records the next answers owe core, in order.
 #[derive(Default)]
-pub(crate) struct Pipe {
-    inbound: VecDeque<u8>,
-    ended: bool,
-    outbound: Vec<u8>,
-    /// The open session's text payload as it arrives, judged at the first invalid byte ([`TextScan`]).
-    scan: Option<TextScan>,
+struct Queue {
+    items: VecDeque<Item>,
+    /// The bytes `items` carry: what [`HIGH_WATER`] and [`FITS`] are measured against.
+    bytes: usize,
 }
 
-impl Pipe {
-    /// An empty pipe whose open session's text is judged by `scan`.
-    /// Built whole, never by struct update: `Pipe` wipes on drop, so its fields cannot be moved out of a default.
-    fn scanning(scan: TextScan) -> Pipe {
-        Pipe {
-            inbound: VecDeque::new(),
+impl Queue {
+    fn push(&mut self, item: Item) {
+        self.bytes += item.weight();
+        self.items.push_back(item);
+    }
+
+    /// Drop the front item: written, or abandoned.
+    fn pop(&mut self) {
+        if let Some(item) = self.items.pop_front() {
+            self.bytes -= item.weight();
+        }
+    }
+
+    /// Queue `wire` for the far end as WRITE records no larger than [`PIECE`]: moved as it is when it is one
+    /// piece, else cut into pieces and wiped.
+    fn write(&mut self, mut wire: Vec<u8>) {
+        if wire.len() > PIECE {
+            for chunk in wire.chunks(PIECE) {
+                self.push(Item::Write(chunk.to_vec()));
+            }
+            wipe(&mut wire);
+        } else if !wire.is_empty() {
+            self.push(Item::Write(wire));
+        }
+    }
+
+    /// Queue `bytes` for core as STREAM_BODY records no larger than [`PIECE`], each a view of the one buffer
+    /// (an empty message is one empty fragment); `last` is added to the final record's `flags`.
+    fn body(&mut self, flags: u32, last: u32, bytes: &Bytes) {
+        let mut at = 0;
+        loop {
+            let end = bytes.len().min(at + PIECE);
+            let fin = if end == bytes.len() { last } else { 0 };
+            self.push(Item::Body {
+                flags: flags | fin,
+                bytes: bytes.slice(at..end),
+            });
+            at = end;
+            if at == bytes.len() {
+                break;
+            }
+        }
+    }
+
+    /// The stream ends, cleanly or failed with `failed`, and the conn closes (`abort`: with no closing
+    /// handshake).
+    fn finish(&mut self, failed: Option<CloseCode>, abort: bool) {
+        self.push(match failed {
+            Some(code) => Item::Reset(u32::from(u16::from(code))),
+            None => Item::End,
+        });
+        self.push(Item::Close { abort });
+    }
+}
+
+/// The conn as the protocol machine sees it for one call: the bytes it may read (none left reads as "would
+/// block", or as the end once the carrier ended) and where its frames for the far end go. Nothing is copied
+/// in to be read: the machine reads the caller's bytes where they are.
+struct Wire<'a> {
+    unread: &'a [u8],
+    ended: bool,
+    out: &'a mut Vec<u8>,
+}
+
+impl<'a> Wire<'a> {
+    /// The wire of a call that only writes.
+    fn writer(out: &'a mut Vec<u8>) -> Self {
+        Wire {
+            unread: &[],
             ended: false,
-            outbound: Vec::new(),
-            scan: Some(scan),
+            out,
         }
     }
 }
 
-impl Read for Pipe {
+impl Read for Wire<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.inbound.is_empty() {
-            return if self.ended {
-                Ok(0)
-            } else {
-                Err(std::io::ErrorKind::WouldBlock.into())
-            };
+        if self.unread.is_empty() && !self.ended {
+            return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        let n = buf.len().min(self.inbound.len());
-        let (front, back) = self.inbound.as_slices();
-        let a = n.min(front.len());
-        buf[..a].copy_from_slice(&front[..a]);
-        buf[a..n].copy_from_slice(&back[..n - a]);
-        self.inbound.drain(..n);
+        let n = buf.len().min(self.unread.len());
+        let (now, rest) = self.unread.split_at(n);
+        buf[..n].copy_from_slice(now);
+        self.unread = rest;
         Ok(n)
     }
 }
 
-impl Write for Pipe {
+impl Write for Wire<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.outbound.extend_from_slice(buf);
+        self.out.extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-impl Drop for Pipe {
-    /// Wipe what a session buffered, however it ends: consumed bytes stay in the ring's spare capacity, so zero
-    /// every slot of the allocation and keep the stores observable.
-    fn drop(&mut self) {
-        let capacity = self.inbound.capacity();
-        self.inbound.clear();
-        self.inbound.resize(capacity, 0);
-        std::hint::black_box(&mut self.inbound);
-        wipe(&mut self.outbound);
     }
 }
 
@@ -228,11 +277,12 @@ impl Masks {
 impl MaskSource for Masks {
     fn fill(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         let mut stock = self.lock();
-        if stock.len() < buf.len() {
+        let n = buf.len();
+        if stock.len() < n {
             return Err(std::io::Error::other("ws: the mask stock ran out"));
         }
-        for byte in buf {
-            *byte = stock.pop_front().unwrap_or_default();
+        for (byte, mask) in buf.iter_mut().zip(stock.drain(..n)) {
+            *byte = mask;
         }
         Ok(())
     }
@@ -258,19 +308,18 @@ fn config_for(max: usize) -> WebSocketConfig {
 }
 
 /// The RFC 6455 close code an `E_CLOSE` reason puts on the wire (IF §8.7 round 16).
-pub(crate) fn close_code_for(reason: u32) -> CloseCode {
+fn close_code_for(reason: u32) -> CloseCode {
     match reason {
         CR_NORMAL | t::CR_PEER_CLOSED => CloseCode::Normal,
         CR_DRAIN => CloseCode::Restart,
         CR_REVOKED => CloseCode::Policy,
         CR_TIMEOUT | CR_CAPACITY_EXHAUSTED => CloseCode::Again,
-        CR_POISONED | CR_TRANSPORT_FAILED => CloseCode::Error,
         _ => CloseCode::Error,
     }
 }
 
 /// The close code an `E_REFUSE` neutral status maps to (IF §8.7: 4xx 1008, 5xx 1011).
-pub(crate) fn close_code_of_status(status: u32) -> CloseCode {
+fn close_code_of_status(status: u32) -> CloseCode {
     match status {
         400..=499 => CloseCode::Policy,
         _ => CloseCode::Error,
@@ -289,31 +338,37 @@ fn close_code_of_reset(code: u32) -> CloseCode {
     }
 }
 
-/// The close code a read failure on a LIVE connection fails it with (RFC 6455 section 7.4.1), or `None` when
-/// the connection itself is gone and there is no one to tell.
-fn failure_code(e: &WsError) -> Option<CloseCode> {
+/// The close code a read failure ends the inbound frames with (RFC 6455 section 7.4.1): `Abnormal` (1006, never
+/// sent) when the connection itself is gone and there is no one to tell.
+fn failure_code(e: &WsError) -> CloseCode {
     match e {
-        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => None,
-        WsError::Protocol(_) => Some(CloseCode::Protocol),
-        WsError::Utf8(_) => Some(CloseCode::Invalid),
-        WsError::Capacity(_) => Some(CloseCode::Size),
-        _ => None,
+        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => CloseCode::Abnormal,
+        WsError::Protocol(_) => CloseCode::Protocol,
+        WsError::Utf8(_) => CloseCode::Invalid,
+        WsError::Capacity(_) => CloseCode::Size,
+        _ => CloseCode::Abnormal,
     }
 }
 
 /// `text` cut to at most [`REASON_MAX`] bytes at a character boundary.
-fn cut(text: &[u8]) -> String {
+fn cut(text: &[u8]) -> Utf8Bytes {
     let text = String::from_utf8_lossy(text);
     let mut end = text.len().min(REASON_MAX);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_owned()
+    text[..end].into()
 }
 
 /// The open protocol machine and what rides it.
 struct Open {
-    ws: Box<WebSocket<Pipe>>,
+    ws: Box<WebSocketContext>,
+    /// The inbound bytes' text, judged at the first invalid byte ([`TextScan`]).
+    scan: TextScan,
+    /// Bytes ingested and not read yet: reading stopped at the high-water mark.
+    unread: Vec<u8>,
+    /// The carrier ended behind the bytes ingested so far.
+    ended: bool,
     /// The pieces of an outbound message not yet marked complete, and whether it is text.
     message: Vec<u8>,
     text: bool,
@@ -324,6 +379,42 @@ struct Open {
     over: bool,
     /// A close frame of this side's went out.
     closing: bool,
+}
+
+impl Open {
+    /// The machine of one end of an open conn under the message ceiling `max`, its inbound text judged by `scan`.
+    fn new(role: Role, scan: TextScan, max: usize) -> Self {
+        Open {
+            ws: Box::new(WebSocketContext::new(role, Some(config_for(max)))),
+            scan,
+            unread: Vec::new(),
+            ended: false,
+            message: Vec::new(),
+            text: false,
+            failed: None,
+            over: false,
+            closing: false,
+        }
+    }
+
+    /// This side's close frame, sent once: the bytes it puts on the wire (none when one already went out, or the
+    /// machine has no one left to tell).
+    fn close(&mut self, code: CloseCode, reason: Utf8Bytes) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.closing {
+            self.closing = true;
+            let frame = CloseFrame { code, reason };
+            let _ = self.ws.close(&mut Wire::writer(&mut out), Some(frame));
+        }
+        out
+    }
+}
+
+impl Drop for Open {
+    /// Wipe what was held unread, however the session ends.
+    fn drop(&mut self) {
+        wipe(&mut self.unread);
+    }
 }
 
 /// A dialled conn whose upgrade request went out and whose answer is not whole.
@@ -360,34 +451,22 @@ enum State {
     Done,
 }
 
-/// Which end of the connection this session is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum End {
-    /// The conn core adopted from an upgrade.
-    Accepted,
-    /// The conn core dialled upstream.
-    Dialled,
-}
-
 /// One WebSocket conn: what `Transport::begin` returns.
 pub struct Session {
-    end: End,
     state: State,
     max: usize,
-    queue: VecDeque<Item>,
-    /// Body bytes in `queue`.
-    queued: usize,
+    queue: Queue,
     paused: bool,
-    /// Reading stopped at the high-water mark: more may be held in the machine, and the next pump reads it.
+    /// Reading stopped at the high-water mark: more may be held unread, and the next pump reads it.
     more: bool,
-    /// The masks a dialled end's frames carry (empty and unused on an accepted end).
-    masks: Masks,
+    /// The masks a dialled end's frames carry; `None` on an accepted end, whose frames go unmasked.
+    masks: Option<Masks>,
 }
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
-            .field("queued", &self.queue.len())
+            .field("queued", &self.queue.items.len())
             .finish_non_exhaustive()
     }
 }
@@ -422,16 +501,14 @@ fn protocol(text: &'static str) -> Fail {
 }
 
 impl Session {
-    fn new(end: End, state: State, max: usize) -> Self {
+    fn new(state: State, max: usize, masks: Option<Masks>) -> Self {
         Session {
-            end,
             state,
             max,
-            queue: VecDeque::new(),
-            queued: 0,
+            queue: Queue::default(),
             paused: false,
             more: false,
-            masks: Masks::default(),
+            masks,
         }
     }
 
@@ -443,29 +520,21 @@ impl Session {
         leftover: &[u8],
         max: usize,
     ) -> Result<Session, Fail> {
-        let upgrade = handshake::read_upgrade(head).map_err(Fail::from)?;
+        let upgrade = handshake::read_upgrade(head)?;
         let digest = h.sha1(&handshake::accept_input(upgrade.key))?;
-        let accept = handshake::accept_value(&digest);
-        let wire = handshake::response(&accept, &upgrade.respond);
-        let pipe = Pipe::scanning(TextScan::masked());
-        let ws = WebSocket::from_raw_socket(pipe, Role::Server, Some(config_for(max)));
-        let mut session = Session::new(
-            End::Accepted,
-            State::Open(Open {
-                ws: Box::new(ws),
-                message: Vec::new(),
-                text: false,
-                failed: None,
-                over: false,
-                closing: false,
-            }),
-            max,
-        );
-        session.push(Item::Write(wire));
+        let wire = handshake::response(&handshake::accept_value(&digest), &upgrade.respond);
+        let open = Open::new(Role::Server, TextScan::masked(), max);
+        let mut session = Session::new(State::Open(open), max, None);
+        session.queue.write(wire);
         if !leftover.is_empty() {
             session.ingest(h, leftover)?;
         }
         Ok(session)
+    }
+
+    /// The session of a dialled conn: nothing goes out until `emit(E_HEAD)`.
+    pub(crate) fn dialled(max: usize) -> Session {
+        Session::new(State::Idle, max, Some(Masks::default()))
     }
 
     /// Top the dialled end's mask stock up from the host when it runs low: every call that can write a frame
@@ -473,10 +542,10 @@ impl Session {
     /// frames and draws nothing. The test seed (`test-seeded`) stocks the all-zero mask instead, so a scripted
     /// dial writes the same bytes every run.
     fn stock(&mut self, h: &impl Crypto) -> Result<(), Fail> {
-        if self.end != End::Dialled {
+        let Some(masks) = &self.masks else {
             return Ok(());
-        }
-        let mut stock = self.masks.lock();
+        };
+        let mut stock = masks.lock();
         if stock.len() >= MASK_LOW {
             return Ok(());
         }
@@ -490,74 +559,17 @@ impl Session {
         Ok(())
     }
 
-    /// The session of a dialled conn: nothing goes out until `emit(E_HEAD)`.
-    pub(crate) fn dialled(max: usize) -> Session {
-        Session::new(End::Dialled, State::Idle, max)
-    }
-
-    fn push(&mut self, item: Item) {
-        self.queued += item.weight();
-        self.queue.push_back(item);
-    }
-
-    /// Queue `bytes` as WRITE records no larger than [`PIECE`].
-    fn push_write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(PIECE) {
-            self.push(Item::Write(chunk.to_vec()));
-        }
-    }
-
-    /// Queue one inbound message as fragments (STREAM_BODY), MSG_FIN on the last.
-    fn push_message(&mut self, text: bool, bytes: &[u8]) {
-        let kind = if text { MSG_TEXT } else { MSG_BINARY };
-        let mut chunks = bytes.chunks(PIECE).peekable();
-        if chunks.peek().is_none() {
-            self.push(Item::Body {
-                flags: kind | MSG_FIN,
-                bytes: Vec::new(),
-            });
-        }
-        while let Some(chunk) = chunks.next() {
-            let fin = if chunks.peek().is_none() { MSG_FIN } else { 0 };
-            self.push(Item::Body {
-                flags: kind | fin,
-                bytes: chunk.to_vec(),
-            });
-        }
-    }
-
-    /// Hand what the protocol machine wrote to the queue.
-    fn drain_machine(&mut self) {
-        let State::Open(open) = &mut self.state else {
-            return;
-        };
-        let pipe = open.ws.get_mut();
-        if pipe.outbound.is_empty() {
-            return;
-        }
-        let mut wire = std::mem::take(&mut pipe.outbound);
-        for chunk in wire.chunks(PIECE) {
-            self.queued += chunk.len();
-            self.queue.push_back(Item::Write(chunk.to_vec()));
-        }
-        wipe(&mut wire);
-    }
-
     /// Bytes read from the conn (empty = the carrier's end).
     pub(crate) fn ingest(&mut self, h: &impl Crypto, bytes: &[u8]) -> Result<(), Fail> {
         self.stock(h)?;
         match &mut self.state {
             State::Open(open) => {
-                let pipe = open.ws.get_mut();
                 if bytes.is_empty() {
-                    pipe.ended = true;
+                    open.ended = true;
                 } else {
-                    if let Some(scan) = pipe.scan.as_mut() {
-                        scan.feed(bytes, true);
-                    }
-                    pipe.inbound.extend(bytes);
+                    open.scan.feed(bytes, true);
                 }
-                self.pump();
+                self.pump(bytes);
             }
             State::Dialling(dial) => {
                 dial.seen.extend_from_slice(bytes);
@@ -574,117 +586,91 @@ impl Session {
         Ok(())
     }
 
-    /// Read every whole message the machine holds (until the queue is over its high-water mark), queue each
-    /// as fragments, and settle the end of the frames.
-    fn pump(&mut self) {
-        let mut messages: Vec<(bool, Vec<u8>)> = Vec::new();
-        let (mut ended, mut queued) = (false, self.queued);
+    /// Hand the machine `bytes` (behind what an earlier call left unread) and read every whole message it then
+    /// holds, until the queue is over its high-water mark: each is queued as fragments where the machine put it,
+    /// what the machine owes the far end is queued behind them, and the end of the frames is settled.
+    fn pump(&mut self, bytes: &[u8]) {
+        let State::Open(open) = &mut self.state else {
+            return;
+        };
         self.more = false;
-        let mut stopped = false;
-        {
-            let State::Open(open) = &mut self.state else {
-                return;
-            };
-            if open.over {
-                open.ws.get_mut().inbound.clear();
-                return;
+        if open.over {
+            return;
+        }
+        let mut held = std::mem::take(&mut open.unread);
+        let unread = if held.is_empty() {
+            bytes
+        } else {
+            held.extend_from_slice(bytes);
+            held.as_slice()
+        };
+        let mut out = Vec::new();
+        let mut wire = Wire {
+            unread,
+            ended: open.ended,
+            out: &mut out,
+        };
+        let mut ended = false;
+        loop {
+            if self.queue.bytes >= HIGH_WATER {
+                self.more = true;
+                break;
             }
-            loop {
-                if queued >= HIGH_WATER {
-                    stopped = true;
+            match open.ws.read(&mut wire) {
+                Ok(Message::Binary(data)) => self.queue.body(MSG_BINARY, MSG_FIN, &data),
+                Ok(Message::Text(text)) => self.queue.body(MSG_TEXT, MSG_FIN, &text.into()),
+                Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
+                Ok(Message::Close(_)) => {
+                    if open.scan.bad_close {
+                        open.failed = Some(CloseCode::Protocol);
+                    } else {
+                        ended = true;
+                    }
                     break;
                 }
-                match open.ws.read() {
-                    Ok(Message::Binary(b)) => {
-                        queued += b.len();
-                        messages.push((false, b.to_vec()));
-                    }
-                    Ok(Message::Text(text)) => {
-                        queued += text.len();
-                        messages.push((true, text.as_bytes().to_vec()));
-                    }
-                    Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
-                    Ok(Message::Close(_)) => {
-                        if open.ws.get_ref().scan.as_ref().is_some_and(|s| s.bad_close) {
-                            open.failed = Some(CloseCode::Protocol);
-                        } else {
-                            ended = true;
-                        }
-                        break;
-                    }
-                    Err(WsError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
-                        ended = true;
-                        break;
-                    }
-                    Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
-                        open.failed = Some(CloseCode::Abnormal);
-                        break;
-                    }
-                    Err(e) => {
-                        open.failed = Some(failure_code(&e).unwrap_or(CloseCode::Abnormal));
-                        break;
-                    }
+                Err(WsError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                    ended = true;
+                    break;
+                }
+                Err(e) => {
+                    open.failed = Some(failure_code(&e));
+                    break;
                 }
             }
-            if matches!(open.failed, None | Some(CloseCode::Abnormal))
-                && open.ws.get_ref().scan.as_ref().is_some_and(|s| s.bad)
-            {
-                open.failed = Some(CloseCode::Invalid);
-            }
-            if open.failed.is_some() {
-                ended = true;
-            }
-            // What the machine owes the far end (a pong, the echo of a close) goes out now; a flush that finds the
-            // connection gone has no one to tell.
-            let _ = open.ws.flush();
         }
-        self.more = stopped && !ended;
-        for (text, bytes) in messages {
-            self.push_message(text, &bytes);
+        if matches!(open.failed, None | Some(CloseCode::Abnormal)) && open.scan.bad {
+            open.failed = Some(CloseCode::Invalid);
         }
-        self.drain_machine();
+        ended |= open.failed.is_some();
+        // What the machine owes the far end (a pong, the echo of a close) goes out now; a flush that finds the
+        // connection gone has no one to tell.
+        let _ = open.ws.flush(&mut wire);
+        self.more &= !ended;
+        if self.more {
+            open.unread = wire.unread.to_vec();
+        }
+        wipe(&mut held);
+        self.queue.write(out);
         if ended {
             self.finish_inbound();
         }
     }
 
-    /// The inbound frames are over: end the stream (clean or failed), answer a failure with its close frame, and
+    /// The inbound frames are over: answer a failure with its close frame, end the stream (clean or failed) and
     /// close the conn.
     fn finish_inbound(&mut self) {
         let State::Open(open) = &mut self.state else {
             return;
         };
-        if open.over {
-            return;
-        }
         open.over = true;
-        open.ws.get_mut().inbound.clear();
         let failed = open.failed;
-        if let Some(code) = failed {
-            if code != CloseCode::Abnormal && !open.closing {
-                let frame = CloseFrame {
-                    code,
-                    reason: "".into(),
-                };
-                let _ = open.ws.close(Some(frame));
-                let _ = open.ws.flush();
-                open.closing = true;
-            }
+        if let Some(code) = failed.filter(|code| *code != CloseCode::Abnormal) {
+            let wire = open.close(code, Utf8Bytes::default());
+            self.queue.write(wire);
         }
-        self.drain_machine();
-        match failed {
-            Some(code) => {
-                self.push(Item::Reset(u32::from(u16::from(code))));
-                self.push(Item::Close {
-                    abort: code == CloseCode::Abnormal,
-                });
-            }
-            None => {
-                self.push(Item::End);
-                self.push(Item::Close { abort: false });
-            }
-        }
+        self.queue
+            .finish(failed, failed == Some(CloseCode::Abnormal));
     }
 
     /// A dialled conn's answer: once its head is whole, either the 101 (open the session, release the held
@@ -695,14 +681,12 @@ impl Session {
         };
         let answer = match handshake::read_answer(&dial.seen) {
             Ok(Some(answer)) => answer,
-            Ok(None) => {
-                if dial.ended {
-                    return Err(protocol(
-                        "ws: the connection ended before the upgrade answered",
-                    ));
-                }
-                return Ok(());
+            Ok(None) if dial.ended => {
+                return Err(protocol(
+                    "ws: the connection ended before the upgrade answered",
+                ))
             }
+            Ok(None) => return Ok(()),
             Err(why) => return Err(protocol(why)),
         };
         if (100..200).contains(&answer.status) && answer.status != 101 {
@@ -725,35 +709,21 @@ impl Session {
         wipe(&mut seen);
         if answer.status == 101 {
             handshake::check_switch(&answer, &expected, &offered).map_err(protocol)?;
-            self.push(Item::Head {
+            self.queue.push(Item::Head {
                 end: false,
                 records: head_records(&answer)?,
             });
-            let pipe = Pipe::scanning(TextScan::default());
-            let mut ws = WebSocket::from_raw_socket(pipe, Role::Client, Some(config_for(self.max)));
-            ws.set_mask_source(self.masks.clone());
-            self.state = State::Open(Open {
-                ws: Box::new(ws),
-                message: Vec::new(),
-                text: false,
-                failed: None,
-                over: false,
-                closing: false,
-            });
+            let mut open = Open::new(Role::Client, TextScan::default(), self.max);
+            if let Some(masks) = &self.masks {
+                open.ws.set_mask_source(masks.clone());
+            }
+            open.scan.feed(&rest, true);
+            open.ended = ended;
+            self.state = State::Open(open);
             for (text, bytes) in held {
-                self.send_message(text, bytes).map_err(|e| *e)?;
+                self.send_message(text, bytes)?;
             }
-            self.drain_machine();
-            let State::Open(open) = &mut self.state else {
-                return Ok(());
-            };
-            let pipe = open.ws.get_mut();
-            if let Some(scan) = pipe.scan.as_mut() {
-                scan.feed(&rest, true);
-            }
-            pipe.inbound.extend(&rest);
-            pipe.ended = ended;
-            self.pump();
+            self.pump(&rest);
             return Ok(());
         }
         // Not an upgrade: the answer is the stream's head and body, as the framer's `Answered` phase handed up.
@@ -781,12 +751,12 @@ impl Session {
         let records = head_records(&answer)?;
         match declared {
             Ok(left) => {
-                self.push(Item::Head {
+                self.queue.push(Item::Head {
                     end: left == Some(0),
                     records,
                 });
                 self.state = State::Answered(Answered {
-                    inbound: rest.into_iter().collect(),
+                    inbound: rest.into(),
                     ended,
                     left,
                     chunked,
@@ -794,9 +764,8 @@ impl Session {
                 self.answered_body();
             }
             Err(()) => {
-                self.push(Item::Head { end: true, records });
-                self.push(Item::Reset(u32::from(u16::from(CloseCode::Protocol))));
-                self.push(Item::Close { abort: true });
+                self.queue.push(Item::Head { end: true, records });
+                self.queue.finish(Some(CloseCode::Protocol), true);
             }
         }
         Ok(())
@@ -804,140 +773,106 @@ impl Session {
 
     /// Hand up an answered refusal's body as it arrives, and end the stream at its end.
     fn answered_body(&mut self) {
-        let mut bodies: Vec<Vec<u8>> = Vec::new();
-        let mut finished = None;
-        {
-            let State::Answered(a) = &mut self.state else {
-                return;
-            };
-            if a.left == Some(0) && a.chunked.is_none() {
-                a.inbound.clear();
-                finished = Some(true);
-            } else if let Some(decoder) = a.chunked.as_mut() {
-                let mut body = Vec::new();
-                let fed = decoder.feed(&mut a.inbound, &mut body);
-                if !body.is_empty() {
-                    bodies.push(body);
-                }
-                if fed.is_some() || (a.ended && a.inbound.is_empty()) {
-                    finished = Some(fed == Some(true));
-                }
+        let State::Answered(a) = &mut self.state else {
+            return;
+        };
+        let mut body = Vec::new();
+        // `Some(whole)` once the body ended: at its declared end, or short of it.
+        let finished = if a.left == Some(0) && a.chunked.is_none() {
+            a.inbound.clear();
+            Some(true)
+        } else if let Some(decoder) = a.chunked.as_mut() {
+            match decoder.feed(&mut a.inbound, &mut body) {
+                None if a.ended && a.inbound.is_empty() => Some(false),
+                fed => fed,
+            }
+        } else {
+            let avail = a.inbound.len();
+            let take = a.left.map_or(avail, |l| {
+                usize::try_from(l).map_or(avail, |l| l.min(avail))
+            });
+            body.extend(a.inbound.drain(..take));
+            a.left = a.left.map(|l| l - take as u64);
+            if a.left == Some(0) {
+                Some(true)
+            } else if a.ended && a.inbound.is_empty() {
+                Some(a.left.is_none())
             } else {
-                let avail = a.inbound.len();
-                let take = a.left.map_or(avail, |l| {
-                    usize::try_from(l).map_or(avail, |l| l.min(avail))
-                });
-                let body: Vec<u8> = a.inbound.drain(..take).collect();
-                if !body.is_empty() {
-                    bodies.push(body);
-                }
-                a.left = a.left.map(|l| l - take as u64);
-                if a.left == Some(0) {
-                    finished = Some(true);
-                } else if a.ended && a.inbound.is_empty() {
-                    finished = Some(a.left.is_none());
-                }
+                None
             }
-        }
-        for body in bodies {
-            for chunk in body.chunks(PIECE) {
-                self.push(Item::Body {
-                    flags: 0,
-                    bytes: chunk.to_vec(),
-                });
-            }
+        };
+        if !body.is_empty() {
+            self.queue.body(0, 0, &body.into());
         }
         if let Some(whole) = finished {
             self.state = State::Done;
-            if whole {
-                self.push(Item::End);
-                self.push(Item::Close { abort: false });
-            } else {
-                self.push(Item::Reset(u32::from(u16::from(CloseCode::Protocol))));
-                self.push(Item::Close { abort: true });
-            }
+            self.queue
+                .finish((!whole).then_some(CloseCode::Protocol), !whole);
         }
     }
 
     /// Send one whole message on the open machine.
-    fn send_message(&mut self, text: bool, bytes: Vec<u8>) -> Result<(), Box<Fail>> {
+    fn send_message(&mut self, text: bool, bytes: Vec<u8>) -> Result<(), Fail> {
         let State::Open(open) = &mut self.state else {
-            return Err(Box::new(Fail::failed_because(
+            return Err(Fail::failed_because(
                 failed::F_UNAVAILABLE,
                 "ws: the connection is not open",
-            )));
+            ));
         };
         let message = if text {
-            match String::from_utf8(bytes) {
-                Ok(text) => Message::Text(text.into()),
-                Err(_) => {
-                    return Err(Box::new(Fail::refused_because(
-                        refused::R_INVALID,
-                        "ws: a text message is not UTF-8",
-                    )))
-                }
-            }
+            Message::Text(Utf8Bytes::try_from(bytes).map_err(|_| {
+                Fail::refused_because(refused::R_INVALID, "ws: a text message is not UTF-8")
+            })?)
         } else {
-            Message::Binary(Bytes::from(bytes))
+            Message::Binary(bytes.into())
         };
-        let sent = open.ws.send(message);
-        self.drain_machine();
-        sent.map_err(|e| {
-            Box::new(match e {
-                WsError::Capacity(_) | WsError::Utf8(_) => {
-                    Fail::failed_because(failed::F_LIMIT, "ws: the message is over the ceiling")
-                }
-                _ => Fail::failed_because(failed::F_UNAVAILABLE, "ws: the connection is closed"),
-            })
+        let mut out = Vec::new();
+        let mut wire = Wire::writer(&mut out);
+        let sent = open
+            .ws
+            .write(&mut wire, message)
+            .and_then(|()| open.ws.flush(&mut wire));
+        self.queue.write(out);
+        sent.map_err(|e| match e {
+            WsError::Capacity(_) | WsError::Utf8(_) => {
+                Fail::failed_because(failed::F_LIMIT, "ws: the message is over the ceiling")
+            }
+            _ => Fail::failed_because(failed::F_UNAVAILABLE, "ws: the connection is closed"),
         })
     }
 
-    /// Core sends a piece on `stream`.
+    /// Core sends a piece (a WebSocket conn has the one stream, so its number states nothing).
     pub(crate) fn emit(
         &mut self,
         h: &impl Crypto,
-        stream: u64,
         piece: u32,
         arg: u32,
         bytes: &[u8],
     ) -> Result<(), Fail> {
         self.stock(h)?;
         match piece {
-            E_HEAD => self.open_request(h, bytes),
-            E_BODY => self.body(arg, bytes),
-            E_END => {
-                self.close_frame(CloseCode::Normal, "");
-                Ok(())
-            }
-            E_TRAILERS => Ok(()),
-            E_RESET => {
-                self.close_frame(close_code_of_reset(arg), "");
-                Ok(())
-            }
-            E_REFUSE => {
-                let _head_sent = arg & E_REFUSE_HEAD_SENT != 0;
-                let code = close_code_of_status(arg & 0xFFFF);
-                self.close_frame(code, &cut(bytes));
-                Ok(())
-            }
-            E_CLOSE => {
-                self.farewell(close_code_for(arg));
-                Ok(())
-            }
+            E_HEAD => return self.open_request(h, bytes),
+            E_BODY => return self.body(arg, bytes),
+            E_END => self.close_frame(CloseCode::Normal, Utf8Bytes::default()),
+            E_TRAILERS => {}
+            E_RESET => self.close_frame(close_code_of_reset(arg), Utf8Bytes::default()),
+            // The neutral status is the low 16 bits; the flags above it state nothing a close frame carries.
+            E_REFUSE => self.close_frame(close_code_of_status(arg & 0xFFFF), cut(bytes)),
+            E_CLOSE => self.farewell(close_code_for(arg)),
             _ => {
-                let _ = stream;
-                Err(Fail::refused_because(
+                return Err(Fail::refused_because(
                     refused::R_INVALID,
                     "ws: an emit piece this transport does not know",
                 ))
             }
         }
+        Ok(())
     }
 
     /// `emit(E_HEAD)` on a dialled conn: write the upgrade request.
     fn open_request(&mut self, h: &impl Crypto, head: &[u8]) -> Result<(), Fail> {
-        if self.end == End::Accepted {
-            // The 101 went out in `begin`; a head after it states nothing a websocket carries.
+        if self.masks.is_none() {
+            // An accepted end: the 101 went out in `begin`; a head after it states nothing a websocket carries.
             return Ok(());
         }
         if !matches!(self.state, State::Idle) {
@@ -954,12 +889,13 @@ impl Session {
         };
         #[cfg(not(feature = "test-seeded"))]
         let key = drawn;
-        let (mut wire, offered) = handshake::request(head, &key)?;
+        // The accept is worked out before the request is built: a host that cannot hash leaves no request, which
+        // can carry credentials, behind.
         let digest = h.sha1(&handshake::accept_input(key.as_bytes()))?;
         let expected = handshake::accept_value(&digest);
-        self.push(Item::Opened);
-        self.push_write(&wire);
-        wipe(&mut wire);
+        let (wire, offered) = handshake::request(head, &key)?;
+        self.queue.push(Item::Opened);
+        self.queue.write(wire);
         self.state = State::Dialling(Dial {
             expected,
             offered,
@@ -1015,86 +951,71 @@ impl Session {
             dial.held.push((text, whole));
             return Ok(());
         }
-        self.send_message(text, whole).map_err(|e| *e)
+        self.send_message(text, whole)
     }
 
-    /// Send a close frame (once) with `code` and `reason`, if the machine is open.
-    fn close_frame(&mut self, code: CloseCode, reason: &str) {
+    /// Send a close frame (once) with `code` and `reason`, if the machine is open and its inbound frames did
+    /// not fail.
+    fn close_frame(&mut self, code: CloseCode, reason: Utf8Bytes) {
         let State::Open(open) = &mut self.state else {
             return;
         };
-        if open.closing || open.failed.is_some() {
+        if open.failed.is_some() {
             return;
         }
-        open.closing = true;
         open.message.clear();
-        let frame = CloseFrame {
-            code,
-            reason: reason.to_owned().into(),
-        };
-        let _ = open.ws.close(Some(frame));
-        let _ = open.ws.flush();
-        self.drain_machine();
+        let wire = open.close(code, reason);
+        self.queue.write(wire);
     }
 
     /// `emit(E_CLOSE)`: core ends the conn by its own decision. The answer is WRITE* only: the bytes already
     /// owed to the far end, then the close frame; nothing else is called on the session afterwards.
     fn farewell(&mut self, code: CloseCode) {
-        let writes: VecDeque<Item> = std::mem::take(&mut self.queue)
-            .into_iter()
-            .filter(|item| matches!(item, Item::Write(_)))
-            .collect();
-        self.queued = writes.iter().map(Item::weight).sum();
-        self.queue = writes;
-        self.close_frame(code, "");
+        self.queue
+            .items
+            .retain(|item| matches!(item, Item::Write(_)));
+        self.queue.bytes = self.queue.items.iter().map(Item::weight).sum();
+        self.close_frame(code, Utf8Bytes::default());
         if !matches!(self.state, State::Open(_)) {
             self.state = State::Done;
         }
     }
 
-    /// The WAKE_AT time passed: read what the machine still holds, write what was queued.
+    /// The WAKE_AT time passed: read what was left unread, write what was queued.
     pub(crate) fn timer(&mut self, h: &impl Crypto) -> Result<(), Fail> {
         self.stock(h)?;
-        self.pump();
+        self.pump(&[]);
         Ok(())
     }
 
     /// Write as many queued items as the answer takes. What does not fit stays queued, with the wake that writes
-    /// it asked for in this same answer.
-    pub(crate) fn flush(&mut self, now_ns: u64, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// it asked for in this same answer (the only time the clock is read).
+    pub(crate) fn flush(&mut self, h: &Host, out: &mut Out<'_>) {
         // A queue that may not fit one answer asks for its wake first: the record is small, and a flush that
         // filled the buffer could not write it afterwards.
-        let wake = self.more || (self.queue.len() > 1 && self.queued > FITS);
-        if wake
-            && out
-                .put_pod(tag::WAKE_AT, &WakeAt { mono_ns: now_ns })
-                .is_err()
-        {
-            return Ok(());
+        let wake = self.more || (self.queue.items.len() > 1 && self.queue.bytes > FITS);
+        if wake && wake_now(h, out).is_err() {
+            return;
         }
         loop {
-            while let Some(item) = self.queue.front() {
-                if item.put(out).is_err() {
-                    break;
-                }
-                let Some(mut sent) = self.queue.pop_front() else {
-                    break;
-                };
-                self.queued = self.queued.saturating_sub(sent.weight());
-                if let Item::Write(bytes) = &mut sent {
-                    wipe(bytes);
-                }
+            while self
+                .queue
+                .items
+                .front()
+                .is_some_and(|item| item.put(out).is_ok())
+            {
+                self.queue.pop();
             }
             // Reading stopped at the high-water mark and the queue drained: read on while the answer has room.
-            if self.queue.is_empty() && self.more {
-                self.pump();
-                if !self.queue.is_empty() {
-                    continue;
-                }
+            if !(self.queue.items.is_empty() && self.more) {
+                break;
             }
-            break;
+            self.pump(&[]);
+            if self.queue.items.is_empty() {
+                break;
+            }
         }
-        let backed_up = !self.queue.is_empty() || self.more;
+        let backed_up = !self.queue.items.is_empty() || self.more;
         if backed_up && !self.paused && out.put(tag::PAUSE, b"").is_ok() {
             self.paused = true;
         } else if !backed_up && self.paused && out.put(tag::RESUME, b"").is_ok() {
@@ -1103,32 +1024,40 @@ impl Session {
         if backed_up && !wake {
             // The buffer filled below the estimate, so the wake could not go before the items: it goes after
             // them if it fits.
-            let _ = out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns: now_ns });
+            let _ = wake_now(h, out);
         }
-        Ok(())
     }
 
     /// `emit(E_CLOSE)`'s answer: the queued WRITEs, no other record; what does not fit is dropped (the conn is
     /// closing).
     pub(crate) fn flush_close(&mut self, out: &mut Out<'_>) {
-        while let Some(mut item) = self.queue.pop_front() {
-            if item.put(out).is_err() {
-                break;
-            }
-            if let Item::Write(bytes) = &mut item {
-                wipe(bytes);
-            }
+        while self
+            .queue
+            .items
+            .front()
+            .is_some_and(|item| item.put(out).is_ok())
+        {
+            self.queue.pop();
         }
-        self.queue.clear();
-        self.queued = 0;
+        self.queue = Queue::default();
     }
 
     /// Take the whole queue (tests drive the session without an answer buffer).
     #[cfg(test)]
     pub(crate) fn take(&mut self) -> Vec<Item> {
-        self.queued = 0;
-        self.queue.drain(..).collect()
+        self.queue.bytes = 0;
+        self.queue.items.drain(..).collect()
     }
+}
+
+/// Ask core for the `timer` call at once: the one place the clock is read.
+fn wake_now(h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
+    out.put_pod(
+        tag::WAKE_AT,
+        &WakeAt {
+            mono_ns: h.mono_ns(),
+        },
+    )
 }
 
 /// The nested head records of an answer: H_STATUS, then its lines as PAIR* (names lowercase).
