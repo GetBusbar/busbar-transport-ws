@@ -537,3 +537,46 @@ fn an_accepted_end_draws_no_masks() {
     s.emit(&host, E_BODY, MSG_TEXT | MSG_FIN, b"out").unwrap();
     s.timer(&host).unwrap();
 }
+
+/// A whole binary message of 600 KiB whose every byte is `mark`.
+fn marked(mark: u8) -> Vec<u8> {
+    frame(true, 2, &vec![mark; 600 * 1024])
+}
+
+/// The mark of each message the queue holds whole, in order (read off its last fragment).
+fn marks(items: &[Item]) -> Vec<u8> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Body { flags, bytes } if flags & MSG_FIN != 0 => bytes.last().copied(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn reading_stops_at_the_high_water_mark_and_the_timer_reads_what_was_left() {
+    let mut s = accepted(0);
+    // Three messages in one read: the second takes the queue over the mark, the third stays unread.
+    s.ingest(&Example, &[marked(1), marked(2), marked(3)].concat())
+        .unwrap();
+    assert_eq!(marks(&s.take()), [1, 2]);
+    s.timer(&Example).unwrap();
+    assert_eq!(marks(&s.take()), [3]);
+    s.timer(&Example).unwrap();
+    assert!(s.take().is_empty(), "nothing is read twice");
+}
+
+#[test]
+fn bytes_that_arrive_while_reading_is_stopped_are_read_behind_what_was_left() {
+    let mut s = accepted(0);
+    // The third message stops halfway: its first half is left unread at the mark.
+    let third = marked(3);
+    let (half, rest) = third.split_at(third.len() / 2);
+    s.ingest(&Example, &[marked(1), marked(2), half.to_vec()].concat())
+        .unwrap();
+    assert_eq!(marks(&s.take()), [1, 2]);
+    s.ingest(&Example, &[rest.to_vec(), marked(4)].concat())
+        .unwrap();
+    assert_eq!(marks(&s.take()), [3, 4]);
+}
