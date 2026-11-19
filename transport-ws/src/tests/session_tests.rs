@@ -111,7 +111,7 @@ fn bytes_that_rode_in_with_the_head_are_the_first_message() {
         items[1],
         Item::Body {
             flags: MSG_TEXT | MSG_FIN,
-            bytes: b"hi".to_vec()
+            bytes: Bytes::from_static(b"hi")
         }
     );
 }
@@ -126,11 +126,11 @@ fn text_and_binary_messages_keep_their_kind() {
         [
             Item::Body {
                 flags: MSG_TEXT | MSG_FIN,
-                bytes: b"hello".to_vec()
+                bytes: Bytes::from_static(b"hello")
             },
             Item::Body {
                 flags: MSG_BINARY | MSG_FIN,
-                bytes: vec![0, 1, 2]
+                bytes: Bytes::from_static(&[0, 1, 2])
             },
         ]
     );
@@ -148,7 +148,7 @@ fn a_fragmented_message_arrives_whole_and_a_ping_between_is_answered() {
         items[1],
         Item::Body {
             flags: MSG_TEXT | MSG_FIN,
-            bytes: b"abcd".to_vec()
+            bytes: Bytes::from_static(b"abcd")
         }
     );
 }
@@ -182,7 +182,7 @@ fn a_code_point_split_across_fragments_is_accepted() {
         s.take(),
         [Item::Body {
             flags: MSG_TEXT | MSG_FIN,
-            bytes: "\u{20ac}".as_bytes().to_vec()
+            bytes: Bytes::from_static("\u{20ac}".as_bytes())
         }]
     );
 }
@@ -219,12 +219,12 @@ fn a_protocol_break_fails_with_1002() {
 #[test]
 fn a_message_core_sends_goes_out_as_one_frame() {
     let mut s = accepted(0);
-    s.emit(&Example, STREAM, E_BODY, MSG_TEXT, b"he").unwrap();
+    s.emit(&Example, E_BODY, MSG_TEXT, b"he").unwrap();
     assert!(s.take().is_empty(), "held until its last fragment");
-    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"llo")
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, b"llo")
         .unwrap();
     assert_eq!(s.take(), [Item::Write(server_frame(1, b"hello"))]);
-    s.emit(&Example, STREAM, E_BODY, MSG_BINARY | MSG_FIN, &[1, 2])
+    s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[1, 2])
         .unwrap();
     assert_eq!(s.take(), [Item::Write(server_frame(2, &[1, 2]))]);
 }
@@ -233,7 +233,7 @@ fn a_message_core_sends_goes_out_as_one_frame() {
 fn a_text_message_that_is_not_utf8_is_refused_not_sent() {
     let mut s = accepted(0);
     let fail = s
-        .emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"\xff")
+        .emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, b"\xff")
         .unwrap_err();
     assert_eq!(fail.code(), refused::R_INVALID);
     assert!(s.take().is_empty());
@@ -243,7 +243,7 @@ fn a_text_message_that_is_not_utf8_is_refused_not_sent() {
 fn a_message_over_the_ceiling_is_not_buffered() {
     let mut s = accepted(4);
     let fail = s
-        .emit(&Example, STREAM, E_BODY, MSG_BINARY | MSG_FIN, &[0; 5])
+        .emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[0; 5])
         .unwrap_err();
     assert_eq!(fail.code(), failed::F_LIMIT);
 }
@@ -273,7 +273,7 @@ fn core_ending_the_conn_writes_the_close_frame_its_reason_maps_to() {
         (t::CR_TIMEOUT, 1013),
     ] {
         let mut s = accepted(0);
-        s.emit(&Example, 0, E_CLOSE, reason, b"").unwrap();
+        s.emit(&Example, E_CLOSE, reason, b"").unwrap();
         let items = s.take();
         assert!(
             items.iter().all(|i| matches!(i, Item::Write(_))),
@@ -286,8 +286,7 @@ fn core_ending_the_conn_writes_the_close_frame_its_reason_maps_to() {
 #[test]
 fn a_refusal_after_the_101_is_a_close_frame_with_the_status_mapped_and_the_text_cut() {
     let mut s = accepted(0);
-    s.emit(&Example, STREAM, E_REFUSE, 403, b"no entry")
-        .unwrap();
+    s.emit(&Example, E_REFUSE, 403, b"no entry").unwrap();
     let items = s.take();
     let [Item::Write(wire)] = items.as_slice() else {
         panic!("one write: {items:?}")
@@ -298,7 +297,6 @@ fn a_refusal_after_the_101_is_a_close_frame_with_the_status_mapped_and_the_text_
     let mut s = accepted(0);
     s.emit(
         &Example,
-        STREAM,
         E_REFUSE,
         503 | E_REFUSE_HEAD_SENT,
         &vec![b'x'; 400],
@@ -315,7 +313,7 @@ fn a_refusal_after_the_101_is_a_close_frame_with_the_status_mapped_and_the_text_
 #[test]
 fn the_end_of_the_stream_sends_a_normal_close() {
     let mut s = accepted(0);
-    s.emit(&Example, STREAM, E_END, 0, b"").unwrap();
+    s.emit(&Example, E_END, 0, b"").unwrap();
     assert_eq!(close_code(&s.take()), Some(1000));
 }
 
@@ -340,7 +338,7 @@ fn answer_101() -> Vec<u8> {
 fn a_dial_writes_its_request_and_opens_stream_one() {
     let mut s = Session::dialled(0);
     assert!(s.take().is_empty(), "nothing goes out before the head");
-    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.emit(&Example, E_HEAD, 0, &dial_head()).unwrap();
     let items = s.take();
     assert_eq!(items[0], Item::Opened);
     let Item::Write(wire) = &items[1] else {
@@ -357,7 +355,7 @@ fn a_dial_writes_its_request_and_opens_stream_one() {
 #[test]
 fn a_dials_101_opens_the_session_and_what_follows_is_frames() {
     let mut s = Session::dialled(0);
-    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.emit(&Example, E_HEAD, 0, &dial_head()).unwrap();
     s.take();
     // The answer arrives in two reads; a message rides behind the head.
     let mut wire = answer_101();
@@ -372,7 +370,7 @@ fn a_dials_101_opens_the_session_and_what_follows_is_frames() {
         items[1],
         Item::Body {
             flags: MSG_TEXT | MSG_FIN,
-            bytes: b"hi".to_vec()
+            bytes: Bytes::from_static(b"hi")
         }
     );
 }
@@ -380,9 +378,9 @@ fn a_dials_101_opens_the_session_and_what_follows_is_frames() {
 #[test]
 fn messages_written_before_the_101_go_out_after_it() {
     let mut s = Session::dialled(0);
-    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.emit(&Example, E_HEAD, 0, &dial_head()).unwrap();
     s.take();
-    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"early")
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, b"early")
         .unwrap();
     assert!(s.take().is_empty(), "held");
     s.ingest(&Example, &answer_101()).unwrap();
@@ -397,7 +395,7 @@ fn messages_written_before_the_101_go_out_after_it() {
 #[test]
 fn a_101_with_the_wrong_accept_fails_the_exchange() {
     let mut s = Session::dialled(0);
-    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.emit(&Example, E_HEAD, 0, &dial_head()).unwrap();
     s.take();
     let bad = String::from_utf8(answer_101())
         .unwrap()
@@ -409,7 +407,7 @@ fn a_101_with_the_wrong_accept_fails_the_exchange() {
 #[test]
 fn a_refused_upgrade_hands_up_its_head_and_body() {
     let mut s = Session::dialled(0);
-    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.emit(&Example, E_HEAD, 0, &dial_head()).unwrap();
     s.take();
     s.ingest(
         &Example,
@@ -422,7 +420,7 @@ fn a_refused_upgrade_hands_up_its_head_and_body() {
         items[1],
         Item::Body {
             flags: 0,
-            bytes: b"nope".to_vec()
+            bytes: Bytes::from_static(b"nope")
         }
     );
     assert_eq!(&items[2..], [Item::End, Item::Close { abort: false }]);
@@ -431,7 +429,7 @@ fn a_refused_upgrade_hands_up_its_head_and_body() {
 #[test]
 fn a_dial_the_carrier_ends_before_the_answer_fails() {
     let mut s = Session::dialled(0);
-    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.emit(&Example, E_HEAD, 0, &dial_head()).unwrap();
     s.take();
     s.ingest(&Example, b"HTTP/1.1 101 ").unwrap();
     assert!(s.ingest(&Example, b"").is_err());
@@ -484,22 +482,22 @@ fn read_masked(wire: &[u8]) -> ([u8; 4], Vec<u8>) {
 #[test]
 fn a_dialled_frames_masks_are_the_hosts_bytes_one_fresh_mask_per_frame() {
     let mut s = Session::dialled(0);
-    s.emit(&Example, 0, E_HEAD, 0, &dial_head()).unwrap();
+    s.emit(&Example, E_HEAD, 0, &dial_head()).unwrap();
     s.take();
-    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"one")
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, b"one")
         .unwrap();
-    s.emit(&Example, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"two")
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, b"two")
         .unwrap();
     s.ingest(&Example, &answer_101()).unwrap();
-    let writes: Vec<Vec<u8>> = s
+    let wire: Vec<u8> = s
         .take()
-        .into_iter()
+        .iter()
         .filter_map(|i| match i {
-            Item::Write(w) => Some(w),
+            Item::Write(w) => Some(w.as_slice()),
             _ => None,
         })
-        .collect();
-    let wire: Vec<u8> = writes.concat();
+        .collect::<Vec<_>>()
+        .concat();
     let (first, payload) = read_masked(&wire);
     assert_eq!(payload, b"one");
     let (second, payload) = read_masked(&wire[6 + 3..]);
@@ -524,7 +522,7 @@ fn a_host_that_cannot_draw_masks_fails_the_dial_never_a_predictable_mask() {
     let broken = HostMasks {
         failure: Some(Fail::failed_because(failed::F_UNAVAILABLE, "no entropy")),
     };
-    let fail = s.emit(&broken, 0, E_HEAD, 0, &dial_head()).unwrap_err();
+    let fail = s.emit(&broken, E_HEAD, 0, &dial_head()).unwrap_err();
     assert_eq!(fail.code(), failed::F_UNAVAILABLE);
     assert!(s.take().is_empty(), "no request goes out");
 }
@@ -536,7 +534,6 @@ fn an_accepted_end_draws_no_masks() {
     let mut s = Session::accept(&host, &head(&good(), &[]), b"", 0).unwrap();
     s.take();
     s.ingest(&host, &frame(true, 9, b"p")).unwrap();
-    s.emit(&host, STREAM, E_BODY, MSG_TEXT | MSG_FIN, b"out")
-        .unwrap();
+    s.emit(&host, E_BODY, MSG_TEXT | MSG_FIN, b"out").unwrap();
     s.timer(&host).unwrap();
 }

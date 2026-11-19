@@ -20,7 +20,7 @@ mod session;
 mod settings;
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{Out, Writer};
@@ -96,7 +96,7 @@ impl Transport for Ws {
                 ))
             }
         };
-        session.flush(h.mono_ns(), out)?;
+        session.flush(h, out);
         Ok(session)
     }
 
@@ -109,7 +109,8 @@ impl Transport for Ws {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         s.ingest(h, bytes.get())?;
-        s.flush(h.mono_ns(), out)
+        s.flush(h, out);
+        Ok(())
     }
 
     /// A piece from core: a message fragment, the upgrade head (ROLE_CLIENT), or the close, reset and refusal
@@ -118,25 +119,26 @@ impl Transport for Ws {
         &self,
         h: &Host,
         s: &mut Session,
-        stream: u64,
+        _stream: u64,
         piece: u32,
         arg: u32,
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        s.emit(h, stream, piece, arg, bytes.get())?;
+        s.emit(h, piece, arg, bytes.get())?;
         if piece == tp::E_CLOSE {
             s.flush_close(out);
-            Ok(())
         } else {
-            s.flush(h.mono_ns(), out)
+            s.flush(h, out);
         }
+        Ok(())
     }
 
     /// The WAKE_AT time passed: write what an earlier answer could not hold.
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
         s.timer(h)?;
-        s.flush(h.mono_ns(), out)
+        s.flush(h, out);
+        Ok(())
     }
 
     /// The ALPN ids the dial offers: `http/1.1` (a websocket upgrade is an HTTP/1.1 exchange). The accepted
