@@ -21,8 +21,8 @@ use busbar_plugin_abi::host::{Hash, Host, HostExt};
 use busbar_plugin_abi::records::{tag as rec, Full, Out, U32Rec, Writer};
 use busbar_plugin_abi::transport::{
     tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
-    CLOSE_GRACEFUL, CR_DRAIN, CR_NORMAL, MSG_BINARY, MSG_FIN, MSG_TEXT, RESET_STALLED,
-    SH_END_STREAM,
+    CLOSE_GRACEFUL, CR_DRAIN, CR_NORMAL, CR_REVOKED, CR_TIMEOUT, MSG_BINARY, MSG_FIN, MSG_TEXT,
+    RESET_STALLED, SH_END_STREAM,
 };
 use tungstenite::error::ProtocolError;
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -364,6 +364,8 @@ fn close_code_for(reason: u32) -> CloseCode {
     match reason {
         CR_NORMAL => CloseCode::Normal,
         CR_DRAIN => CloseCode::Restart,
+        CR_REVOKED => CloseCode::Policy,
+        CR_TIMEOUT => CloseCode::Again,
         _ => CloseCode::Error,
     }
 }
