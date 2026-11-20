@@ -7,7 +7,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use busbar_plugin_abi::records::{tag, Reply, Writer};
-use busbar_plugin_abi::transport::E_REFUSE_HEAD_SENT;
+use busbar_plugin_abi::transport::{CR_REVOKED, CR_TIMEOUT, E_REFUSE_HEAD_SENT};
 
 use super::*;
 
@@ -285,7 +285,12 @@ fn a_big_inbound_message_is_cut_into_records_with_fin_on_the_last() {
 
 #[test]
 fn core_ending_the_conn_writes_the_close_frame_its_reason_maps_to() {
-    for (reason, code) in [(CR_DRAIN, 1012), (CR_NORMAL, 1000)] {
+    for (reason, code) in [
+        (CR_DRAIN, 1012),
+        (CR_NORMAL, 1000),
+        (CR_REVOKED, 1008),
+        (CR_TIMEOUT, 1013),
+    ] {
         let mut s = accepted(0);
         s.emit(&Example, E_CLOSE, reason, &[b""]).unwrap();
         let items = s.take();
