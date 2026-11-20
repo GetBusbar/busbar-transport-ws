@@ -119,8 +119,7 @@ fn pack(plugins: &Path) -> PathBuf {
 /// `busbar --list-plugins` over a minimal config whose plugins directory is `plugins`: whether the
 /// command succeeded, and its whole output.
 fn run_list(work: &Path, plugins: &Path) -> (bool, String) {
-    // Core reads the providers catalog beside the config; an empty one is a valid catalog.
-    std::fs::write(work.join("providers.yaml"), "{}\n").expect("write providers.yaml");
+    // No providers file: core needs none beside the config (an absent default is an empty catalog).
     let config = work.join("config.yaml");
     std::fs::write(
         &config,

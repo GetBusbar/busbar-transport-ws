@@ -89,7 +89,7 @@ fn close_code(items: &[Item]) -> Option<u16> {
 }
 
 #[test]
-fn an_upgrade_is_answered_with_the_101_and_the_planes_lines() {
+fn an_upgrade_is_answered_with_the_101_and_the_supplied_lines() {
     let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
     let mut s = Session::accept(&Example, &bytes, b"", 0).unwrap();
     let items = s.take();
