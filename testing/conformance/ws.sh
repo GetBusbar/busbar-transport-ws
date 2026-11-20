@@ -3,15 +3,12 @@
 # Copyright (C) 2026 Busbar Inc and contributors
 #
 # The `ws` suite of testing/conformance/suites.tsv: Autobahn|Testsuite (RFC 6455) through this repo's OWN
-# harness (testing/ws-conformance), in four legs, and one verdict:
+# harness (testing/ws-conformance), in six live runs and one verdict:
 #   1. CONTROL           Autobahn's own testee server, a known-good third-party peer       (run.sh --control)
 #   2. NEGATIVE CONTROL  the same server behind a corrupting relay, MUST be red              (run.sh --negative-control)
-#   3. SUBJECT           core's published test-harness build at .busbar-ref with this repo's packaged cdylib
-#                        (harness-signed), the http transport and the memory store dropped in, over core's
-#                        harness ws echo route                                                (run.sh --subject)
-#   4. MUTANT            the same host over the echo route's mutant (one byte of the first echoed message
-#                        flipped), MUST be red                                                (run.sh --mutant)
-# All four always run. `pass` only when all four hold; a subject that cannot be booted is `fail` (armed).
+#   3–4. SUBJECT         SDK native host target, linked + production-admitted signed drop-in     (run.sh --subject)
+#   5–6. MUTANT          both images with actual first-message corruption, MUST be caught        (run.sh --mutant)
+# All six always run. Host target; kernel not present. Missing inputs are failures, never a linked fallback.
 # Writes $CONFORMANCE_OUT/verdict.json. Nothing here builds anything (busbar-transport-ws #11): no core build, no
 # cargo, no Python, no Node. Autobahn runs from its pinned, cached image (the ws instrument at
 # /opt/busbar-conformance/ws, busbar-release ci/instruments.tsv); needs docker, jq and curl on the runner.
@@ -23,7 +20,7 @@ say() { printf 'ws: %s\n' "$*" >&2; }
 
 tools_rc=0
 [ -f /opt/busbar-conformance/ws/image-id ] && [ -f /opt/busbar-conformance/ws/autobahn-testsuite.tar.gz ] || tools_rc=1
-for t in docker jq curl; do command -v "$t" >/dev/null 2>&1 || { say "$t is not on PATH"; tools_rc=1; }; done
+for t in docker jq curl timeout sha256sum; do command -v "$t" >/dev/null 2>&1 || { say "$t is not on PATH"; tools_rc=1; }; done
 
 export WS_REPORTS_DIR="$CONFORMANCE_OUT/reports"
 rm -rf "$WS_REPORTS_DIR"
@@ -51,6 +48,6 @@ else
   [ "$m_rc" -eq 0 ] || add "the mutant was not graded red as required (exit $m_rc)$(reason_of mutant): the suite cannot fail because of the subject"
 fi
 if [ -n "$why" ]; then st=fail; else st=pass; fi
-jq -n --arg st "$st" --arg why "$why" '{suite:"ws", status:$st, armed:true, standard:"RFC 6455 WebSocket Protocol (Autobahn|Testsuite)", plan:"Autobahn|Testsuite fuzzingclient, full default case set", spec_version:"autobahn-testsuite 25.10.1"} + (if $why == "" then {} else {reason:$why} end)' > "$CONFORMANCE_OUT/verdict.json"
+jq -n --arg st "$st" --arg why "$why" '{suite:"ws", status:$st, armed:true, subject:"host target; kernel not present", images:["linked","signed-drop-in"], standard:"RFC 6455 WebSocket Protocol (Autobahn|Testsuite)", plan:"Autobahn|Testsuite fuzzingclient, full default case set, independent reference and relay controls, normal and mutant for both images", spec_version:"autobahn-testsuite 25.10.1"} + (if $why == "" then {} else {reason:$why} end)' > "$CONFORMANCE_OUT/verdict.json"
 cat "$CONFORMANCE_OUT/verdict.json"
 [ "$st" = pass ]

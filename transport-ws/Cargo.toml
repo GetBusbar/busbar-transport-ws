@@ -43,3 +43,8 @@ sonic-rs = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+busbar-plugin-test = { workspace = true, features = ["target-native-stream"] }
+
+[[example]]
+name = "native_ws_target"
+path = "../testing/ws-conformance/native_target.rs"

@@ -2,43 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Busbar Inc and contributors
 #
-# WebSocket conformance harness driver: Autobahn|Testsuite against busbar's ws transport as core runs it: core's
-# published binary at .busbar-ref with this repository's packaged cdylib dropped in, following the same
-# control-always + subject-armed-or-red shape as the other protocol suites, plus the subject's own negative
-# control (--mutant).
-#
-# NOTHING HERE BUILDS ANYTHING (busbar-transport-ws #11): no cargo, no core build, no Python, no Node (BLD-6).
-# Autobahn runs from its own published image, pinned by digest and cached as the ws instrument (busbar-release
-# ci/instruments.tsv `ws`, ci/instruments/ws-stage.sh): /opt/busbar-conformance/ws/{autobahn-testsuite.tar.gz,
-# image-id}. Reports are judged by bin/judge.sh (jq). Docker, jq and curl are on the runner.
-#
-# MODES
-#   --selftest          the judge's own fixtures and the captured reports (no live protocol evaluation)
-#   --control           Autobahn's fuzzingclient against Autobahn's own testee server (`wstest -m testeeserver`, the
-#                       reference implementation, from the same pinned image): a known-good third-party peer that
-#                       shares nothing with busbar
-#   --negative-control  Autobahn against a deliberately broken peer: the same testee server behind a relay (busybox
-#                       tcpsvd + nc, pinned by digest) that rewrites every `*` byte the server sends into `#`, so the
-#                       echo of Autobahn's `*`-filled payloads comes back corrupted; MUST be RED, and the report must
-#                       show a FAILED echo/UTF-8/message-size case (1.*, 6.*, 9.*) of the broken peer
-#   --subject           Autobahn against core (the harness build) with this repository's harness-signed pack, the
-#                       http transport and the memory store dropped in, over core's harness ws echo route; ARMED OR RED
-#   --mutant            the same boot over the echo route's mutant (one byte of the first echoed message flipped);
-#                       the suite MUST report failures, or the subject proves nothing
-#
-# THE SUBJECT'S INPUTS (exported by busbar-release ci/conformance.yml): BUSBAR_TEST_HARNESS_BIN and
-# BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY (core's test-harness build at .busbar-ref and this job's throwaway key),
-# BUSBAR_CONFORMANCE_SELF_PACK (this repository's suite library, packed and harness-signed),
-# BUSBAR_CONFORMANCE_PACK_BUSBAR_TRANSPORT_HTTP and BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY
-# (testing/conformance/plugins). Any one missing is a FAILURE that names it.
-#
-# THE CORE FIXTURE IT NEEDS (core ask, busbar-transport-ws #11): with BUSBAR_TEST_HARNESS_WS_ECHO=<path> in its
-# environment, the harness build serves an unauthenticated WebSocket upgrade route at <path> whose session echoes
-# every message back unchanged (text stays text, binary stays binary, Autobahn's 16 MiB messages included), and at
-# <path>-mutant the same with one byte of the first echoed message flipped. It needs core to serve MIN-3 transports
-# on its listener (W2-SW-TRANSPORT). Until core at .busbar-ref has both, the subject and mutant legs are RED and say
-# why.
-#
+# WebSocket conformance through the SDK native host target: kernel not present.
+# The independent Autobahn reference and corrupting relay remain separate controls.
+# --subject runs linked + signed-drop-in images; --mutant runs both images with real echo corruption.
+# Every leg uses the complete pinned Autobahn case set. Nothing in this script builds code.
+# Required CI inputs: BUSBAR_WS_NATIVE_TARGET (native_ws_target example), BUSBAR_CONFORMANCE_SELF_PACK,
+# BUSBAR_PLUGIN_CDYLIB_SHA256 (recorded by the unseeded build), and BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY.
+# The binary admits signed bytes with production trust, then drives the same bounded native TransportPort
+# as the linked twin. Missing inputs, crashes, missing mutations and failed joined shutdown are failures.
 # SCOPE: busbar's ws transport does not negotiate RFC 7692 permessage-deflate, so Autobahn scores every case in
 # groups 12/13 `UNIMPLEMENTED` against it, correctly. The judge counts that as its own outcome (see bin/judge.sh).
 set -euo pipefail
@@ -55,7 +26,7 @@ ECHO_PATH=/ws-echo
 CONTROL_PORT=19101
 BROKEN_ECHO_PORT=19102
 BROKEN_PORT=19103
-CORE_PORT=19104
+SUBJECT_ADDR=""
 COMMIT="${CI_COMMIT_SHA:-${GITHUB_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo local)}}"
 
 mode="${1:---selftest}"
@@ -66,16 +37,27 @@ work=""
 AUTOBAHN=""
 
 stop_core() {
+  local rc=0 n
   if [ -n "$core_pid" ]; then
-    kill "$core_pid" 2>/dev/null || true
-    wait "$core_pid" 2>/dev/null || true
+    touch "$work/stop"
+    for n in $(seq 1 200); do
+      kill -0 "$core_pid" 2>/dev/null || break
+      sleep 0.05
+    done
+    if kill -0 "$core_pid" 2>/dev/null; then
+      echo 'RED: native target did not join its threads on shutdown' >&2
+      kill -KILL "$core_pid" 2>/dev/null || true
+      rc=1
+    fi
+    wait "$core_pid" || rc=1
     core_pid=""
   fi
-  if [ -n "$work" ] && [ -f "$work/busbar.log" ]; then
-    mkdir -p "$REPORTS_DIR/$tag" && cp "$work/busbar.log" "$REPORTS_DIR/$tag/busbar.log" || true
-    echo "== $mode core log (tail) ==" >&2
-    tail -n 60 "$work/busbar.log" >&2 || true
+  if [ -n "$work" ]; then
+    mkdir -p "$REPORTS_DIR/$tag"
+    [ ! -f "$work/native.log" ] || cp "$work/native.log" "$REPORTS_DIR/$tag/native.log"
+    [ ! -f "$work/native.json" ] || cp "$work/native.json" "$REPORTS_DIR/$tag/native.json"
   fi
+  return "$rc"
 }
 cleanup() {
   local status=$?
@@ -85,7 +67,7 @@ cleanup() {
     docker logs "$c" >"$REPORTS_DIR/$tag/$c.log" 2>&1 || true
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
-  stop_core
+  stop_core || true
   [ -z "$work" ] || rm -rf "$work"
   return "$status"
 }
@@ -140,7 +122,7 @@ wait_ws() {
 
 # run_autobahn <agent> <url> <tag>: the fuzzingclient, full default case set, report at $REPORTS_DIR/<tag>.
 run_autobahn() {
-  local agent="$1" url="$2" out="$REPORTS_DIR/$3" cfg rc=0
+  local agent="$1" url="$2" out="$REPORTS_DIR/$3" cfg rc=0 name="ws-conf-$$-$3-fuzzer"
   # Called in an `||` list, where Bash disables errexit: refuse an unwritable destination up front, and never
   # grade a stale index.json as this run's.
   mkdir -p "$out" || return 1
@@ -149,7 +131,8 @@ run_autobahn() {
   cfg="$(mktemp -d)"
   sed -e "s|__AGENT__|$agent|" -e "s|__URL__|$url|" "$ROOT/config/fuzzingclient.json.tmpl" >"$cfg/fuzzingclient.json"
   chmod -R a+rX "$cfg"
-  docker run --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$cfg:/config:ro" -v "$out:/reports" \
+  containers+=("$name")
+  timeout 7250 docker run --rm --name "$name" --network host -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$cfg:/config:ro" -v "$out:/reports" \
     --entrypoint wstest "$AUTOBAHN" -m fuzzingclient -s /config/fuzzingclient.json || rc=$?
   rm -rf "$cfg"
   return "$rc"
@@ -175,40 +158,104 @@ graded_red() {
   fi
 }
 
-# boot_core: the subject host. Sets core_pid and work; returns 1 with the reason in $REPORTS_DIR/$tag/reason.
+# boot_core <image> <normal|mutant>: numeric ready address appears only after admission/open/listen.
 boot_core() {
-  local why="" v
+  local why="" v n
   mkdir -p "$REPORTS_DIR/$tag"
-  for v in BUSBAR_TEST_HARNESS_BIN BUSBAR_CONFORMANCE_SELF_PACK BUSBAR_CONFORMANCE_PACK_BUSBAR_TRANSPORT_HTTP BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY; do
-    [ -n "$why" ] || [ -f "${!v:-}" ] || why="$v names no file (busbar-release ci/conformance.yml exports it; see its log and ci-reports/conformance-plugins.json)"
+  for v in BUSBAR_WS_NATIVE_TARGET BUSBAR_CONFORMANCE_SELF_PACK; do
+    [ -n "$why" ] || [ -f "${!v:-}" ] || why="$v names no file"
   done
-  [ -n "$why" ] || [ -n "${BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY:-}" ] \
-    || why="BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY is empty (ci/conformance.yml exports the job key's public half beside BUSBAR_TEST_HARNESS_BIN)"
+  [ -n "$why" ] || [ -x "${BUSBAR_WS_NATIVE_TARGET:-}" ] || why="BUSBAR_WS_NATIVE_TARGET is not executable"
+  [ -n "$why" ] || [ -n "${BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY:-}" ] || why="missing harness public key"
+  [ -n "$why" ] || [[ "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || why="missing independent build SHA256"
   if [ -n "$why" ]; then printf '%s\n' "$why" >"$REPORTS_DIR/$tag/reason"; echo "RED: $why" >&2; return 1; fi
   work="$(mktemp -d)"
-  mkdir -p "$work/plugins"
-  cp "$BUSBAR_CONFORMANCE_SELF_PACK" "$BUSBAR_CONFORMANCE_PACK_BUSBAR_TRANSPORT_HTTP" "$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" "$work/plugins/"
-  cat >"$work/config.yaml" <<EOF
-listen: "127.0.0.1:$CORE_PORT"
-store: { module: memory }
-plugins:
-  enabled: true
-  dir: $work/plugins
-EOF
-  echo "subject: core harness build $(sha256sum <"$BUSBAR_TEST_HARNESS_BIN" | cut -c1-16) + $(basename "$BUSBAR_CONFORMANCE_SELF_PACK") $(sha256sum <"$BUSBAR_CONFORMANCE_SELF_PACK" | cut -c1-16)" >&2
-  (cd "$work" && BUSBAR_CONFIG="$work/config.yaml" BUSBAR_STATE_FILE="" BUSBAR_TEST_HARNESS_WS_ECHO="$ECHO_PATH" \
-    exec "$BUSBAR_TEST_HARNESS_BIN") >"$work/busbar.log" 2>&1 &
+  "$BUSBAR_WS_NATIVE_TARGET" "$1" "$work/ready" "$work/stop" "$work/native.json" "$2" >"$work/native.log" 2>&1 &
   core_pid=$!
-  if ! wait_ws "$CORE_PORT" "$ECHO_PATH" "$core_pid"; then
-    if kill -0 "$core_pid" 2>/dev/null; then
-      why="core at .busbar-ref answers no WebSocket upgrade on its harness echo route $ECHO_PATH (core ask, #11: the BUSBAR_TEST_HARNESS_WS_ECHO fixture, over MIN-3 transports served on the listener, W2-SW-TRANSPORT)"
-    else
-      why="core at .busbar-ref exited before serving (see busbar.log)"
-    fi
-    printf '%s\n' "$why" >"$REPORTS_DIR/$tag/reason"
-    echo "RED: $why" >&2
+  for n in $(seq 1 600); do
+    [ ! -s "$work/ready" ] || break
+    kill -0 "$core_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  SUBJECT_ADDR="$(cat "$work/ready" 2>/dev/null || true)"
+  if ! [[ "$SUBJECT_ADDR" =~ ^127\.0\.0\.1:[0-9]+$ ]] || ! kill -0 "$core_pid" 2>/dev/null; then
+    echo "native target failed before ready (see native.log)" >"$REPORTS_DIR/$tag/reason"
     return 1
   fi
+  jq -n --arg scope 'host target; kernel not present' --arg image "$1" --arg commit "$COMMIT" \
+    --arg core "$(cat "$REPO_ROOT/.busbar-ref")" --arg instrument "$AUTOBAHN" \
+    --arg fixture "$(sha256sum <"$BUSBAR_WS_NATIVE_TARGET" | cut -d' ' -f1)" \
+    --arg package "$(sha256sum <"$BUSBAR_CONFORMANCE_SELF_PACK" | cut -d' ' -f1)" \
+    --arg library "$BUSBAR_PLUGIN_CDYLIB_SHA256" \
+    '{scope:$scope,image:$image,commit:$commit,core:$core,instrument:$instrument,fixture_sha256:$fixture,package_sha256:$package,expected_library_sha256:$library}' \
+    >"$REPORTS_DIR/$tag/inputs.json"
+}
+
+process_fixture_contract() {
+  local tmp file rc=0
+  [ -x "${BUSBAR_WS_NATIVE_TARGET:-}" ] || return 1
+  tmp="$(mktemp -d)"
+  for file in ready stop report; do
+    printf 'stale\n' >"$tmp/$file"
+    if timeout 5 "$BUSBAR_WS_NATIVE_TARGET" linked "$tmp/ready" "$tmp/stop" "$tmp/report" normal >"$tmp/log" 2>&1; then
+      rc=1
+    fi
+    grep -Fxq 'fixture paths must be fresh' "$tmp/log" || rc=1
+    grep -Fxq 'stale' "$tmp/$file" || rc=1
+    rm -f "$tmp/ready" "$tmp/stop" "$tmp/report"
+  done
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+native_matrix() {
+  local mode="$1" image agent armed ab_rc host_rc judge_rc rc=0 out started
+  autobahn_image || return $?
+  process_fixture_contract || rc=1
+  for image in linked signed-drop-in; do
+    tag="$mode-$image"
+    out="$REPORTS_DIR/$tag"
+    agent="busbar-$tag"
+    armed=false; ab_rc=1; host_rc=1; judge_rc=1
+    started=$SECONDS
+    if boot_core "$image" "$([ "$mode" = mutant ] && echo mutant || echo normal)"; then
+      armed=true
+      ab_rc=0
+      run_autobahn "$agent" "ws://$SUBJECT_ADDR$ECHO_PATH" "$tag" || ab_rc=$?
+      # The process must still be live after the full case set and must finish by joining every owner.
+      if kill -0 "$core_pid" 2>/dev/null; then
+        host_rc=0
+      fi
+    fi
+    stop_core || host_rc=1
+    jq -e --arg image "$image" --arg digest "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" --slurpfile inputs "$out/inputs.json" \
+      '.joined == true and .clean == true and .first_failure == null and .image == $image
+       and .subject == "host target; kernel not present" and .canonical_name == "busbar-transport-ws"
+       and .connections > 0 and ($image == "linked" or
+         (.library_sha256 == $digest and .package_sha256 == $inputs[0].package_sha256))' \
+      "$out/native.json" >/dev/null 2>&1 || host_rc=1
+    if [ "$mode" = mutant ]; then
+      if [ "$armed" = true ] && graded_red "$tag" "$agent" mutant \
+        && bash "$JUDGE" --caught "$out/index.json" "$agent" \
+        && jq -e '.mutations > 0' "$out/native.json" >/dev/null; then judge_rc=0; fi
+    else
+      judge_rc=0
+      bash "$JUDGE" --report "$out/index.json" --armed "$armed" --commit "$COMMIT" --out "$out/verdict.json" || judge_rc=$?
+    fi
+    jq -n --argjson autobahn "$ab_rc" --argjson host "$host_rc" --argjson judge "$judge_rc" \
+      '{autobahn_exit:$autobahn,host_exit:$host,judge_exit:$judge}' >"$out/exits.json"
+    [ ! -f "$out/index.json" ] || sha256sum "$out/index.json" >"$out/report.sha256"
+    [ "$ab_rc" -eq 0 ] && [ "$host_rc" -eq 0 ] && [ "$judge_rc" -eq 0 ] || rc=1
+    echo "ws: $tag took $((SECONDS - started))s (full case set), autobahn=$ab_rc host=$host_rc judge=$judge_rc" >&2
+    [ -z "$work" ] || rm -rf "$work"
+    work=""
+  done
+  tag="$mode"
+  mkdir -p "$REPORTS_DIR/$tag"
+  jq -n --arg mode "$mode" --argjson rc "$rc" \
+    '{suite:"ws",subject:"host target; kernel not present",mode:$mode,images:["linked","signed-drop-in"],status:(if $rc == 0 then "pass" else "fail" end),armed:true}' \
+    >"$REPORTS_DIR/$tag/verdict.json"
+  return "$rc"
 }
 
 selftest() {
@@ -273,48 +320,8 @@ case "$mode" in
     fi
     echo "ok: the negative control was correctly graded red"
     ;;
-  --subject)
-    echo "$mode: pinned Autobahn|Testsuite vs core (harness build) with this repository's pack, on $ECHO_PATH." >&2
-    autobahn_image || exit $?
-    armed=false
-    boot_core && armed=true
-    rc=0; ab_rc=0
-    started=$SECONDS
-    if [ "$armed" = true ]; then
-      run_autobahn busbar "ws://127.0.0.1:$CORE_PORT$ECHO_PATH" subject || ab_rc=$?
-      echo "ws: subject leg took $((SECONDS - started))s (full case set)" >&2
-      # The host must still be serving after the run: a crash under the suite is a failure whatever the report says.
-      if ! kill -0 "$core_pid" 2>/dev/null; then
-        echo "RED: core exited during the run; see busbar.log" >&2
-        echo "core exited during the Autobahn run (see busbar.log)" >"$REPORTS_DIR/subject/reason"
-        rc=1
-      fi
-      [ "$ab_rc" -eq 3 ] && exit 3
-      [ "$ab_rc" -eq 0 ] || { echo "RED: Autobahn exited $ab_rc -- the subject run did not complete" >&2; rc=1; }
-    fi
-    stop_core
-    mkdir -p "$REPORTS_DIR/subject"
-    bash "$JUDGE" --report "$REPORTS_DIR/subject/index.json" --armed "$armed" --commit "$COMMIT" --out "$REPORTS_DIR/subject/verdict.json" || rc=1
-    exit "$rc"
-    ;;
-  --mutant)
-    echo "$mode: pinned Autobahn|Testsuite vs core's harness echo route mutant ($ECHO_PATH-mutant)." >&2
-    # THE SUBJECT'S OWN NEGATIVE CONTROL: the same host, the same pack, with one byte of the first echoed message
-    # flipped. The suite must report failures; if it passes, the subject leg proves nothing.
-    autobahn_image || exit $?
-    boot_core || { echo "RED: the mutant's host did not start" >&2; exit 1; }
-    wait_ws "$CORE_PORT" "$ECHO_PATH-mutant" "$core_pid" || {
-      echo "core at .busbar-ref answers no WebSocket upgrade on $ECHO_PATH-mutant (core ask, #11)" | tee "$REPORTS_DIR/mutant/reason" >&2
-      exit 1
-    }
-    rc=0
-    run_autobahn busbar-mutant "ws://127.0.0.1:$CORE_PORT$ECHO_PATH-mutant" mutant || rc=$?
-    stop_core
-    [ "$rc" -eq 3 ] && exit 3
-    [ "$rc" -eq 0 ] || { echo "RED: Autobahn exited $rc -- the mutant run did not complete" >&2; exit "$rc"; }
-    graded_red mutant busbar-mutant mutant || exit 1
-    echo "ok: the mutant was correctly graded red"
-    ;;
+  --subject) native_matrix subject ;;
+  --mutant) native_matrix mutant ;;
   *)
     echo "usage: run.sh [--selftest|--control|--negative-control|--subject|--mutant]" >&2
     exit 2

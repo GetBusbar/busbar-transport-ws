@@ -15,6 +15,7 @@
 #![deny(missing_docs)]
 
 mod handshake;
+mod parts;
 mod scan;
 mod session;
 mod settings;
@@ -25,7 +26,7 @@ use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{Out, Writer};
 use busbar_plugin_abi::transport::{self as tp, tag, ConnInfo};
-use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::Transport;
 
 pub use session::Session;
@@ -66,6 +67,7 @@ impl Open for Ws {
             .schema(SETTINGS_SCHEMA)
             .errors(ERRORS)
             .item_text(tag::D_PROTOCOL, "websocket");
+        declare(d);
     }
 }
 
@@ -96,6 +98,9 @@ impl Transport for Ws {
                 ))
             }
         };
+        // SESSION first: one stream, no multiplexing. Then what `begin` owes the far end (an accepted
+        // upgrade's 101, a part on stream 1, control).
+        parts::session(out)?;
         session.flush(h, out);
         Ok(session)
     }
@@ -120,13 +125,22 @@ impl Transport for Ws {
         h: &Host,
         s: &mut Session,
         _stream: u64,
-        piece: u32,
+        pieces: u32,
         arg: u32,
-        bytes: Bytes<'_>,
+        _credit: u64,
+        parts: Slice<'_, Bytes<'_>>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        s.emit(h, piece, arg, bytes.get())?;
-        if piece == tp::E_CLOSE {
+        // This session stated no S_MULTIPLEX, so it is never given credit.
+        let blobs = parts.get();
+        // At most three pieces of a set carry bytes (HEAD, BODY, TRAILERS): borrowed, on the stack.
+        let mut lent: [&[u8]; 3] = [&[]; 3];
+        let n = blobs.len().min(lent.len());
+        for (slot, blob) in lent.iter_mut().zip(blobs) {
+            *slot = blob.get();
+        }
+        s.emit(h, pieces, arg, &lent[..n])?;
+        if pieces == parts::piece::CLOSE {
             s.flush_close(out);
         } else {
             s.flush(h, out);
@@ -155,3 +169,28 @@ impl Transport for Ws {
 }
 
 busbar_plugin_abi::plugin!(Transport, Ws, former_names: "ws");
+
+/// The URL schemes this transport serves, with their default ports and SCH_* flags (D_SCHEME).
+pub const SCHEMES: [(&str, u32, u32); 2] = [("ws", 80, 0), ("wss", 443, tp::SCH_TLS)];
+
+/// The HTTP upgrade token this transport takes a conn over for (D_UPGRADE_WORD).
+pub const UPGRADE_WORD: &str = "websocket";
+
+/// What core reads instead of knowing this protocol: the schemes, the upgrade word, that it frames messages
+/// (D_MESSAGES), and the head fields it writes itself on an opening (D_OWNED_HEAD).
+fn declare(d: &mut Describe<'_>) {
+    for (scheme, port, flags) in SCHEMES {
+        let mut head = [0u8; 8];
+        head[..4].copy_from_slice(&port.to_le_bytes());
+        head[4..].copy_from_slice(&flags.to_le_bytes());
+        d.item_parts(tag::D_SCHEME, &[&head, scheme.as_bytes()]);
+    }
+    d.item_text(tag::D_UPGRADE_WORD, UPGRADE_WORD);
+    d.item(tag::D_MESSAGES, &[]);
+    for name in OWNED_HEAD {
+        d.item_text(tag::D_OWNED_HEAD, name);
+    }
+}
+
+/// The head fields this transport writes itself on an opening; core neither forwards nor judges them (D_OWNED_HEAD).
+pub const OWNED_HEAD: [&str; 4] = handshake::HANDSHAKE_NAMES;

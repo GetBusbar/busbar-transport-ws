@@ -18,6 +18,11 @@ use std::process::Command;
 /// The test-only first-party signing key (`busbar-plugin-pack keygen`), never the release key.
 const TEST_SIGNING_KEY: &str = "290f2453f236650ab21b85a95d49b9dab088518e829e4d524b01e441636ab327";
 
+/// The publisher the test archive names: not `busbar`. A busbar artifact needs core's release seal, which no
+/// test key makes (02d28120e5); an archive from a publisher core has no key for loads only under
+/// `plugins.trust.allow_untrusted: true` (ab3a6e9671), which is what this test configures.
+const TEST_PUBLISHER: &str = "busbar-plugin-ci";
+
 const ARCHIVE: &str = "busbar-transport-ws.tar.gz";
 
 fn named_binary(var: &str) -> PathBuf {
@@ -96,7 +101,7 @@ fn pack(plugins: &Path) -> PathBuf {
             "--version",
             env!("CARGO_PKG_VERSION"),
             "--publisher",
-            "busbar",
+            TEST_PUBLISHER,
             "--description",
             "load test",
             "--license",
@@ -111,16 +116,16 @@ fn pack(plugins: &Path) -> PathBuf {
     out
 }
 
-/// `busbar --list-plugins` over a minimal config whose plugins directory is `plugins`: the
-/// command's whole output and this archive's row, split into columns.
-fn list(work: &Path, plugins: &Path) -> (String, Vec<String>) {
+/// `busbar --list-plugins` over a minimal config whose plugins directory is `plugins`: whether the
+/// command succeeded, and its whole output.
+fn run_list(work: &Path, plugins: &Path) -> (bool, String) {
     // Core reads the providers catalog beside the config; an empty one is a valid catalog.
     std::fs::write(work.join("providers.yaml"), "{}\n").expect("write providers.yaml");
     let config = work.join("config.yaml");
     std::fs::write(
         &config,
         format!(
-            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_unsigned: true\n",
+            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: true\n",
             plugins.display()
         ),
     )
@@ -136,7 +141,13 @@ fn list(work: &Path, plugins: &Path) -> (String, Vec<String>) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.status.success(), "busbar --list-plugins: {said}");
+    (output.status.success(), said)
+}
+
+/// [`run_list`], which must succeed: its whole output and this archive's row, split into columns.
+fn list(work: &Path, plugins: &Path) -> (String, Vec<String>) {
+    let (ok, said) = run_list(work, plugins);
+    assert!(ok, "busbar --list-plugins: {said}");
     assert!(
         said.contains("(plugins.enabled: true)"),
         "core read this config, not its default plugins block: {said}"
@@ -176,7 +187,23 @@ fn core_refuses_a_tampered_archive() {
     bytes[middle] ^= 0xff;
     std::fs::write(&archive, bytes).expect("tamper with the archive");
 
-    let (said, row) = list(&work.0, &plugins);
+    // Core refuses a plugins.dir holding an invalid archive loudly (the start scan never swallows it, busbar
+    // 568999d99c): the command fails naming the archive. Listed instead, it must not be ready.
+    let (ok, said) = run_list(&work.0, &plugins);
+    if !ok {
+        assert!(
+            said.contains("invalid plugin") && said.contains(ARCHIVE),
+            "core refuses the tampered archive by name: {said}"
+        );
+        return;
+    }
+    let row: Vec<String> = said
+        .lines()
+        .find(|line| line.contains(ARCHIVE))
+        .unwrap_or_else(|| panic!("the archive is listed: {said}"))
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
     assert!(
         !row.iter().any(|c| c == "ready"),
         "core must refuse an archive whose bytes were changed after packing: {row:?}\n{said}"
