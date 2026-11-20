@@ -1,8 +1,9 @@
-# RENDERED by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's
-# `fleet/deps.toml` at 767e236d8b98e04805366b11dac31446d7723dba; a hand edit is overwritten by the next sync. CI runs
-# `cargo deny check` on it (busbar's plugin-ci.yml at the pin). The license allowlist is busbar's own;
-# reviewed git sources are the pinned core, declared transport test dependencies and explicit
-# dependency-policy exceptions listed below.
+# RENDERED by `busbar-release plugin heal`, in part: only the blocks between the BEGIN and END RENDERED
+# markers. [bans] deny: core's dynamic-library loader rows (LR-123). [sources] allow-git: core
+# (GetBusbar/busbar), its forge copy where Cargo.toml names it, and the fork of each
+# [patch.crates-io] row heal renders into Cargo.toml, as core's root deny.toml allows them at the
+# `.busbar-ref` revision. Heal rewrites them on repin, so a hand edit inside is overwritten. Everything
+# else in this file is this repository's own; CI runs `cargo deny check` on it.
 [graph]
 all-features = false
 
@@ -51,14 +52,13 @@ deny = [
     { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
-    # THE ONE LOAD CHOKEPOINT (LINT-RULES LR-123, ABI-DECISION §3.1; mirrors busbar deny.toml): a
-    # dynamic library is loaded only by busbar-plugin-loader's stage, so libloading enters a plugin's
-    # graph only through the loader, and no other dlopen crate at all. Plugins never dlopen.
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "shared_library", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    # END RENDERED by `busbar-release plugin heal`
     { crate = "openssl", reason = "TLS is rustls (core-only); no OpenSSL anywhere in the fleet" },
     { crate = "openssl-sys", reason = "TLS is rustls (core-only); no OpenSSL anywhere in the fleet" },
     { crate = "native-tls", reason = "TLS is rustls (core-only); no platform TLS anywhere in the fleet" },
@@ -235,26 +235,27 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar",
+allow-git = [
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar",
-    # MattJackson/tungstenite-rs@893a21f1f9: Existing core-approved tungstenite patch, matching core Cargo.lock and the WS workspace patch at the same full revision.
-    "https://github.com/MattJackson/tungstenite-rs",
-    # MattJackson/serde-saphyr@61b12ca454 and MattJackson/granit-parser@8c5ec50275: busbar's root [patch.crates-io] at a425d51fae builds busbar_contract::yaml against these forks
-    "https://github.com/MattJackson/serde-saphyr",
-    "https://github.com/MattJackson/granit-parser",
-    # busbar's root [patch.crates-io] at the pin: aws-lc-sys, jobserver, dunce and fs_extra, aligned (plugin-checks check 3).
     "https://github.com/MattJackson/aws-lc-sys",
+    # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
+    "https://github.com/MattJackson/http",
+    # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
+    "https://github.com/MattJackson/rustls",
+    # tungstenite 893a21f1f98011a2665840231330c473836c9a0a (1014 fix plus streaming diagnostic formatting).
+    "https://github.com/MattJackson/tungstenite-rs",
     "https://github.com/MattJackson/jobserver-rs",
     "https://github.com/MattJackson/dunce",
-    "https://github.com/MattJackson/fs_extra",
-    # busbar's root [patch.crates-io] at the pin: h2, sonic-rs and olpc-cjson, aligned (plugin-checks check 3).
-    "https://github.com/MattJackson/h2",
-    # busbar root [patch.crates-io] at the pin: the adopted native HTTP projection and serializer cohort, and the
-    # adopted TLS output/ticket storage fork, aligned (plugin-checks check 3).
-    "https://github.com/MattJackson/http",
-    "https://github.com/MattJackson/hyper",
-    "https://github.com/MattJackson/hyper-util",
-    "https://github.com/MattJackson/rustls",
+    # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in
+    # the root/dist [patch.crates-io] rows and locks.
+    "https://github.com/MattJackson/serde-saphyr",
+    "https://github.com/MattJackson/granit-parser",
+    # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers, and the
+    # canonical-JSON formatter with serde_json optional; offered upstream. Exact revisions in the
+    # root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/sonic-rs",
     "https://github.com/MattJackson/olpc-cjson",
+    # END RENDERED by `busbar-release plugin heal`
+    "https://github.com/GetBusbar/busbar",
 ]

@@ -20,10 +20,9 @@ use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
 use busbar_plugin_abi::records::{tag as rec, Full, Out, U32Rec, Writer};
 use busbar_plugin_abi::transport::{
-    self as t, tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
-    CLOSE_GRACEFUL, CR_CAPACITY_EXHAUSTED, CR_DRAIN, CR_NORMAL, CR_REVOKED, CR_TIMEOUT, E_BODY,
-    E_CLOSE, E_END, E_HEAD, E_REFUSE, E_RESET, E_TRAILERS, MSG_BINARY, MSG_FIN, MSG_TEXT,
-    RESET_STALLED, SH_END_STREAM,
+    tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
+    CLOSE_GRACEFUL, CR_DRAIN, CR_NORMAL, MSG_BINARY, MSG_FIN, MSG_TEXT, RESET_STALLED,
+    SH_END_STREAM,
 };
 use tungstenite::error::ProtocolError;
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -31,6 +30,7 @@ use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig, WebSo
 use tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes};
 
 use crate::handshake::{self, Dechunk};
+use crate::parts::{self, piece};
 use crate::scan::TextScan;
 
 /// The one stream a WebSocket conn carries.
@@ -61,8 +61,19 @@ const REASON_MAX: usize = 123;
 /// One record the next answer owes core.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Item {
-    /// Bytes for the far end.
+    /// Bytes for the far end that are not body bytes the engine gave (the 101, the upgrade request, frame
+    /// headers, control frames): a WIRE_PART on the stream, control.
     Write(Vec<u8>),
+    /// The payload of a message frame, masked or not: one byte for each body byte the engine gave. A
+    /// WIRE_PART on the stream, payload.
+    Payload(Vec<u8>),
+    /// Bytes written after the stream's output ended (a reply to a late ping): the connection's own,
+    /// stream 0, control.
+    Conn(Vec<u8>),
+    /// The place of sealed value `slot` (`len` bytes) in the upgrade request: the engine writes it.
+    Sealed { slot: u32, len: u32 },
+    /// The stream's one end mark.
+    WireEnd { how: u32, arg: u32 },
     /// A stream's head: nested head records.
     Head { end: bool, records: Vec<u8> },
     /// A message fragment, flags as STREAM_BODY's: a view of the message's one buffer.
@@ -80,7 +91,10 @@ pub(crate) enum Item {
 impl Item {
     fn weight(&self) -> usize {
         match self {
-            Item::Write(bytes) | Item::Head { records: bytes, .. } => bytes.len(),
+            Item::Write(bytes)
+            | Item::Payload(bytes)
+            | Item::Conn(bytes)
+            | Item::Head { records: bytes, .. } => bytes.len(),
             Item::Body { bytes, .. } => bytes.len(),
             _ => 0,
         }
@@ -89,7 +103,11 @@ impl Item {
     /// Write this item as its record, or `Full` with nothing written.
     fn put(&self, out: &mut Out<'_>) -> Result<(), Full> {
         match self {
-            Item::Write(bytes) => out.put(tag::WRITE, bytes),
+            Item::Write(bytes) => parts::part(out, STREAM, parts::WIRE_CONTROL, bytes),
+            Item::Payload(bytes) => parts::part(out, STREAM, parts::WIRE_PAYLOAD, bytes),
+            Item::Conn(bytes) => parts::part(out, 0, parts::WIRE_CONTROL, bytes),
+            Item::Sealed { slot, len } => parts::sealed(out, STREAM, *slot, *len),
+            Item::WireEnd { how, arg } => parts::end(out, STREAM, *how, *arg),
             Item::Head { end, records } => {
                 let head = StreamHead {
                     stream: STREAM,
@@ -112,7 +130,7 @@ impl Item {
                 &StreamReset {
                     stream: STREAM,
                     code: *code,
-                    _r: 0,
+                    flags: 0,
                 },
             ),
             Item::Opened => out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: STREAM }),
@@ -131,7 +149,7 @@ impl Drop for Item {
     /// Bytes for the far end are zeroed however the item goes (written, abandoned at a close, or dropped with
     /// its session): a dialled head can carry credentials.
     fn drop(&mut self) {
-        if let Item::Write(bytes) = self {
+        if let Item::Write(bytes) | Item::Payload(bytes) | Item::Conn(bytes) = self {
             wipe(bytes);
         }
     }
@@ -150,6 +168,8 @@ struct Queue {
     items: VecDeque<Item>,
     /// The bytes `items` carry: what [`HIGH_WATER`] and [`FITS`] are measured against.
     bytes: usize,
+    /// The stream's end mark is queued: no later record names the stream (rule L4).
+    ended: bool,
 }
 
 impl Queue {
@@ -167,14 +187,45 @@ impl Queue {
 
     /// Queue `wire` for the far end as WRITE records no larger than [`PIECE`]: moved as it is when it is one
     /// piece, else cut into pieces and wiped.
-    fn write(&mut self, mut wire: Vec<u8>) {
+    fn write(&mut self, wire: Vec<u8>) {
+        let ended = self.ended;
+        self.cut(wire, |bytes| {
+            if ended {
+                Item::Conn(bytes)
+            } else {
+                Item::Write(bytes)
+            }
+        });
+    }
+
+    /// Queue the payload of one message frame as payload parts no larger than [`PIECE`].
+    fn payload(&mut self, wire: Vec<u8>) {
+        let ended = self.ended;
+        self.cut(wire, |bytes| {
+            if ended {
+                Item::Conn(bytes)
+            } else {
+                Item::Payload(bytes)
+            }
+        });
+    }
+
+    fn cut(&mut self, mut wire: Vec<u8>, item: impl Fn(Vec<u8>) -> Item) {
         if wire.len() > PIECE {
             for chunk in wire.chunks(PIECE) {
-                self.push(Item::Write(chunk.to_vec()));
+                self.push(item(chunk.to_vec()));
             }
             wipe(&mut wire);
         } else if !wire.is_empty() {
-            self.push(Item::Write(wire));
+            self.push(item(wire));
+        }
+    }
+
+    /// Queue the stream's end mark, once: after it nothing queued names the stream.
+    fn end(&mut self, how: u32) {
+        if !self.ended {
+            self.ended = true;
+            self.push(Item::WireEnd { how, arg: 0 });
         }
     }
 
@@ -197,8 +248,9 @@ impl Queue {
     }
 
     /// The stream ends, cleanly or failed with `failed`, and the conn closes (`abort`: with no closing
-    /// handshake).
+    /// handshake). An output not yet ended ends failed here, ahead of the close: the session is over.
     fn finish(&mut self, failed: Option<CloseCode>, abort: bool) {
+        self.end(parts::END_FAILED);
         self.push(match failed {
             Some(code) => Item::Reset(u32::from(u16::from(code))),
             None => Item::End,
@@ -310,10 +362,8 @@ fn config_for(max: usize) -> WebSocketConfig {
 /// The RFC 6455 close code an `E_CLOSE` reason puts on the wire (IF §8.7 round 16).
 fn close_code_for(reason: u32) -> CloseCode {
     match reason {
-        CR_NORMAL | t::CR_PEER_CLOSED => CloseCode::Normal,
+        CR_NORMAL => CloseCode::Normal,
         CR_DRAIN => CloseCode::Restart,
-        CR_REVOKED => CloseCode::Policy,
-        CR_TIMEOUT | CR_CAPACITY_EXHAUSTED => CloseCode::Again,
         _ => CloseCode::Error,
     }
 }
@@ -456,7 +506,10 @@ pub struct Session {
     state: State,
     max: usize,
     queue: Queue,
-    paused: bool,
+    /// Body bytes the engine gave for the stream, and payload bytes queued for the wire: equal at a
+    /// successful end (rule L6). A fragment of a message the engine never finished is given, not written.
+    given: u64,
+    payload_out: u64,
     /// Reading stopped at the high-water mark: more may be held unread, and the next pump reads it.
     more: bool,
     /// The masks a dialled end's frames carry; `None` on an accepted end, whose frames go unmasked.
@@ -506,7 +559,8 @@ impl Session {
             state,
             max,
             queue: Queue::default(),
-            paused: false,
+            given: 0,
+            payload_out: 0,
             more: false,
             masks,
         }
@@ -813,6 +867,7 @@ impl Session {
 
     /// Send one whole message on the open machine.
     fn send_message(&mut self, text: bool, bytes: Vec<u8>) -> Result<(), Fail> {
+        let payload_len = bytes.len();
         let State::Open(open) = &mut self.state else {
             return Err(Fail::failed_because(
                 failed::F_UNAVAILABLE,
@@ -832,7 +887,18 @@ impl Session {
             .ws
             .write(&mut wire, message)
             .and_then(|()| open.ws.flush(&mut wire));
-        self.queue.write(out);
+        // The machine writes a message as one frame, last in `out` (a reply it owed, a pong, goes ahead of
+        // it): the frame's payload is its last `payload_len` bytes, one for each body byte the engine gave,
+        // masked or not; everything before them is control (RFC 6455 section 5.2: the header's length
+        // follows from the payload's and the mask bit, so nothing is searched for).
+        if sent.is_ok() && out.len() >= payload_len + 2 {
+            let payload = out.split_off(out.len() - payload_len);
+            self.queue.write(out);
+            self.queue.payload(payload);
+            self.payload_out = self.payload_out.saturating_add(payload_len as u64);
+        } else {
+            self.queue.write(out);
+        }
         sent.map_err(|e| match e {
             WsError::Capacity(_) | WsError::Utf8(_) => {
                 Fail::failed_because(failed::F_LIMIT, "ws: the message is over the ceiling")
@@ -841,24 +907,65 @@ impl Session {
         })
     }
 
-    /// Core sends a piece (a WebSocket conn has the one stream, so its number states nothing).
+    /// The engine sends pieces (a WebSocket conn has the one stream, so its number states nothing): a set
+    /// in the fixed order HEAD, BODY, TRAILERS, END with one entry of `blobs` per piece that carries bytes;
+    /// or RESET, REFUSE (one blob: the text) or CLOSE alone. `arg`: BODY's message flags when BODY is
+    /// present, else the lone piece's argument.
+    ///
+    /// THE STREAM'S OUTPUT ENDS HERE AND ONLY HERE (rules L4, L5, L8). The closing handshake is the unit
+    /// that lets the far end treat the message as complete, so the close frame is written at END, never
+    /// before, followed by the end mark: END_FLUSH when every body byte the engine gave is on the wire,
+    /// END_FAILED when a fragment was left unfinished or the upgrade never opened. REFUSE closes with the
+    /// engine's text and ends END_FLUSH (a refusal is not counted); RESET ends END_FAILED.
     pub(crate) fn emit(
         &mut self,
         h: &impl Crypto,
-        piece: u32,
+        pieces: u32,
         arg: u32,
-        bytes: &[u8],
+        blobs: &[&[u8]],
     ) -> Result<(), Fail> {
         self.stock(h)?;
-        match piece {
-            E_HEAD => return self.open_request(h, bytes),
-            E_BODY => return self.body(arg, bytes),
-            E_END => self.close_frame(CloseCode::Normal, Utf8Bytes::default()),
-            E_TRAILERS => {}
-            E_RESET => self.close_frame(close_code_of_reset(arg), Utf8Bytes::default()),
+        let open = |state: &State| matches!(state, State::Open(_));
+        if pieces & piece::TOGETHER != 0 && pieces & !piece::TOGETHER == 0 {
+            let mut blobs = blobs.iter().copied();
+            if pieces & piece::HEAD != 0 {
+                self.open_request(h, blobs.next().unwrap_or_default())?;
+            }
+            if pieces & piece::BODY != 0 {
+                let bytes = blobs.next().unwrap_or_default();
+                self.given = self.given.saturating_add(bytes.len() as u64);
+                self.body(arg, bytes)?;
+            }
+            if pieces & piece::END != 0 {
+                let whole = open(&self.state) && self.payload_out == self.given;
+                self.close_frame(CloseCode::Normal, Utf8Bytes::default());
+                self.queue.end(if whole {
+                    parts::END_FLUSH
+                } else {
+                    parts::END_FAILED
+                });
+            }
+            return Ok(());
+        }
+        match pieces {
+            piece::RESET => {
+                self.close_frame(close_code_of_reset(arg), Utf8Bytes::default());
+                self.queue.end(parts::END_FAILED);
+            }
             // The neutral status is the low 16 bits; the flags above it state nothing a close frame carries.
-            E_REFUSE => self.close_frame(close_code_of_status(arg & 0xFFFF), cut(bytes)),
-            E_CLOSE => self.farewell(close_code_for(arg)),
+            piece::REFUSE => {
+                let refused = open(&self.state);
+                self.close_frame(
+                    close_code_of_status(arg & 0xFFFF),
+                    cut(blobs.first().copied().unwrap_or_default()),
+                );
+                self.queue.end(if refused {
+                    parts::END_FLUSH
+                } else {
+                    parts::END_FAILED
+                });
+            }
+            piece::CLOSE => self.farewell(close_code_for(arg)),
             _ => {
                 return Err(Fail::refused_because(
                     refused::R_INVALID,
@@ -893,9 +1000,18 @@ impl Session {
         // can carry credentials, behind.
         let digest = h.sha1(&handshake::accept_input(key.as_bytes()))?;
         let expected = handshake::accept_value(&digest);
-        let (wire, offered) = handshake::request(head, &key)?;
+        let (request, offered) = handshake::request(head, &key)?;
+        // STREAM_OPENED first (rule L2), then the request in wire order: control parts around the place
+        // of each sealed value, every slot covered before any payload (rule L9).
         self.queue.push(Item::Opened);
-        self.queue.write(wire);
+        for seg in request {
+            match seg {
+                handshake::Seg::Bytes(bytes) => self.queue.write(bytes),
+                handshake::Seg::Sealed { slot, len } => {
+                    self.queue.push(Item::Sealed { slot, len });
+                }
+            }
+        }
         self.state = State::Dialling(Dial {
             expected,
             offered,
@@ -969,11 +1085,20 @@ impl Session {
     }
 
     /// `emit(E_CLOSE)`: core ends the conn by its own decision. The answer is WRITE* only: the bytes already
-    /// owed to the far end, then the close frame; nothing else is called on the session afterwards.
+    /// owed to the far end, then the close frame; nothing else is called on the session afterwards. The
+    /// answer's grammar is WIRE_PART* then CLOSE?: no end mark, since the stream's output ends with the
+    /// session (rule L4), and a conn whose stream never opened names none.
     fn farewell(&mut self, code: CloseCode) {
-        self.queue
-            .items
-            .retain(|item| matches!(item, Item::Write(_)));
+        self.queue.items.retain(|item| {
+            matches!(
+                item,
+                Item::Write(_)
+                    | Item::Payload(_)
+                    | Item::Conn(_)
+                    | Item::Sealed { .. }
+                    | Item::Opened
+            )
+        });
         self.queue.bytes = self.queue.items.iter().map(Item::weight).sum();
         self.close_frame(code, Utf8Bytes::default());
         if !matches!(self.state, State::Open(_)) {
@@ -1015,12 +1140,9 @@ impl Session {
                 break;
             }
         }
+        // No PAUSE or RESUME: this session carries one stream, and the engine bounds what it holds for it
+        // by not reading the socket.
         let backed_up = !self.queue.items.is_empty() || self.more;
-        if backed_up && !self.paused && out.put(tag::PAUSE, b"").is_ok() {
-            self.paused = true;
-        } else if !backed_up && self.paused && out.put(tag::RESUME, b"").is_ok() {
-            self.paused = false;
-        }
         if backed_up && !wake {
             // The buffer filled below the estimate, so the wake could not go before the items: it goes after
             // them if it fits.

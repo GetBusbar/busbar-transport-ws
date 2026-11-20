@@ -23,7 +23,7 @@ pub(crate) const HEAD_MAX: usize = 64 * 1024;
 
 /// The four names a framer adds itself on a dialled head (IF §8.7 round 23); core drops them from every head it
 /// sends, so a head that still carries one is not echoed.
-const HANDSHAKE_NAMES: [&str; 4] = [
+pub(crate) const HANDSHAKE_NAMES: [&str; 4] = [
     "upgrade",
     "connection",
     "sec-websocket-key",
@@ -53,7 +53,7 @@ impl From<Refuse> for Fail {
     }
 }
 
-/// A valid accepted opening: the client's key, and the lines the plane asked the 101 to carry.
+/// A valid accepted opening: the client's key, and the lines core supplied for the 101.
 #[derive(Debug)]
 pub(crate) struct Upgrade<'a> {
     pub(crate) key: &'a [u8],
@@ -126,7 +126,7 @@ fn owned_by_the_101(name: &str) -> bool {
 }
 
 /// Read and judge an accepted upgrade's `head` (`ConnInfo::head`, IF §8.7): H_METHOD, H_PATH, H_AUTHORITY,
-/// the request's PAIR*, then H_STATUS(101) and the plane's RESPOND PAIR*.
+/// the request's PAIR*, then H_STATUS(101) and the response lines core supplied (RESPOND PAIR*).
 pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
     const BAD: Refuse = Refuse::Invalid("the head is not well-formed records");
     let mut method = None;
@@ -158,7 +158,7 @@ pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
                     }
                     if !is_token(name) || !is_value(value) {
                         return Err(Refuse::Invalid(
-                            "a line the plane answered is not well-formed",
+                            "a response line core supplied is not well-formed",
                         ));
                     }
                     respond.push((name, value));
@@ -213,7 +213,7 @@ pub(crate) fn accept_value(digest: &[u8]) -> String {
     STANDARD.encode(digest)
 }
 
-/// The 101 an accepted opening is answered with: the three lines the transport owns, then the plane's own.
+/// The 101 an accepted opening is answered with: the three lines the transport owns, then the lines core supplied.
 pub(crate) fn response(accept: &str, respond: &[(&str, &[u8])]) -> Vec<u8> {
     let mut wire = Vec::with_capacity(160);
     wire.extend_from_slice(
@@ -240,7 +240,7 @@ pub(crate) fn key_text(random: &[u8; 16]) -> String {
 /// The dialled upgrade request: the request line, `host`, the four handshake lines, then `head`'s own lines
 /// as handed (IF §8.7 round 22 and 23; `head` is E_HEAD's records: H_METHOD, H_PATH, H_AUTHORITY, H_SCHEME,
 /// PAIR*, H_BUDGET_NS?, H_BODY_LEN?). A body-less GET upgrade carries neither budget nor length.
-pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<u8>, Vec<String>), Fail> {
+pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<Seg>, Vec<String>), Fail> {
     let bad = || {
         Fail::refused_because(
             refused::R_INVALID,
@@ -251,9 +251,31 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<u8>, Vec<String>), 
     let mut authority = None;
     let mut pairs: Vec<(&str, &[u8])> = Vec::new();
     let mut offered: Vec<String> = Vec::new();
+    // Sealed values, in slot order: query pairs first (the wire carries the target first, and slots are
+    // covered in order), then header lines.
+    let mut sealed_queries: Vec<(&[u8], u32)> = Vec::new();
+    let mut sealed_lines: Vec<(&str, u32)> = Vec::new();
     for rec in Records::new(head) {
         let rec = rec.map_err(|_| bad())?;
         match rec.tag {
+            H_SEALED_QUERY => {
+                if !sealed_lines.is_empty() {
+                    return Err(bad());
+                }
+                sealed_queries.push(sealed_record(rec.body).ok_or_else(bad)?);
+            }
+            H_SEALED_PAIR => {
+                let (name, len) = sealed_record(rec.body).ok_or_else(bad)?;
+                let name = std::str::from_utf8(name).map_err(|_| bad())?;
+                if !is_token(name)
+                    || HANDSHAKE_NAMES
+                        .iter()
+                        .any(|own| name.eq_ignore_ascii_case(own))
+                {
+                    return Err(bad());
+                }
+                sealed_lines.push((name, len));
+            }
             tag::H_PATH => {
                 let text = rec.text().map_err(|_| bad())?;
                 if !text.is_empty() {
@@ -298,9 +320,26 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<u8>, Vec<String>), 
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("host"))
         .map(|(_, value)| *value);
+    // The request as runs of bytes around the places of its sealed values: this image never holds a
+    // value, a filler, or anything of the value's length but the number the engine stated.
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut slot = 0u32;
     let mut wire = Vec::with_capacity(256);
     wire.extend_from_slice(b"GET ");
     wire.extend_from_slice(path.as_bytes());
+    let mut has_query = path.contains('?');
+    for (name, len) in sealed_queries {
+        if name.iter().any(|b| *b <= 0x20 || *b == 0x7f) {
+            return Err(bad());
+        }
+        wire.push(if has_query { b'&' } else { b'?' });
+        has_query = true;
+        wire.extend_from_slice(name);
+        wire.push(b'=');
+        segs.push(Seg::Bytes(std::mem::take(&mut wire)));
+        segs.push(Seg::Sealed { slot, len });
+        slot += 1;
+    }
     wire.extend_from_slice(b" HTTP/1.1\r\n");
     match (authority, host_line) {
         (Some(host), _) if !host.is_empty() => {
@@ -329,8 +368,56 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<u8>, Vec<String>), 
         wire.extend_from_slice(value);
         wire.extend_from_slice(b"\r\n");
     }
+    for (name, len) in sealed_lines {
+        wire.extend_from_slice(name.as_bytes());
+        wire.extend_from_slice(b": ");
+        segs.push(Seg::Bytes(std::mem::take(&mut wire)));
+        segs.push(Seg::Sealed { slot, len });
+        slot += 1;
+        wire.extend_from_slice(b"\r\n");
+    }
     wire.extend_from_slice(b"\r\n");
+    segs.push(Seg::Bytes(wire));
+    Ok((segs, offered))
+}
+
+/// The dialled upgrade request of a head that seals nothing, as its bytes (tests pin the wire with it).
+#[cfg(test)]
+pub(crate) fn request_flat(head: &[u8], key: &str) -> Result<(Vec<u8>, Vec<String>), Fail> {
+    let (segs, offered) = request(head, key)?;
+    let mut wire = Vec::new();
+    for seg in segs {
+        match seg {
+            Seg::Bytes(bytes) => wire.extend_from_slice(&bytes),
+            Seg::Sealed { .. } => panic!("a head with a sealed value has no flat form"),
+        }
+    }
     Ok((wire, offered))
+}
+
+/// One run of the dialled upgrade request, in wire order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Seg {
+    /// Bytes this image writes.
+    Bytes(Vec<u8>),
+    /// The whole of sealed value `slot` (`len` bytes), which the engine writes.
+    Sealed { slot: u32, len: u32 },
+}
+
+/// H_SEALED_PAIR and H_SEALED_QUERY (head vocabulary, engine-written, a dial's head only): a header line or
+/// a query pair whose value the engine writes itself. Body: `{ name_len: u32, len: u32 }` then the name.
+/// ASSUMED numbers and layout until the head vocabulary of the contract states them.
+const H_SEALED_PAIR: u16 = 0x0027;
+const H_SEALED_QUERY: u16 = 0x0028;
+
+/// A sealed record's name and its value's length.
+fn sealed_record(body: &[u8]) -> Option<(&[u8], u32)> {
+    let fixed = body.get(..8)?;
+    let name_len = u32::from_le_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]);
+    let len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]);
+    let name = body.get(8..)?;
+    (u32::try_from(name.len()).ok()? == name_len && !name.is_empty() && len != 0)
+        .then_some((name, len))
 }
 
 /// An answer's head: its status, its lines (names lowercased), and how many bytes the head took, blank line

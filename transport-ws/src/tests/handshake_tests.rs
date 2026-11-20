@@ -164,7 +164,7 @@ fn the_101_states_its_own_lines_then_the_planes() {
 fn dial_head(pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut r = Reply::new();
     r.put_text(tag::H_METHOD, "GET").unwrap();
-    r.put_text(tag::H_PATH, "/v1/realtime?model=x").unwrap();
+    r.put_text(tag::H_PATH, "/ws?name=x").unwrap();
     r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
     for (name, value) in pairs {
         r.put_pair(tag::PAIR, name, value.as_bytes()).unwrap();
@@ -174,26 +174,26 @@ fn dial_head(pairs: &[(&str, &str)]) -> Vec<u8> {
 
 #[test]
 fn a_dialled_request_adds_exactly_the_four_handshake_lines() {
-    let (wire, offered) = request(
+    let (wire, offered) = request_flat(
         &dial_head(&[
             ("authorization", "Bearer t"),
-            ("sec-websocket-protocol", "realtime, other"),
+            ("sec-websocket-protocol", "sub-a, other"),
         ]),
         KEY,
     )
     .expect("a request");
-    assert_eq!(offered, ["realtime", "other"]);
+    assert_eq!(offered, ["sub-a", "other"]);
     assert_eq!(
         String::from_utf8(wire).unwrap(),
         format!(
-            "GET /v1/realtime?model=x HTTP/1.1\r\nhost: api.test\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: {KEY}\r\nauthorization: Bearer t\r\nsec-websocket-protocol: realtime, other\r\n\r\n"
+            "GET /ws?name=x HTTP/1.1\r\nhost: api.test\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: {KEY}\r\nauthorization: Bearer t\r\nsec-websocket-protocol: sub-a, other\r\n\r\n"
         )
     );
 }
 
 #[test]
 fn a_handshake_line_in_the_head_is_not_written_twice() {
-    let (wire, _) = request(
+    let (wire, _) = request_flat(
         &dial_head(&[
             ("sec-websocket-key", "forged"),
             ("Upgrade", "x"),
@@ -211,7 +211,7 @@ fn a_handshake_line_in_the_head_is_not_written_twice() {
 #[test]
 fn a_dialled_head_with_a_line_break_is_refused() {
     let bad = dial_head(&[("x-a", "1\r\nx-b: 2")]);
-    assert!(request(&bad, KEY).is_err());
+    assert!(request_flat(&bad, KEY).is_err());
 }
 
 #[test]
@@ -236,16 +236,16 @@ fn a_101_that_names_an_extension_nobody_offered_is_refused() {
 
 #[test]
 fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_have_been_offered() {
-    assert!(request(
+    assert!(request_flat(
         &dial_head(&[("sec-websocket-extensions", "permessage-deflate")]),
         KEY
     )
     .is_err());
     let wire = format!(
-        "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: realtime\r\n\r\n"
+        "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: sub-a\r\n\r\n"
     );
     let answer = read_answer(wire.as_bytes()).unwrap().unwrap();
-    assert!(check_switch(&answer, ACCEPT, &["realtime".to_owned()]).is_ok());
+    assert!(check_switch(&answer, ACCEPT, &["sub-a".to_owned()]).is_ok());
     assert!(check_switch(&answer, ACCEPT, &["other".to_owned()]).is_err());
     assert!(check_switch(&answer, ACCEPT, &[]).is_err());
 }
