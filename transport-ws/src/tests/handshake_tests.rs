@@ -13,7 +13,7 @@ pub(crate) const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 pub(crate) const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 
 /// An accepted upgrade's head records: the request (`lines` after the method, path and host), H_STATUS(101), and
-/// the plane's `respond` lines.
+/// the response lines core supplied (`respond`).
 pub(crate) fn head(lines: &[(&str, &str)], respond: &[(&str, &str)]) -> Vec<u8> {
     let mut r = Reply::new();
     r.put_text(tag::H_METHOD, "GET").unwrap();
@@ -46,7 +46,7 @@ fn without(name: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 #[test]
-fn a_good_upgrade_is_read_with_its_key_and_the_planes_lines() {
+fn a_good_upgrade_is_read_with_its_key_and_the_supplied_lines() {
     let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
     let upgrade = read_upgrade(&bytes).expect("a good upgrade");
     assert_eq!(upgrade.key, KEY.as_bytes());
@@ -54,7 +54,7 @@ fn a_good_upgrade_is_read_with_its_key_and_the_planes_lines() {
 }
 
 #[test]
-fn the_plane_cannot_make_the_101_state_the_handshakes_own_lines() {
+fn the_supplied_lines_cannot_make_the_101_state_the_handshakes_own_lines() {
     let bytes = head(
         &good(),
         &[
@@ -149,7 +149,7 @@ fn the_accept_is_the_base64_sha1_of_the_key_and_the_guid() {
 }
 
 #[test]
-fn the_101_states_its_own_lines_then_the_planes() {
+fn the_101_states_its_own_lines_then_the_supplied_ones() {
     let wire = response(ACCEPT, &[("sec-websocket-protocol", b"chat")]);
     assert_eq!(
         wire,
