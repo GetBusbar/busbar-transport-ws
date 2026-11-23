@@ -101,7 +101,7 @@ impl Item {
     }
 
     /// Write this item as its record, or `Full` with nothing written.
-    fn put(&self, out: &mut Out<'_>) -> Result<(), Full> {
+    fn put(&self, out: &mut impl Writer) -> Result<(), Full> {
         match self {
             Item::Write(bytes) => parts::part(out, STREAM, parts::WIRE_CONTROL, bytes),
             Item::Payload(bytes) => parts::part(out, STREAM, parts::WIRE_PAYLOAD, bytes),
@@ -182,6 +182,13 @@ impl Queue {
     fn pop(&mut self) {
         if let Some(item) = self.items.pop_front() {
             self.bytes -= item.weight();
+        }
+    }
+
+    /// Leave the first record that does not fit, and everything after it, for the next answer.
+    fn flush_into(&mut self, out: &mut impl Writer) {
+        while self.items.front().is_some_and(|item| item.put(out).is_ok()) {
+            self.pop();
         }
     }
 
@@ -1125,14 +1132,7 @@ impl Session {
             return;
         }
         loop {
-            while self
-                .queue
-                .items
-                .front()
-                .is_some_and(|item| item.put(out).is_ok())
-            {
-                self.queue.pop();
-            }
+            self.queue.flush_into(out);
             // Reading stopped at the high-water mark and the queue drained: read on while the answer has room.
             if !(self.queue.items.is_empty() && self.more) {
                 break;
@@ -1154,15 +1154,8 @@ impl Session {
 
     /// `emit(E_CLOSE)`'s answer: the queued WRITEs, no other record; what does not fit is dropped (the conn is
     /// closing).
-    pub(crate) fn flush_close(&mut self, out: &mut Out<'_>) {
-        while self
-            .queue
-            .items
-            .front()
-            .is_some_and(|item| item.put(out).is_ok())
-        {
-            self.queue.pop();
-        }
+    pub(crate) fn flush_close(&mut self, out: &mut impl Writer) {
+        self.queue.flush_into(out);
         self.queue = Queue::default();
     }
 
