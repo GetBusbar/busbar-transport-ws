@@ -30,9 +30,6 @@ pub(crate) const END_FLUSH: u32 = 1;
 /// The session will write nothing more for a message it did not complete.
 pub(crate) const END_FAILED: u32 = 3;
 
-/// Terminal emit argument from engine ABI 8bdc23b201: end stream output, retain the connection for E_CLOSE.
-pub(crate) const E_DEFER_CLOSE: u32 = 1 << 31;
-
 /// `emit`'s pieces: a set in the fixed order HEAD, BODY, TRAILERS, END; RESET, REFUSE and CLOSE come alone.
 pub(crate) mod piece {
     pub(crate) const HEAD: u32 = 1 << 0;

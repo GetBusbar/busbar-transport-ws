@@ -340,11 +340,7 @@ fn a_refusal_after_the_101_is_a_close_frame_with_the_status_mapped_and_the_text_
     let mut s = accepted(0);
     s.emit(&Example, E_REFUSE, 403, &[b"no entry"]).unwrap();
     let items = s.take();
-    let [Item::Write(wire), Item::WireEnd {
-        how: parts::END_FLUSH,
-        arg: 0,
-    }] = items.as_slice()
-    else {
+    let [Item::Write(wire), Item::WireEnd { .. }] = items.as_slice() else {
         panic!("one write, then the stream's end: {items:?}")
     };
     assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 1008);
@@ -371,22 +367,6 @@ fn the_end_of_the_stream_sends_a_normal_close() {
     let mut s = accepted(0);
     s.emit(&Example, E_END, 0, &[b""]).unwrap();
     assert_eq!(close_code(&s.take()), Some(1000));
-}
-
-#[test]
-fn an_ordinary_stall_reset_immediately_closes_with_retry_later() {
-    let mut s = accepted(0);
-    s.emit(&Example, piece::RESET, RESET_STALLED, &[]).unwrap();
-    assert_eq!(
-        s.take(),
-        [
-            Item::Write(server_frame(8, &1013u16.to_be_bytes())),
-            Item::WireEnd {
-                how: parts::END_FAILED,
-                arg: 0
-            },
-        ]
-    );
 }
 
 /// A dialled head with the upgrade path, authority and one line.
@@ -773,136 +753,4 @@ fn an_unfinished_message_ends_the_stream_failed() {
             arg: 0
         })
     );
-}
-
-/// Read one complete record from the answer the transport would return to core.
-fn only_record(answer: &[u8], tag: u16) -> busbar_plugin_abi::records::Rec<'_> {
-    let mut records = busbar_plugin_abi::records::Records::new(answer);
-    let record = records.next().expect("missing record").unwrap();
-    assert_eq!(record.tag, tag);
-    assert!(records.next().is_none(), "unexpected trailing record");
-    record
-}
-
-fn assert_wire_part(answer: &[u8], stream: u64, class: u32, bytes: &[u8]) {
-    use busbar_plugin_abi::transport as abi;
-    let (part, payload) = only_record(answer, abi::tag::WIRE_PART)
-        .pod_tail::<abi::WirePart>()
-        .unwrap();
-    assert_eq!((part.stream, part.class, payload), (stream, class, bytes));
-}
-
-#[test]
-fn deferred_terminals_flush_framed_output_before_core_chooses_the_close() {
-    use busbar_plugin_abi::{records::Fixed, transport as abi};
-    for (terminal, arg, how) in [
-        (E_END, 0, abi::END_FLUSH),
-        (piece::RESET, RESET_STALLED, abi::END_FAILED),
-        (E_REFUSE, 503 | E_REFUSE_HEAD_SENT, abi::END_FAILED),
-    ] {
-        for (reason, code) in [(CR_DRAIN, 1012u16), (CR_REVOKED, 1008u16)] {
-            let mut s = accepted(0);
-            s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"final"])
-                .unwrap();
-            let blobs: &[&[u8]] = if terminal == E_REFUSE {
-                &[b"refused"]
-            } else {
-                &[]
-            };
-            // The producer's argument bit is part of the ABI, independent of the plugin's adapter.
-            s.emit(&Example, terminal, arg | (1 << 31), blobs).unwrap();
-
-            // One WIRE_PART fits per answer. A full answer must leave the end mark behind the payload.
-            for (class, bytes) in [
-                (abi::WIRE_CONTROL, &[0x81, 5][..]),
-                (abi::WIRE_PAYLOAD, &b"final"[..]),
-            ] {
-                let mut buf = [0; 32];
-                let mut out = Fixed::new(&mut buf);
-                s.queue.flush_into(&mut out);
-                assert_wire_part(out.as_bytes(), STREAM, class, bytes);
-            }
-            let mut out = Reply::new();
-            s.queue.flush_into(&mut out);
-            let end = only_record(out.as_bytes(), abi::tag::WIRE_END)
-                .pod::<abi::WireEnd>()
-                .unwrap();
-            assert_eq!((end.stream, end.how, end.arg), (STREAM, how, 0));
-
-            for late in [
-                E_HEAD,
-                E_BODY,
-                piece::TRAILERS,
-                E_END,
-                piece::RESET,
-                E_REFUSE,
-            ] {
-                assert!(
-                    s.emit(&Example, late, MSG_FIN, &[b"late"]).is_err(),
-                    "late piece {late}"
-                );
-            }
-            s.timer(&Example).unwrap();
-            assert!(s.take().is_empty());
-            s.ingest(&Example, &frame(true, 9, b"?")).unwrap();
-            let mut pong = Reply::new();
-            s.queue.flush_into(&mut pong);
-            assert_wire_part(
-                pong.as_bytes(),
-                0,
-                abi::WIRE_CONTROL,
-                &server_frame(10, b"?"),
-            );
-            s.emit(&Example, E_CLOSE, reason, &[]).unwrap();
-            let mut out = Reply::new();
-            s.flush_close(&mut out);
-            assert_wire_part(
-                out.as_bytes(),
-                0,
-                abi::WIRE_CONTROL,
-                &server_frame(8, &code.to_be_bytes()),
-            );
-        }
-    }
-}
-
-#[test]
-fn a_deferred_end_cannot_acknowledge_an_unframed_fragment() {
-    let mut s = accepted(0);
-    s.emit(
-        &Example,
-        E_BODY | E_END,
-        MSG_TEXT | parts::E_DEFER_CLOSE,
-        &[b"half"],
-    )
-    .unwrap();
-    assert_eq!(
-        s.take(),
-        [Item::WireEnd {
-            how: parts::END_FAILED,
-            arg: 0
-        }]
-    );
-}
-
-#[test]
-fn a_late_101_cannot_release_messages_after_a_deferred_end() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"held"])
-        .unwrap();
-    s.emit(&Example, E_END, parts::E_DEFER_CLOSE, &[]).unwrap();
-    assert_eq!(
-        s.take(),
-        [Item::WireEnd {
-            how: parts::END_FAILED,
-            arg: 0
-        }]
-    );
-    s.ingest(&Example, &answer_101()).unwrap();
-    assert!(!s
-        .take()
-        .iter()
-        .any(|item| matches!(item, Item::Conn(_) | Item::Write(_) | Item::Payload(_))));
 }

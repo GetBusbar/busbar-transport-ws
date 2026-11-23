@@ -101,7 +101,7 @@ impl Item {
     }
 
     /// Write this item as its record, or `Full` with nothing written.
-    fn put(&self, out: &mut impl Writer) -> Result<(), Full> {
+    fn put(&self, out: &mut Out<'_>) -> Result<(), Full> {
         match self {
             Item::Write(bytes) => parts::part(out, STREAM, parts::WIRE_CONTROL, bytes),
             Item::Payload(bytes) => parts::part(out, STREAM, parts::WIRE_PAYLOAD, bytes),
@@ -182,13 +182,6 @@ impl Queue {
     fn pop(&mut self) {
         if let Some(item) = self.items.pop_front() {
             self.bytes -= item.weight();
-        }
-    }
-
-    /// Leave the first record that does not fit, and everything after it, for the next answer.
-    fn flush_into(&mut self, out: &mut impl Writer) {
-        while self.items.front().is_some_and(|item| item.put(out).is_ok()) {
-            self.pop();
         }
     }
 
@@ -519,8 +512,6 @@ pub struct Session {
     /// successful end (rule L6). A fragment of a message the engine never finished is given, not written.
     given: u64,
     payload_out: u64,
-    /// Core ended output and owns the remaining close decision.
-    close_deferred: bool,
     /// Reading stopped at the high-water mark: more may be held unread, and the next pump reads it.
     more: bool,
     /// The masks a dialled end's frames carry; `None` on an accepted end, whose frames go unmasked.
@@ -572,7 +563,6 @@ impl Session {
             queue: Queue::default(),
             given: 0,
             payload_out: 0,
-            close_deferred: false,
             more: false,
             masks,
         }
@@ -924,9 +914,11 @@ impl Session {
     /// or RESET, REFUSE (one blob: the text) or CLOSE alone. `arg`: BODY's message flags when BODY is
     /// present, else the lone piece's argument.
     ///
-    /// An ordinary terminal writes its close frame ahead of the end mark. With E_DEFER_CLOSE the mark
-    /// follows the framed output and core chooses the close frame later. Only a complete END may then
-    /// claim END_FLUSH. A reset, refusal, unfinished fragment or unopened upgrade ends failed.
+    /// THE STREAM'S OUTPUT ENDS HERE AND ONLY HERE (rules L4, L5, L8). The closing handshake is the unit
+    /// that lets the far end treat the message as complete, so the close frame is written at END, never
+    /// before, followed by the end mark: END_FLUSH when every body byte the engine gave is on the wire,
+    /// END_FAILED when a fragment was left unfinished or the upgrade never opened. REFUSE closes with the
+    /// engine's text and ends END_FLUSH (a refusal is not counted); RESET ends END_FAILED.
     pub(crate) fn emit(
         &mut self,
         h: &impl Crypto,
@@ -934,14 +926,7 @@ impl Session {
         arg: u32,
         blobs: &[&[u8]],
     ) -> Result<(), Fail> {
-        if self.close_deferred && pieces != piece::CLOSE {
-            return Err(Fail::refused_because(
-                refused::R_INVALID,
-                "ws: stream output has ended",
-            ));
-        }
         self.stock(h)?;
-        let defer = arg & parts::E_DEFER_CLOSE != 0;
         let open = |state: &State| matches!(state, State::Open(_));
         if pieces & piece::TOGETHER != 0 && pieces & !piece::TOGETHER == 0 {
             let mut blobs = blobs.iter().copied();
@@ -955,22 +940,16 @@ impl Session {
             }
             if pieces & piece::END != 0 {
                 let whole = open(&self.state) && self.payload_out == self.given;
-                let how = if whole {
+                self.close_frame(CloseCode::Normal, Utf8Bytes::default());
+                self.queue.end(if whole {
                     parts::END_FLUSH
                 } else {
                     parts::END_FAILED
-                };
-                if defer {
-                    self.defer_close(how);
-                } else {
-                    self.close_frame(CloseCode::Normal, Utf8Bytes::default());
-                    self.queue.end(how);
-                }
+                });
             }
             return Ok(());
         }
         match pieces {
-            piece::RESET | piece::REFUSE if defer => self.defer_close(parts::END_FAILED),
             piece::RESET => {
                 self.close_frame(close_code_of_reset(arg), Utf8Bytes::default());
                 self.queue.end(parts::END_FAILED);
@@ -997,20 +976,6 @@ impl Session {
             }
         }
         Ok(())
-    }
-
-    fn defer_close(&mut self, how: u32) {
-        // Nothing unframed may escape after WIRE_END, even if a pending client upgrade succeeds.
-        match &mut self.state {
-            State::Open(open) => open.message.clear(),
-            State::Dialling(dial) => {
-                dial.held.clear();
-                dial.message.clear();
-            }
-            _ => {}
-        }
-        self.close_deferred = true;
-        self.queue.end(how);
     }
 
     /// `emit(E_HEAD)` on a dialled conn: write the upgrade request.
@@ -1160,7 +1125,14 @@ impl Session {
             return;
         }
         loop {
-            self.queue.flush_into(out);
+            while self
+                .queue
+                .items
+                .front()
+                .is_some_and(|item| item.put(out).is_ok())
+            {
+                self.queue.pop();
+            }
             // Reading stopped at the high-water mark and the queue drained: read on while the answer has room.
             if !(self.queue.items.is_empty() && self.more) {
                 break;
@@ -1182,8 +1154,15 @@ impl Session {
 
     /// `emit(E_CLOSE)`'s answer: the queued WRITEs, no other record; what does not fit is dropped (the conn is
     /// closing).
-    pub(crate) fn flush_close(&mut self, out: &mut impl Writer) {
-        self.queue.flush_into(out);
+    pub(crate) fn flush_close(&mut self, out: &mut Out<'_>) {
+        while self
+            .queue
+            .items
+            .front()
+            .is_some_and(|item| item.put(out).is_ok())
+        {
+            self.queue.pop();
+        }
         self.queue = Queue::default();
     }
 
