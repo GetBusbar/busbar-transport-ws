@@ -118,8 +118,8 @@ impl Transport for Ws {
         Ok(())
     }
 
-    /// A piece from core: a message fragment, the upgrade head (ROLE_CLIENT), or the close, reset and refusal
-    /// pieces, each answered with the close frame its code maps to.
+    /// A piece from core. A deferred terminal ends the stream's output here and leaves the connection's
+    /// close frame to E_CLOSE.
     fn emit(
         &self,
         h: &Host,

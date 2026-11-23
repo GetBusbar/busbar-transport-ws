@@ -340,7 +340,11 @@ fn a_refusal_after_the_101_is_a_close_frame_with_the_status_mapped_and_the_text_
     let mut s = accepted(0);
     s.emit(&Example, E_REFUSE, 403, &[b"no entry"]).unwrap();
     let items = s.take();
-    let [Item::Write(wire), Item::WireEnd { .. }] = items.as_slice() else {
+    let [Item::Write(wire), Item::WireEnd {
+        how: parts::END_FLUSH,
+        arg: 0,
+    }] = items.as_slice()
+    else {
         panic!("one write, then the stream's end: {items:?}")
     };
     assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 1008);
@@ -367,6 +371,22 @@ fn the_end_of_the_stream_sends_a_normal_close() {
     let mut s = accepted(0);
     s.emit(&Example, E_END, 0, &[b""]).unwrap();
     assert_eq!(close_code(&s.take()), Some(1000));
+}
+
+#[test]
+fn an_ordinary_stall_reset_immediately_closes_with_retry_later() {
+    let mut s = accepted(0);
+    s.emit(&Example, piece::RESET, RESET_STALLED, &[]).unwrap();
+    assert_eq!(
+        s.take(),
+        [
+            Item::Write(server_frame(8, &1013u16.to_be_bytes())),
+            Item::WireEnd {
+                how: parts::END_FAILED,
+                arg: 0
+            },
+        ]
+    );
 }
 
 /// A dialled head with the upgrade path, authority and one line.
@@ -789,8 +809,8 @@ fn deferred_terminals_flush_framed_output_before_core_chooses_the_close() {
             } else {
                 &[]
             };
-            s.emit(&Example, terminal, arg | parts::E_DEFER_CLOSE, blobs)
-                .unwrap();
+            // The producer's argument bit is part of the ABI, independent of the plugin's adapter.
+            s.emit(&Example, terminal, arg | (1 << 31), blobs).unwrap();
 
             // One WIRE_PART fits per answer. A full answer must leave the end mark behind the payload.
             for (class, bytes) in [
@@ -824,6 +844,15 @@ fn deferred_terminals_flush_framed_output_before_core_chooses_the_close() {
             }
             s.timer(&Example).unwrap();
             assert!(s.take().is_empty());
+            s.ingest(&Example, &frame(true, 9, b"?")).unwrap();
+            let mut pong = Reply::new();
+            s.queue.flush_into(&mut pong);
+            assert_wire_part(
+                pong.as_bytes(),
+                0,
+                abi::WIRE_CONTROL,
+                &server_frame(10, b"?"),
+            );
             s.emit(&Example, E_CLOSE, reason, &[]).unwrap();
             let mut out = Reply::new();
             s.flush_close(&mut out);
