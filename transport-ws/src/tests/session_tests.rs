@@ -797,7 +797,9 @@ fn deferred_terminals_flush_framed_output_before_core_chooses_the_close() {
     use busbar_plugin_abi::{records::Fixed, transport as abi};
     for (terminal, arg, how) in [
         (E_END, 0, abi::END_FLUSH),
-        (piece::RESET, RESET_STALLED, abi::END_FAILED),
+        // Core's deferred reset (owner cancel) carries no code: arg is E_DEFER_CLOSE alone.
+        (piece::RESET, 0, abi::END_FAILED),
+        (piece::RESET, 1001, abi::END_FAILED),
         (E_REFUSE, 503 | E_REFUSE_HEAD_SENT, abi::END_FAILED),
     ] {
         for (reason, code) in [(CR_DRAIN, 1012u16), (CR_REVOKED, 1008u16)] {
@@ -905,4 +907,35 @@ fn a_late_101_cannot_release_messages_after_a_deferred_end() {
         .take()
         .iter()
         .any(|item| matches!(item, Item::Conn(_) | Item::Write(_) | Item::Payload(_))));
+}
+
+#[test]
+fn a_stall_reset_is_never_read_as_a_deferred_terminal() {
+    // RESET_STALLED (0xFFFF_0001) has bit 31 set; it must not be taken for E_DEFER_CLOSE.
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"final"])
+        .unwrap();
+    s.take();
+    s.emit(&Example, piece::RESET, RESET_STALLED, &[]).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1013));
+    assert_eq!(
+        items.last(),
+        Some(&Item::WireEnd {
+            how: parts::END_FAILED,
+            arg: 0
+        })
+    );
+
+    // Core's deferred reset (an owner cancel) is E_DEFER_CLOSE alone: no close frame, only the end mark.
+    let mut s = accepted(0);
+    s.emit(&Example, piece::RESET, parts::E_DEFER_CLOSE, &[])
+        .unwrap();
+    assert_eq!(
+        s.take(),
+        [Item::WireEnd {
+            how: parts::END_FAILED,
+            arg: 0
+        }]
+    );
 }

@@ -926,7 +926,8 @@ impl Session {
     ///
     /// An ordinary terminal writes its close frame ahead of the end mark. With E_DEFER_CLOSE the mark
     /// follows the framed output and core chooses the close frame later. Only a complete END may then
-    /// claim END_FLUSH. A reset, refusal, unfinished fragment or unopened upgrade ends failed.
+    /// claim END_FLUSH. A reset, refusal, unfinished fragment or unopened upgrade ends failed. A stall reset
+    /// (RESET_STALLED, whose code has bit 31 set) is never deferred.
     pub(crate) fn emit(
         &mut self,
         h: &impl Crypto,
@@ -941,7 +942,10 @@ impl Session {
             ));
         }
         self.stock(h)?;
-        let defer = arg & parts::E_DEFER_CLOSE != 0;
+        // RESET_STALLED (0xFFFF_0001) carries bit 31 as part of its code: core's stall cut is always an
+        // ordinary reset that closes 1013 at once, never a deferred one.
+        let defer =
+            arg & parts::E_DEFER_CLOSE != 0 && !(pieces == piece::RESET && arg == RESET_STALLED);
         let open = |state: &State| matches!(state, State::Open(_));
         if pieces & piece::TOGETHER != 0 && pieces & !piece::TOGETHER == 0 {
             let mut blobs = blobs.iter().copied();
