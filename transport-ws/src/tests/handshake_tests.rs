@@ -302,3 +302,27 @@ fn a_malformed_chunk_size_ends_the_body_unwhole() {
     let mut inbound: VecDeque<u8> = b"zz\r\n".iter().copied().collect();
     assert_eq!(decoder.feed(&mut inbound, &mut Vec::new()), Some(false));
 }
+
+#[test]
+fn a_whole_answer_head_over_the_limit_is_refused_too() {
+    let mut wire = b"HTTP/1.1 403 x\r\nx-pad: ".to_vec();
+    wire.resize(HEAD_MAX + 1, b'a');
+    wire.extend_from_slice(b"\r\n\r\n");
+    assert!(read_answer(&wire, 0).is_err());
+}
+
+#[test]
+fn a_dial_asking_for_an_extension_by_a_sealed_line_is_refused() {
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    let name = b"sec-websocket-extensions";
+    let mut line = Vec::new();
+    line.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    line.extend_from_slice(&18u32.to_le_bytes());
+    line.extend_from_slice(name);
+    r.put(tag::H_SEALED_PAIR, &line).unwrap();
+    let fail = request(r.as_bytes(), KEY.as_bytes()).unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID);
+}

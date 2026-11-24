@@ -18,7 +18,8 @@ First-party signed kind:transport plugin cdylib: the ws transport, packaged as a
 Configured under the `ws` module name.
 
 The settings object accepts `limits.request_body_max_bytes`, a positive integer byte count. It
-bounds both a complete incoming message and an individual frame, and bounds outgoing messages.
+bounds both a complete incoming message and an individual frame (a single incoming frame is also never over
+1 GiB, whatever the ceiling: a larger message arrives in several frames), and bounds outgoing messages.
 An omitted value uses the default (32 MiB). A reconfigure opens a new instance, so the ceiling applies to
 conns begun after it; existing conns keep the ceiling they began with.
 

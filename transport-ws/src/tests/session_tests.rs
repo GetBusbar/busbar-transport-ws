@@ -196,7 +196,11 @@ fn the_peers_close_ends_the_stream_cleanly_and_is_echoed() {
     let mut s = accepted(0);
     s.ingest(&Example, &frame(true, 8, &[0x03, 0xe8])).unwrap();
     let items = s.take();
-    assert!(close_code(&items).is_some(), "the close is echoed");
+    assert_eq!(
+        close_code(&items),
+        Some(1000),
+        "the close is echoed with its code"
+    );
     assert_eq!(
         &items[items.len() - 2..],
         [Item::End, Item::Close { abort: false }]
@@ -953,4 +957,191 @@ fn a_stall_reset_is_never_read_as_a_deferred_terminal() {
             arg: 0
         }]
     );
+}
+
+#[test]
+fn an_outbound_message_over_the_ceiling_across_fragments_is_refused_and_dropped() {
+    let mut s = accepted(4);
+    s.emit(&Example, E_BODY, MSG_BINARY, &[&[0; 3]]).unwrap();
+    let fail = s
+        .emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&[0; 2]])
+        .unwrap_err();
+    assert_eq!(fail.code(), failed::F_LIMIT);
+    assert!(s.take().is_empty());
+    // Nothing of the refused message is left behind: the next message is only its own bytes.
+    s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&[1, 1]])
+        .unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(2, &[1, 1]));
+}
+
+#[test]
+fn an_inbound_message_over_the_ceiling_across_frames_ends_the_stream_failed_with_1009() {
+    let mut s = accepted(8);
+    s.ingest(
+        &Example,
+        &[frame(false, 2, &[7; 5]), frame(true, 0, &[7; 5])].concat(),
+    )
+    .unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1009));
+    assert!(items.contains(&Item::Reset(1009)));
+}
+
+#[test]
+fn messages_ahead_of_a_bad_byte_are_still_read_while_reading_is_stopped() {
+    let mut s = accepted(0);
+    // The first two messages take the queue over the mark; the third is valid and whole; the fourth turns
+    // invalid mid-message.
+    s.ingest(
+        &Example,
+        &[marked(1), marked(2), marked(3), frame(false, 1, b"ok\xff")].concat(),
+    )
+    .unwrap();
+    assert_eq!(marks(&s.take()), [1, 2]);
+    s.timer(&Example).unwrap();
+    let items = s.take();
+    assert_eq!(marks(&items), [3], "the message ahead of the bad byte");
+    assert!(items.contains(&Item::Reset(1007)));
+}
+
+#[test]
+fn a_ping_burst_that_outruns_the_mask_stock_pauses_reading_instead_of_failing() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.ingest(&Example, &answer_101()).unwrap();
+    s.take();
+    // More pings in one read than the stock has masks for pongs, then a message.
+    let mut wire = server_frame(9, b"").repeat(MASK_STOCK / 4 + 100);
+    wire.extend_from_slice(&server_frame(1, b"hi"));
+    s.ingest(&Example, &wire).unwrap();
+    let items = s.take();
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i, Item::Reset(_) | Item::Close { .. })),
+        "the conn stays up: {items:?}"
+    );
+    s.timer(&Example).unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::Body {
+        flags: MSG_TEXT | MSG_FIN,
+        bytes: Bytes::from_static(b"hi")
+    }));
+    assert!(!items.iter().any(|i| matches!(i, Item::Reset(_))));
+}
+
+#[test]
+fn a_text_message_held_before_the_101_is_judged_when_it_is_held() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    let fail = s
+        .emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"\xff"])
+        .unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID);
+    // The 101 and the frame behind it are read as ever.
+    let mut wire = answer_101();
+    wire.extend_from_slice(&server_frame(1, b"hi"));
+    s.ingest(&Example, &wire).unwrap();
+    assert!(s.take().contains(&Item::Body {
+        flags: MSG_TEXT | MSG_FIN,
+        bytes: Bytes::from_static(b"hi")
+    }));
+}
+
+#[test]
+fn core_closing_a_dial_whose_request_is_still_queued_writes_no_opened_or_sealed_record() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&sealed_dial_head()]).unwrap();
+    s.emit(&Example, E_CLOSE, CR_NORMAL, &[]).unwrap();
+    let items = s.take();
+    // E_CLOSE's answer is WIRE_PART* then CLOSE?: core faults any other record.
+    assert!(
+        items
+            .iter()
+            .all(|i| matches!(i, Item::Write(_) | Item::Payload(_) | Item::Conn(_))),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn a_refused_upgrade_in_a_coding_this_transport_cannot_read_still_hands_up_its_head() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.ingest(
+        &Example,
+        b"HTTP/1.1 403 Forbidden\r\ntransfer-encoding: gzip, chunked\r\n\r\n",
+    )
+    .unwrap();
+    let items = s.take();
+    assert!(
+        matches!(&items[0], Item::Head { end: true, .. }),
+        "{items:?}"
+    );
+    assert!(items.contains(&Item::Reset(1002)));
+}
+
+#[test]
+fn a_fragment_written_before_the_101_is_continued_after_it() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b"abc"]).unwrap();
+    s.ingest(&Example, &answer_101()).unwrap();
+    s.take();
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"def"])
+        .unwrap();
+    let wire = wire_of(&s.take());
+    let (_, payload) = read_masked(&wire);
+    assert_eq!(wire[0], 0x81, "one whole text frame");
+    assert_eq!(payload, b"abcdef");
+    assert_eq!(wire.len(), 6 + 6, "nothing but that frame");
+}
+
+#[test]
+fn a_terminal_before_the_101_drops_what_the_dial_holds() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"held"])
+        .unwrap();
+    s.emit(&Example, piece::RESET, 1001, &[]).unwrap();
+    s.ingest(&Example, &answer_101()).unwrap();
+    let items = s.take();
+    assert!(
+        items.iter().any(|i| matches!(i, Item::Head { .. })),
+        "{items:?}"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i, Item::Conn(_) | Item::Write(_) | Item::Payload(_))),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn many_small_records_weigh_what_their_answer_needs() {
+    let mut s = accepted(0);
+    // Empty messages carry no bytes, but each is a record: enough of them cannot fit one answer, so the
+    // flush asks for its wake before writing them.
+    s.ingest(&Example, &frame(true, 2, b"").repeat(200))
+        .unwrap();
+    assert_eq!(s.queue.items.len(), 200);
+    assert!(s.queue.bytes > FITS);
+}
+
+#[test]
+fn a_frame_header_declaring_a_huge_length_is_refused_not_reserved() {
+    // With the largest ceiling the settings take, a peer's header asks for 2^40 bytes: a frame over the
+    // frame limit, refused with 1009 before anything is reserved for it.
+    let mut s = accepted(usize::MAX);
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend_from_slice(&(1u64 << 40).to_be_bytes());
+    header.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    s.ingest(&Example, &header).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1009));
+    assert!(items.contains(&Item::Reset(1009)));
 }

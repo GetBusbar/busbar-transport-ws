@@ -265,6 +265,14 @@ pub(crate) fn key_text(random: &[u8; KEY_BYTES]) -> [u8; KEY_TEXT_LEN] {
     key
 }
 
+/// A dialled head that asks for an extension: this transport negotiates none (README).
+fn no_extensions() -> Fail {
+    Fail::refused_because(
+        refused::R_INVALID,
+        "ws: websocket extensions are not negotiated",
+    )
+}
+
 /// The dialled upgrade request: the request line, `host`, the four handshake lines, then `head`'s own lines
 /// as handed (IF §8.7 round 22 and 23; `head` is E_HEAD's records: H_METHOD, H_PATH, H_AUTHORITY, H_SCHEME,
 /// PAIR*, H_BUDGET_NS?, H_BODY_LEN?). A body-less GET upgrade carries neither budget nor length.
@@ -286,13 +294,13 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<String>)
     for rec in Records::new(head) {
         let rec = rec.map_err(|_| bad())?;
         match rec.tag {
-            H_SEALED_QUERY => {
+            tag::H_SEALED_QUERY => {
                 if !sealed_lines.is_empty() {
                     return Err(bad());
                 }
                 sealed_queries.push(sealed_record(rec.body).ok_or_else(bad)?);
             }
-            H_SEALED_PAIR => {
+            tag::H_SEALED_PAIR => {
                 let (name, len) = sealed_record(rec.body).ok_or_else(bad)?;
                 let name = std::str::from_utf8(name).map_err(|_| bad())?;
                 if !is_token(name)
@@ -301,6 +309,9 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<String>)
                         .any(|own| name.eq_ignore_ascii_case(own))
                 {
                     return Err(bad());
+                }
+                if name.eq_ignore_ascii_case(EXTENSIONS) {
+                    return Err(no_extensions());
                 }
                 sealed_lines.push((name, len));
             }
@@ -323,10 +334,7 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<String>)
                     continue;
                 }
                 if name.eq_ignore_ascii_case(EXTENSIONS) {
-                    return Err(Fail::refused_because(
-                        refused::R_INVALID,
-                        "ws: websocket extensions are not negotiated",
-                    ));
+                    return Err(no_extensions());
                 }
                 if name.eq_ignore_ascii_case(SUBPROTOCOL) {
                     for token in value.split(|&b| b == b',') {
@@ -430,13 +438,8 @@ pub(crate) enum Seg {
     Sealed { slot: u32, len: u32 },
 }
 
-/// H_SEALED_PAIR and H_SEALED_QUERY (head vocabulary, engine-written, a dial's head only): a header line or
-/// a query pair whose value the engine writes itself. Body: `{ name_len: u32, len: u32 }` then the name.
-/// ASSUMED numbers and layout until the head vocabulary of the contract states them.
-const H_SEALED_PAIR: u16 = 0x0027;
-const H_SEALED_QUERY: u16 = 0x0028;
-
-/// A sealed record's name and its value's length.
+/// A sealed record's name and its value's length (H_SEALED_PAIR, H_SEALED_QUERY: engine-written, a dial's head
+/// only; the head vocabulary's `SealedPairRec { name_len, len }` then the name).
 fn sealed_record(body: &[u8]) -> Option<(&[u8], u32)> {
     let fixed = body.get(..8)?;
     let name_len = u32::from_le_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]);
@@ -480,6 +483,9 @@ pub(crate) fn read_answer(seen: &[u8], search_from: usize) -> Result<Option<Answ
     };
     let end = search_from + end;
     let head_len = end + HEAD_END.len();
+    if head_len > HEAD_MAX {
+        return Err("the answer's head is over 64 KiB");
+    }
     let head = &seen[..end];
     let mut lines = head
         .split(|&b| b == b'\n')

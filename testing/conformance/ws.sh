@@ -34,7 +34,14 @@ say "=== leg 4: mutant (the subject's own negative control)"; bash "$RUN" --muta
 say "legs: control=$c_rc negative-control=$n_rc subject=$s_rc mutant=$m_rc"
 
 status_of() { jq -r '.status // "none"' "$WS_REPORTS_DIR/$1/verdict.json" 2>/dev/null || echo none; }
-reason_of() { [ -s "$WS_REPORTS_DIR/$1/reason" ] && printf ': %s' "$(head -c 600 "$WS_REPORTS_DIR/$1/reason")"; }
+# A leg's reason: its own, or (subject, mutant) each image's, which run.sh writes under <leg>-<image>.
+reason_of() {
+  local f
+  for f in "$WS_REPORTS_DIR/$1/reason" "$WS_REPORTS_DIR/$1"-*/reason; do
+    [ -s "$f" ] && printf ': %s' "$(head -c 600 "$f")"
+  done
+  return 0
+}
 cs="$(status_of control)"; ss="$(status_of subject)"
 why=""
 add() { why="${why:+$why; }$1"; }
@@ -48,6 +55,6 @@ else
   [ "$m_rc" -eq 0 ] || add "the mutant was not graded red as required (exit $m_rc)$(reason_of mutant): the suite cannot fail because of the subject"
 fi
 if [ -n "$why" ]; then st=fail; else st=pass; fi
-jq -n --arg st "$st" --arg why "$why" '{suite:"ws", status:$st, armed:true, subject:"host target; kernel not present", images:["linked","signed-drop-in"], standard:"RFC 6455 WebSocket Protocol (Autobahn|Testsuite)", plan:"Autobahn|Testsuite fuzzingclient, full default case set, independent reference and relay controls, normal and mutant for both images", spec_version:"autobahn-testsuite 25.10.1"} + (if $why == "" then {} else {reason:$why} end)' > "$CONFORMANCE_OUT/verdict.json"
+jq -n --arg st "$st" --arg why "$why" '{suite:"ws", status:$st, armed:true, standard:"RFC 6455 WebSocket Protocol (Autobahn|Testsuite)", plan:"Autobahn|Testsuite fuzzingclient, full default case set, independent reference and relay controls, normal and mutant for both images (linked, signed-drop-in); host target, kernel not present", spec_version:"autobahn-testsuite 25.10.1"} + (if $why == "" then {} else {reason:$why} end)' > "$CONFORMANCE_OUT/verdict.json"
 cat "$CONFORMANCE_OUT/verdict.json"
 [ "$st" = pass ]

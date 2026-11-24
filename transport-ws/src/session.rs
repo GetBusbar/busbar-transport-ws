@@ -45,8 +45,19 @@ const READ_CHUNK: usize = 4 * 1024;
 /// The most whole messages a dial holds while its handshake has not completed.
 pub(crate) const MAX_HELD_MESSAGES: usize = 64;
 
-/// Body bytes held for core before reading stops (a paused conn): bounds what a slow `max_out` drain buffers.
+/// Answer bytes queued for core (records, by [`Item::weight`]) before reading stops (a paused conn): bounds what
+/// a slow `max_out` drain buffers, however small its messages.
 const HIGH_WATER: usize = 1 << 20;
+
+/// The most bytes a record takes beyond the bytes it carries: an 8-byte head, at most 24 fixed bytes (WIRE_SEALED;
+/// a record with a tail has at most 16), and padding to 8. Counted per item, so a queue of many small records is
+/// measured as the answer bytes it needs.
+const RECORD_OVERHEAD: usize = 32;
+
+/// The largest single frame the protocol machine is asked to take, whatever the message ceiling: it reserves a
+/// frame's whole declared length from its header alone, so a peer's 10-byte header must never ask for more than
+/// this. A message over it still arrives in frames up to it.
+const FRAME_MAX: usize = 1 << 30;
 
 /// The largest piece one record carries: a message or a write is cut into records this size, so every record
 /// fits any `max_out` core grants.
@@ -91,15 +102,17 @@ pub(crate) enum Item {
 }
 
 impl Item {
+    /// The answer bytes this item's record may take: its bytes plus [`RECORD_OVERHEAD`].
     fn weight(&self) -> usize {
-        match self {
-            Item::Write(bytes)
-            | Item::Payload(bytes)
-            | Item::Conn(bytes)
-            | Item::Head { records: bytes, .. } => bytes.len(),
-            Item::Body { bytes, .. } => bytes.len(),
-            _ => 0,
-        }
+        RECORD_OVERHEAD
+            + match self {
+                Item::Write(bytes)
+                | Item::Payload(bytes)
+                | Item::Conn(bytes)
+                | Item::Head { records: bytes, .. } => bytes.len(),
+                Item::Body { bytes, .. } => bytes.len(),
+                _ => 0,
+            }
     }
 
     /// Write this item as its record, or `Full` with nothing written.
@@ -172,7 +185,7 @@ fn wipe_bytes(buf: &mut [u8]) {
 #[derive(Default)]
 struct Queue {
     items: VecDeque<Item>,
-    /// The bytes `items` carry: what [`HIGH_WATER`] and [`FITS`] are measured against.
+    /// The answer bytes `items` weigh ([`Item::weight`]): what [`HIGH_WATER`] and [`FITS`] are measured against.
     bytes: usize,
     /// The stream's end mark is queued: no later record names the stream (rule L4).
     ended: bool,
@@ -329,6 +342,10 @@ const MASK_STOCK: usize = 4096;
 /// (one mask each) fails closed rather than draw from nothing.
 const MASK_LOW: usize = 2048;
 
+/// The mask bytes a read is started with at least: a pong (or the echo of a close) it may send, the flush
+/// after the reads, and this side's own close frame, with room to spare.
+const MASK_READ_RESERVE: usize = 64;
+
 #[derive(Default)]
 struct MaskStock {
     bytes: Vec<u8>,
@@ -348,6 +365,12 @@ impl Masks {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Fewer mask bytes are left than the frames one more read and the close after it may send.
+    fn low(&self) -> bool {
+        let stock = self.lock();
+        stock.bytes.len() - stock.at < MASK_READ_RESERVE
     }
 }
 
@@ -376,7 +399,9 @@ pub(crate) mod seeded {
 fn config_for(max: usize) -> WebSocketConfig {
     let config = WebSocketConfig::default().read_buffer_size(READ_CHUNK);
     if max > 0 {
-        config.max_message_size(Some(max)).max_frame_size(Some(max))
+        config
+            .max_message_size(Some(max))
+            .max_frame_size(Some(max.min(FRAME_MAX)))
     } else {
         config
     }
@@ -587,6 +612,11 @@ fn protocol(text: &'static str) -> Fail {
     Fail::failed_because(failed::F_PROTOCOL, text)
 }
 
+/// An outbound text message that is not UTF-8 (RFC 6455 section 5.6).
+fn not_utf8() -> Fail {
+    Fail::refused_because(refused::R_INVALID, "ws: a text message is not UTF-8")
+}
+
 impl Session {
     fn new(state: State, max: usize, masks: Option<Masks>) -> Self {
         Session {
@@ -711,7 +741,9 @@ impl Session {
         };
         let mut ended = false;
         loop {
-            if self.queue.bytes >= HIGH_WATER {
+            // Reading also stops while the mask stock is near dry: a read answers a ping with a masked pong, and
+            // only a call that holds the host can top the stock up (the next `timer` or `ingest`).
+            if self.queue.bytes >= HIGH_WATER || self.masks.as_ref().is_some_and(Masks::low) {
                 self.more = true;
                 break;
             }
@@ -738,7 +770,9 @@ impl Session {
                 }
             }
         }
-        if matches!(open.failed, None | Some(CloseCode::Abnormal)) && open.scan.bad {
+        // The scan judged every byte ingested, read or not: while reading is stopped at the mark, the messages
+        // ahead of a bad byte are still owed to core, so the verdict waits for the pump that reads up to it.
+        if !self.more && matches!(open.failed, None | Some(CloseCode::Abnormal)) && open.scan.bad {
             open.failed = Some(CloseCode::Invalid);
         }
         ended |= open.failed.is_some();
@@ -788,8 +822,10 @@ impl Session {
         let State::Dialling(dial) = &mut self.state else {
             return Ok(());
         };
+        // Informational heads before the final answer are skipped here and dropped once, not one by one.
+        let mut skip = 0;
         let answer = loop {
-            let answer = match handshake::read_answer(&dial.seen, dial.search_from) {
+            let answer = match handshake::read_answer(&dial.seen[skip..], dial.search_from) {
                 Ok(Some(answer)) => answer,
                 Ok(None) if dial.ended => {
                     return Err(protocol(
@@ -797,6 +833,7 @@ impl Session {
                     ))
                 }
                 Ok(None) => {
+                    dial.seen.drain(..skip);
                     dial.search_from = dial
                         .seen
                         .len()
@@ -809,9 +846,10 @@ impl Session {
                 break answer;
             }
             // An informational head before the final answer: dropped, the final one follows.
-            dial.seen.drain(..answer.head_len);
+            skip += answer.head_len;
             dial.search_from = 0;
         };
+        dial.seen.drain(..skip);
         let State::Dialling(mut dial) = std::mem::replace(&mut self.state, State::Done) else {
             return Ok(());
         };
@@ -824,26 +862,20 @@ impl Session {
         wipe(&mut dial.seen);
         // Not an upgrade: the answer is the stream's head and body, as the framer's `Answered` phase handed up.
         let bodiless = matches!(answer.status, 100..=199 | 204 | 304);
+        // A transfer coding this transport cannot decode leaves the body's end unknowable, as a bad length does:
+        // the head still goes up, and the stream ends failed.
         let chunked = if bodiless {
-            None
+            Ok(false)
         } else {
-            match handshake::chunked(&answer) {
-                Ok(true) => Some(Box::<Dechunk>::default()),
-                Ok(false) => None,
-                Err(()) => {
-                    return Err(protocol(
-                        "ws: the answer's transfer coding is not one this transport reads",
-                    ))
-                }
-            }
+            handshake::chunked(&answer)
         };
-        let declared = if bodiless {
-            Ok(Some(0))
-        } else if chunked.is_some() {
-            Ok(None)
-        } else {
-            handshake::content_length(&answer)
+        let declared = match chunked {
+            _ if bodiless => Ok(Some(0)),
+            Ok(true) => Ok(None),
+            Ok(false) => handshake::content_length(&answer),
+            Err(()) => Err(()),
         };
+        let chunked = (chunked == Ok(true)).then(Box::<Dechunk>::default);
         let records = head_records(&answer)?;
         match declared {
             Ok(left) => {
@@ -876,6 +908,9 @@ impl Session {
         });
         let rest = &dial.seen[answer.head_len..];
         let mut open = Open::new(Role::Client, TextScan::default(), self.max);
+        // A message whose first fragments came before the 101 goes on where they left it.
+        open.message = std::mem::take(&mut dial.message);
+        open.text = dial.text;
         if let Some(masks) = &self.masks {
             open.ws.set_mask_source(masks.clone());
         }
@@ -939,9 +974,7 @@ impl Session {
             ));
         };
         let message = if text {
-            Message::Text(Utf8Bytes::try_from(bytes).map_err(|_| {
-                Fail::refused_because(refused::R_INVALID, "ws: a text message is not UTF-8")
-            })?)
+            Message::Text(Utf8Bytes::try_from(bytes).map_err(|_| not_utf8())?)
         } else {
             Message::Binary(bytes.into())
         };
@@ -1054,7 +1087,14 @@ impl Session {
     }
 
     fn defer_close(&mut self, how: u32) {
-        // Nothing unframed may escape after WIRE_END, even if a pending client upgrade succeeds.
+        self.drop_unsent();
+        self.close_deferred = true;
+        self.queue.end(how);
+    }
+
+    /// Drop every message not framed yet: nothing unframed may escape after WIRE_END, even if a pending client
+    /// upgrade succeeds.
+    fn drop_unsent(&mut self) {
         match &mut self.state {
             State::Open(open) => open.message.clear(),
             State::Dialling(dial) => {
@@ -1063,8 +1103,6 @@ impl Session {
             }
             _ => {}
         }
-        self.close_deferred = true;
-        self.queue.end(how);
     }
 
     /// `emit(E_HEAD)` on a dialled conn: write the upgrade request.
@@ -1150,6 +1188,11 @@ impl Session {
         let whole = std::mem::take(message);
         let text = *kind;
         if let State::Dialling(dial) = &mut self.state {
+            // Judged now, as an open conn judges it: a held message is sent by the call that reads the 101, and a
+            // refusal there would fail that read instead of this emit.
+            if text && std::str::from_utf8(&whole).is_err() {
+                return Err(not_utf8());
+            }
             if dial.held.len() >= MAX_HELD_MESSAGES {
                 return Err(Fail::failed_because(
                     failed::F_LIMIT,
@@ -1166,6 +1209,8 @@ impl Session {
     /// not fail.
     fn close_frame(&mut self, code: CloseCode, reason: Utf8Bytes) {
         let State::Open(open) = &mut self.state else {
+            // A dial whose 101 has not come: what it holds must not go out once the output has ended.
+            self.drop_unsent();
             return;
         };
         if open.failed.is_some() {
@@ -1181,16 +1226,18 @@ impl Session {
     /// answer's grammar is WIRE_PART* then CLOSE?: no end mark, since the stream's output ends with the
     /// session (rule L4), and a conn whose stream never opened names none.
     fn farewell(&mut self, code: CloseCode) {
-        self.queue.items.retain(|item| {
-            matches!(
-                item,
-                Item::Write(_)
-                    | Item::Payload(_)
-                    | Item::Conn(_)
-                    | Item::Sealed { .. }
-                    | Item::Opened
-            )
-        });
+        // A STREAM_OPENED or WIRE_SEALED still queued is no record of this answer (core faults it), and the
+        // request bytes behind an unwritten sealed value could not stand without it: they go with it.
+        let unsent = self
+            .queue
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Opened | Item::Sealed { .. }))
+            .unwrap_or(self.queue.items.len());
+        self.queue.items.truncate(unsent);
+        self.queue
+            .items
+            .retain(|item| matches!(item, Item::Write(_) | Item::Payload(_) | Item::Conn(_)));
         self.queue.bytes = self.queue.items.iter().map(Item::weight).sum();
         self.close_frame(code, Utf8Bytes::default());
         if !matches!(self.state, State::Open(_)) {
