@@ -217,8 +217,8 @@ fn a_dialled_head_with_a_line_break_is_refused() {
 #[test]
 fn an_answer_is_read_once_its_head_is_whole() {
     let wire = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x00";
-    assert!(read_answer(&wire[..30]).unwrap().is_none());
-    let answer = read_answer(wire).unwrap().expect("whole");
+    assert!(read_answer(&wire[..30], 0).unwrap().is_none());
+    let answer = read_answer(wire, 27).unwrap().expect("whole");
     assert_eq!(answer.status, 101);
     assert_eq!(&wire[answer.head_len..], b"\x81\x00");
     check_switch(&answer, ACCEPT, &[]).expect("a good 101");
@@ -230,7 +230,7 @@ fn a_101_that_names_an_extension_nobody_offered_is_refused() {
     let wire = format!(
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n"
     );
-    let answer = read_answer(wire.as_bytes()).unwrap().unwrap();
+    let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
     assert!(check_switch(&answer, ACCEPT, &[]).is_err());
 }
 
@@ -244,7 +244,7 @@ fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_hav
     let wire = format!(
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: sub-a\r\n\r\n"
     );
-    let answer = read_answer(wire.as_bytes()).unwrap().unwrap();
+    let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
     assert!(check_switch(&answer, ACCEPT, &["sub-a".to_owned()]).is_ok());
     assert!(check_switch(&answer, ACCEPT, &["other".to_owned()]).is_err());
     assert!(check_switch(&answer, ACCEPT, &[]).is_err());
@@ -252,29 +252,35 @@ fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_hav
 
 #[test]
 fn a_malformed_answer_head_is_an_error_not_a_wait() {
-    assert!(read_answer(b"SMTP/1.1 220 hi\r\n\r\n").is_err());
-    assert!(read_answer(b"HTTP/1.1 20 x\r\n\r\n").is_err());
-    assert!(read_answer(b"HTTP/1.1 200 x\r\nno colon\r\n\r\n").is_err());
-    assert!(read_answer(&vec![b'a'; HEAD_MAX + 1]).is_err());
+    assert!(read_answer(b"SMTP/1.1 220 hi\r\n\r\n", 0).is_err());
+    assert!(read_answer(b"HTTP/1.1 20 x\r\n\r\n", 0).is_err());
+    assert!(read_answer(b"HTTP/1.1 200 x\r\nno colon\r\n\r\n", 0).is_err());
+    assert!(read_answer(&vec![b'a'; HEAD_MAX + 1], 0).is_err());
 }
 
 #[test]
 fn an_answers_body_framing_is_its_declared_length_or_one_chunked_coding() {
-    let a = read_answer(b"HTTP/1.1 403 x\r\ncontent-length: 5, 5\r\n\r\n")
+    let a = read_answer(b"HTTP/1.1 403 x\r\ncontent-length: 5, 5\r\n\r\n", 0)
         .unwrap()
         .unwrap();
     assert_eq!(content_length(&a), Ok(Some(5)));
-    let a = read_answer(b"HTTP/1.1 403 x\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n")
-        .unwrap()
-        .unwrap();
+    let a = read_answer(
+        b"HTTP/1.1 403 x\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n",
+        0,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(content_length(&a), Err(()));
-    let a = read_answer(b"HTTP/1.1 403 x\r\ntransfer-encoding: chunked\r\n\r\n")
+    let a = read_answer(b"HTTP/1.1 403 x\r\ntransfer-encoding: chunked\r\n\r\n", 0)
         .unwrap()
         .unwrap();
     assert_eq!(chunked(&a), Ok(true));
-    let a = read_answer(b"HTTP/1.1 403 x\r\ntransfer-encoding: gzip, chunked\r\n\r\n")
-        .unwrap()
-        .unwrap();
+    let a = read_answer(
+        b"HTTP/1.1 403 x\r\ntransfer-encoding: gzip, chunked\r\n\r\n",
+        0,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(chunked(&a), Err(()));
 }
 

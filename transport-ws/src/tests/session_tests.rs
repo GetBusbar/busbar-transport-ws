@@ -409,10 +409,12 @@ fn a_dials_101_opens_the_session_and_what_follows_is_frames() {
     let mut s = Session::dialled(0);
     s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
     s.take();
-    // The answer arrives in two reads; a message rides behind the head.
-    let mut wire = answer_101();
+    // An informational answer comes first; the 101 terminator straddles two reads.
+    let mut wire = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+    wire.extend_from_slice(&answer_101());
+    let split = wire.len() - 1;
     wire.extend_from_slice(&server_frame(1, b"hi"));
-    let (a, b) = wire.split_at(20);
+    let (a, b) = wire.split_at(split);
     s.ingest(&Example, a).unwrap();
     assert!(s.take().is_empty(), "the head is not whole");
     s.ingest(&Example, b).unwrap();
@@ -737,6 +739,22 @@ fn a_message_is_header_then_payload_and_the_end_mark_follows_the_close_at_the_en
         item,
         Item::Write(_) | Item::Payload(_) | Item::WireEnd { .. }
     )));
+}
+
+#[test]
+fn an_outbound_payload_over_one_piece_keeps_its_header_and_payload_separate() {
+    let mut s = accepted(0);
+    let payload = vec![b'x'; PIECE + 1];
+    s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&payload])
+        .unwrap();
+    let items = s.take();
+    let [Item::Write(head), Item::Payload(first), Item::Payload(last)] = items.as_slice() else {
+        panic!("one header and two payload parts");
+    };
+    let [hi, lo] = ((PIECE + 1) as u16).to_be_bytes();
+    assert_eq!(head, &[0x82, 126, hi, lo]);
+    assert_eq!(first, &payload[..PIECE]);
+    assert_eq!(last, &payload[PIECE..]);
 }
 
 /// A fragment the engine never finished is given and never written: the end is END_FAILED (rule L6).

@@ -157,9 +157,13 @@ impl Drop for Item {
 
 /// Overwrite `buf` with zeros and empty it.
 fn wipe(buf: &mut Vec<u8>) {
-    buf.fill(0);
-    std::hint::black_box(&mut *buf);
+    wipe_bytes(buf);
     buf.clear();
+}
+
+fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
 }
 
 /// The records the next answers owe core, in order.
@@ -187,38 +191,47 @@ impl Queue {
 
     /// Queue `wire` for the far end as WRITE records no larger than [`PIECE`]: moved as it is when it is one
     /// piece, else cut into pieces and wiped.
-    fn write(&mut self, wire: Vec<u8>) {
-        let ended = self.ended;
-        self.cut(wire, |bytes| {
-            if ended {
-                Item::Conn(bytes)
-            } else {
-                Item::Write(bytes)
-            }
-        });
-    }
-
-    /// Queue the payload of one message frame as payload parts no larger than [`PIECE`].
-    fn payload(&mut self, wire: Vec<u8>) {
-        let ended = self.ended;
-        self.cut(wire, |bytes| {
-            if ended {
-                Item::Conn(bytes)
-            } else {
-                Item::Payload(bytes)
-            }
-        });
-    }
-
-    fn cut(&mut self, mut wire: Vec<u8>, item: impl Fn(Vec<u8>) -> Item) {
+    fn write(&mut self, mut wire: Vec<u8>) {
         if wire.len() > PIECE {
-            for chunk in wire.chunks(PIECE) {
-                self.push(item(chunk.to_vec()));
-            }
+            self.copy_parts(&wire, false);
             wipe(&mut wire);
         } else if !wire.is_empty() {
-            self.push(item(wire));
+            self.push_part(wire, false);
         }
+    }
+
+    /// Queue the control bytes and payload of a message as separate wire parts.
+    fn frame(&mut self, mut wire: Vec<u8>, payload_len: usize) {
+        let payload_at = wire.len() - payload_len;
+        if payload_len > PIECE {
+            let (control, payload) = wire.split_at(payload_at);
+            self.copy_parts(control, false);
+            self.copy_parts(payload, true);
+            wipe(&mut wire);
+        } else {
+            let payload = wire.split_off(payload_at);
+            self.write(wire);
+            if !payload.is_empty() {
+                self.push_part(payload, true);
+            }
+        }
+    }
+
+    fn copy_parts(&mut self, bytes: &[u8], payload: bool) {
+        for chunk in bytes.chunks(PIECE) {
+            self.push_part(chunk.to_vec(), payload);
+        }
+    }
+
+    fn push_part(&mut self, bytes: Vec<u8>, payload: bool) {
+        let item = if self.ended {
+            Item::Conn(bytes)
+        } else if payload {
+            Item::Payload(bytes)
+        } else {
+            Item::Write(bytes)
+        };
+        self.push(item);
     }
 
     /// Queue the stream's end mark, once: after it nothing queued names the stream.
@@ -231,20 +244,17 @@ impl Queue {
 
     /// Queue `bytes` for core as STREAM_BODY records no larger than [`PIECE`], each a view of the one buffer
     /// (an empty message is one empty fragment); `last` is added to the final record's `flags`.
-    fn body(&mut self, flags: u32, last: u32, bytes: &Bytes) {
-        let mut at = 0;
-        loop {
-            let end = bytes.len().min(at + PIECE);
-            let fin = if end == bytes.len() { last } else { 0 };
+    fn body(&mut self, flags: u32, last: u32, mut bytes: Bytes) {
+        while bytes.len() > PIECE {
             self.push(Item::Body {
-                flags: flags | fin,
-                bytes: bytes.slice(at..end),
+                flags,
+                bytes: bytes.split_to(PIECE),
             });
-            at = end;
-            if at == bytes.len() {
-                break;
-            }
         }
+        self.push(Item::Body {
+            flags: flags | last,
+            bytes,
+        });
     }
 
     /// The stream ends, cleanly or failed with `failed`, and the conn closes (`abort`: with no closing
@@ -476,6 +486,8 @@ struct Dial {
     offered: Vec<String>,
     /// Every byte read since the request: the answer's head, then what follows it.
     seen: Vec<u8>,
+    /// The first unchecked start position for the head's four-byte terminator.
+    search_from: usize,
     ended: bool,
     /// Whole messages written before the 101: (text, bytes).
     held: Vec<(bool, Vec<u8>)>,
@@ -673,8 +685,8 @@ impl Session {
                 break;
             }
             match open.ws.read(&mut wire) {
-                Ok(Message::Binary(data)) => self.queue.body(MSG_BINARY, MSG_FIN, &data),
-                Ok(Message::Text(text)) => self.queue.body(MSG_TEXT, MSG_FIN, &text.into()),
+                Ok(Message::Binary(data)) => self.queue.body(MSG_BINARY, MSG_FIN, data),
+                Ok(Message::Text(text)) => self.queue.body(MSG_TEXT, MSG_FIN, text.into()),
                 Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
                 Ok(Message::Close(_)) => {
                     if open.scan.bad_close {
@@ -703,10 +715,19 @@ impl Session {
         // connection gone has no one to tell.
         let _ = open.ws.flush(&mut wire);
         self.more &= !ended;
-        if self.more {
-            open.unread = wire.unread.to_vec();
+        if self.more && !wire.unread.is_empty() {
+            if held.is_empty() {
+                open.unread = wire.unread.to_vec();
+            } else {
+                let remaining = wire.unread.len();
+                held.copy_within(held.len() - remaining.., 0);
+                wipe_bytes(&mut held[remaining..]);
+                held.truncate(remaining);
+                open.unread = held;
+            }
+        } else {
+            wipe(&mut held);
         }
-        wipe(&mut held);
         self.queue.write(out);
         if ended {
             self.finish_inbound();
@@ -735,53 +756,37 @@ impl Session {
         let State::Dialling(dial) = &mut self.state else {
             return Ok(());
         };
-        let answer = match handshake::read_answer(&dial.seen) {
-            Ok(Some(answer)) => answer,
-            Ok(None) if dial.ended => {
-                return Err(protocol(
-                    "ws: the connection ended before the upgrade answered",
-                ))
+        let answer = loop {
+            let answer = match handshake::read_answer(&dial.seen, dial.search_from) {
+                Ok(Some(answer)) => answer,
+                Ok(None) if dial.ended => {
+                    return Err(protocol(
+                        "ws: the connection ended before the upgrade answered",
+                    ))
+                }
+                Ok(None) => {
+                    dial.search_from = dial.seen.len().saturating_sub(3);
+                    return Ok(());
+                }
+                Err(why) => return Err(protocol(why)),
+            };
+            if !(100..200).contains(&answer.status) || answer.status == 101 {
+                break answer;
             }
-            Ok(None) => return Ok(()),
-            Err(why) => return Err(protocol(why)),
-        };
-        if (100..200).contains(&answer.status) && answer.status != 101 {
             // An informational head before the final answer: dropped, the final one follows.
             dial.seen.drain(..answer.head_len);
-            return self.answer();
-        }
-        let State::Dialling(dial) = std::mem::replace(&mut self.state, State::Done) else {
+            dial.search_from = 0;
+        };
+        let State::Dialling(mut dial) = std::mem::replace(&mut self.state, State::Done) else {
             return Ok(());
         };
-        let Dial {
-            expected,
-            offered,
-            mut seen,
-            ended,
-            held,
-            ..
-        } = dial;
-        let rest = seen.split_off(answer.head_len);
-        wipe(&mut seen);
         if answer.status == 101 {
-            handshake::check_switch(&answer, &expected, &offered).map_err(protocol)?;
-            self.queue.push(Item::Head {
-                end: false,
-                records: head_records(&answer)?,
-            });
-            let mut open = Open::new(Role::Client, TextScan::default(), self.max);
-            if let Some(masks) = &self.masks {
-                open.ws.set_mask_source(masks.clone());
-            }
-            open.scan.feed(&rest, true);
-            open.ended = ended;
-            self.state = State::Open(open);
-            for (text, bytes) in held {
-                self.send_message(text, bytes)?;
-            }
-            self.pump(&rest);
-            return Ok(());
+            let switched = self.switch(&answer, &mut dial);
+            wipe(&mut dial.seen);
+            return switched;
         }
+        let rest = dial.seen.split_off(answer.head_len);
+        wipe(&mut dial.seen);
         // Not an upgrade: the answer is the stream's head and body, as the framer's `Answered` phase handed up.
         let bodiless = matches!(answer.status, 100..=199 | 204 | 304);
         let chunked = if bodiless {
@@ -813,7 +818,7 @@ impl Session {
                 });
                 self.state = State::Answered(Answered {
                     inbound: rest.into(),
-                    ended,
+                    ended: dial.ended,
                     left,
                     chunked,
                 });
@@ -824,6 +829,28 @@ impl Session {
                 self.queue.finish(Some(CloseCode::Protocol), true);
             }
         }
+        Ok(())
+    }
+
+    /// Adopt the upgraded client connection and borrow any frames that arrived behind the 101.
+    fn switch(&mut self, answer: &handshake::Answer, dial: &mut Dial) -> Result<(), Fail> {
+        handshake::check_switch(answer, &dial.expected, &dial.offered).map_err(protocol)?;
+        self.queue.push(Item::Head {
+            end: false,
+            records: head_records(answer)?,
+        });
+        let rest = &dial.seen[answer.head_len..];
+        let mut open = Open::new(Role::Client, TextScan::default(), self.max);
+        if let Some(masks) = &self.masks {
+            open.ws.set_mask_source(masks.clone());
+        }
+        open.scan.feed(rest, true);
+        open.ended = dial.ended;
+        self.state = State::Open(open);
+        for (text, bytes) in dial.held.drain(..) {
+            self.send_message(text, bytes)?;
+        }
+        self.pump(rest);
         Ok(())
     }
 
@@ -858,7 +885,7 @@ impl Session {
             }
         };
         if !body.is_empty() {
-            self.queue.body(0, 0, &body.into());
+            self.queue.body(0, 0, body.into());
         }
         if let Some(whole) = finished {
             self.state = State::Done;
@@ -894,9 +921,7 @@ impl Session {
         // masked or not; everything before them is control (RFC 6455 section 5.2: the header's length
         // follows from the payload's and the mask bit, so nothing is searched for).
         if sent.is_ok() && out.len() >= payload_len + 2 {
-            let payload = out.split_off(out.len() - payload_len);
-            self.queue.write(out);
-            self.queue.payload(payload);
+            self.queue.frame(out, payload_len);
             self.payload_out = self.payload_out.saturating_add(payload_len as u64);
         } else {
             self.queue.write(out);
@@ -1018,6 +1043,7 @@ impl Session {
             expected,
             offered,
             seen: Vec::new(),
+            search_from: 0,
             ended: false,
             held: Vec::new(),
             message: Vec::new(),

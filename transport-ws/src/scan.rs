@@ -81,31 +81,42 @@ impl TextScan {
     pub(crate) fn feed(&mut self, mut bytes: &[u8], read_now: bool) {
         while !(self.bad || self.off) && !bytes.is_empty() {
             if self.left == 0 {
-                let need = if self.head_len < 2 {
-                    2
+                let head = if self.head_len == 0 && bytes.len() >= 2 {
+                    let need = header_size(bytes[1]);
+                    let Some((head, rest)) = bytes.split_at_checked(need) else {
+                        self.head[..bytes.len()].copy_from_slice(bytes);
+                        self.head_len = bytes.len();
+                        break;
+                    };
+                    bytes = rest;
+                    head
                 } else {
-                    header_size(self.head[1])
+                    let need = if self.head_len < 2 {
+                        2
+                    } else {
+                        header_size(self.head[1])
+                    };
+                    let take = (need - self.head_len).min(bytes.len());
+                    self.head[self.head_len..self.head_len + take].copy_from_slice(&bytes[..take]);
+                    self.head_len += take;
+                    bytes = &bytes[take..];
+                    if self.head_len < 2 || self.head_len < header_size(self.head[1]) {
+                        continue;
+                    }
+                    let len = self.head_len;
+                    self.head_len = 0;
+                    &self.head[..len]
                 };
-                let take = (need - self.head_len).min(bytes.len());
-                self.head[self.head_len..self.head_len + take].copy_from_slice(&bytes[..take]);
-                self.head_len += take;
-                bytes = &bytes[take..];
-                if self.head_len < 2 || self.head_len < header_size(self.head[1]) {
-                    continue;
-                }
-                let (first, second) = (self.head[0], self.head[1]);
+                let (first, second) = (head[0], head[1]);
                 let fin = first & 0x80 != 0;
                 let rsv = first & 0x70 != 0;
                 let opcode = first & 0x0f;
                 let masked = second & 0x80 != 0;
                 let (len, mask_at) = match second & 0x7f {
-                    126 => (
-                        u64::from(u16::from_be_bytes([self.head[2], self.head[3]])),
-                        4,
-                    ),
+                    126 => (u64::from(u16::from_be_bytes([head[2], head[3]])), 4),
                     127 => {
                         let mut l = [0_u8; 8];
-                        l.copy_from_slice(&self.head[2..10]);
+                        l.copy_from_slice(&head[2..10]);
                         (u64::from_be_bytes(l), 10)
                     }
                     l => (u64::from(l), 2),
@@ -139,11 +150,10 @@ impl TextScan {
                 self.left = len;
                 self.mask = masked.then(|| {
                     let mut m = [0_u8; 4];
-                    m.copy_from_slice(&self.head[mask_at..mask_at + 4]);
+                    m.copy_from_slice(&head[mask_at..mask_at + 4]);
                     m
                 });
                 self.at = 0;
-                self.head_len = 0;
             } else {
                 let n = usize::try_from(self.left)
                     .unwrap_or(usize::MAX)

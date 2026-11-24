@@ -440,15 +440,19 @@ impl Answer {
 }
 
 /// Parse the answer's head out of `seen` (every byte read since the request): `Ok(None)` while it is not whole,
-/// `Err` when it can never be one.
-pub(crate) fn read_answer(seen: &[u8]) -> Result<Option<Answer>, &'static str> {
-    let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") else {
+/// `Err` when it can never be one. Bytes before `search_from` cannot start the head terminator.
+pub(crate) fn read_answer(seen: &[u8], search_from: usize) -> Result<Option<Answer>, &'static str> {
+    let Some(end) = seen[search_from..]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+    else {
         return if seen.len() > HEAD_MAX {
             Err("the answer's head is over 64 KiB")
         } else {
             Ok(None)
         };
     };
+    let end = search_from + end;
     let head_len = end + 4;
     let head = &seen[..end];
     let mut lines = head
