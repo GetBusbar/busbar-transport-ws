@@ -13,7 +13,7 @@ const U64_LENGTH: u8 = 127;
 
 /// RFC 6455 section 8.1 fails a text message at its first invalid UTF-8 byte, mid-frame (Autobahn
 /// 6.4.3, 6.4.4). The protocol library judges a frame only as it completes, so this reads the bytes
-/// the session ingests: frame headers by the library's own parser, text payload bytes through
+/// the session ingests: frame headers parsed here as the library parses them, text payload bytes through
 /// `Utf8Error::error_len` (`None` = an incomplete tail, carried to the next bytes; `Some` = invalid).
 /// It only ever fails EARLIER than the library would; anything it cannot follow switches it off and
 /// the library alone judges. A frame whose header already breaks the protocol (RFC 6455 sections

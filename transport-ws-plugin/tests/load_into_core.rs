@@ -205,9 +205,11 @@ fn core_refuses_a_tampered_archive() {
     bytes[middle] ^= 0xff;
     std::fs::write(&archive, bytes).expect("tamper with the archive");
 
-    // Core refuses a plugins.dir holding an invalid archive loudly (the start scan never swallows it, busbar
-    // 568999d99c): the command fails naming the archive. Listed instead, it must not be ready.
-    let (ok, said) = run_list(&work.0, &plugins, None);
+    // Pinned to the tampered bytes, as `core_admits_the_dropped_in_plugin` pins the intact ones: the pin cannot be
+    // why it is refused, only what the bytes now hold. Core refuses a plugins.dir holding an invalid archive
+    // loudly (the start scan never swallows it, busbar 568999d99c): the command fails naming the archive.
+    // Listed instead, it must not be ready.
+    let (ok, said) = run_list(&work.0, &plugins, Some(&file_sha256(&archive)));
     if !ok {
         assert!(
             said.contains("invalid plugin") && said.contains(ARCHIVE),

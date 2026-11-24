@@ -88,6 +88,9 @@ fn a_malformed_missing_or_repeated_key_is_refused() {
         "short",
         "dGhlIHNhbXBsZSBub25jZQ=",
         "dGhlIHNhbXBsZSBub25jZQ!=",
+        // 24 characters ending in `==`, but the last one carries bits a 16-byte key does not have.
+        "dGhlIHNhbXBsZSBub25jZR==",
+        "=dGhlIHNhbXBsZSBub25jZQ=",
     ] {
         let mut lines = without("sec-websocket-key");
         lines.push(("sec-websocket-key", key));
@@ -325,4 +328,102 @@ fn a_dial_asking_for_an_extension_by_a_sealed_line_is_refused() {
     r.put(tag::H_SEALED_PAIR, &line).unwrap();
     let fail = request(r.as_bytes(), KEY.as_bytes()).unwrap_err();
     assert_eq!(fail.code(), refused::R_INVALID);
+}
+
+#[test]
+fn an_opening_that_is_not_a_get_or_states_two_versions_or_no_upgrade_token_is_refused() {
+    // Not GET.
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "POST").unwrap();
+    r.put_text(tag::H_PATH, "/echo").unwrap();
+    r.put_text(tag::H_AUTHORITY, "svc.test").unwrap();
+    for (name, value) in good() {
+        r.put_pair(tag::PAIR, name, value.as_bytes()).unwrap();
+    }
+    r.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    assert!(matches!(
+        read_upgrade(r.as_bytes()),
+        Err(Refuse::Invalid(_))
+    ));
+    // Two version lines, even both 13.
+    let mut twice = good();
+    twice.push(("sec-websocket-version", "13"));
+    assert_eq!(
+        read_upgrade(&head(&twice, &[])).unwrap_err(),
+        Refuse::Version
+    );
+    // A connection header that names the token only inside another word.
+    let mut lines = without("connection");
+    lines.push(("connection", "notupgrade"));
+    assert!(matches!(
+        read_upgrade(&head(&lines, &[])),
+        Err(Refuse::Invalid(_))
+    ));
+    // The tokens are matched case-insensitively, as list members.
+    let mut lines = without("upgrade");
+    lines.push(("upgrade", "h2c, WebSocket"));
+    assert!(read_upgrade(&head(&lines, &[])).is_ok());
+}
+
+#[test]
+fn a_dialled_target_or_host_with_a_space_or_control_byte_is_refused() {
+    for (path, authority) in [
+        ("/x HTTP/1.1\r\nx: y", "api.test"),
+        ("/x\ty", "api.test"),
+        ("/x", "api.test\r\nx: y"),
+        ("/x", "api test"),
+    ] {
+        let mut r = Reply::new();
+        r.put_text(tag::H_METHOD, "GET").unwrap();
+        r.put_text(tag::H_PATH, path).unwrap();
+        r.put_text(tag::H_AUTHORITY, authority).unwrap();
+        assert!(
+            request_flat(r.as_bytes(), KEY).is_err(),
+            "{path:?} {authority:?}"
+        );
+    }
+}
+
+#[test]
+fn a_101_that_is_not_a_websocket_upgrade_or_repeats_its_accept_is_refused() {
+    for lines in [
+        format!("connection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\n"),
+        format!("upgrade: websocket\r\nsec-websocket-accept: {ACCEPT}\r\n"),
+        format!(
+            "upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-accept: {ACCEPT}\r\n"
+        ),
+    ] {
+        let wire = format!("HTTP/1.1 101 x\r\n{lines}\r\n");
+        let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
+        assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err(), "{lines:?}");
+    }
+    let wire = format!(
+        "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: a\r\nsec-websocket-protocol: b\r\n\r\n"
+    );
+    let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
+    let offered = ["a".to_owned(), "b".to_owned()];
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &offered).is_err());
+}
+
+#[test]
+fn an_answer_head_of_exactly_the_limit_is_read() {
+    let mut wire = b"HTTP/1.1 403 x\r\nx-pad: ".to_vec();
+    wire.resize(HEAD_MAX - 4, b'a');
+    wire.extend_from_slice(b"\r\n\r\n");
+    let answer = read_answer(&wire, 0).unwrap().expect("whole");
+    assert_eq!(answer.head_len, HEAD_MAX);
+}
+
+#[test]
+fn junk_after_a_chunk_or_an_overlong_chunk_line_ends_the_body_unwhole() {
+    let mut decoder = Dechunk::default();
+    let mut inbound: VecDeque<u8> = b"3\r\nabcjunk\r\n".iter().copied().collect();
+    let mut body = Vec::new();
+    assert_eq!(decoder.feed(&mut inbound, &mut body), Some(false));
+    assert_eq!(body, b"abc");
+
+    let mut decoder = Dechunk::default();
+    let mut inbound: VecDeque<u8> = std::iter::repeat_n(b'1', CHUNK_LINE_MAX + 1).collect();
+    assert_eq!(decoder.feed(&mut inbound, &mut Vec::new()), Some(false));
 }

@@ -1092,14 +1092,14 @@ impl Session {
         self.queue.end(how);
     }
 
-    /// Drop every message not framed yet: nothing unframed may escape after WIRE_END, even if a pending client
+    /// Drop every message not framed yet, and its buffer: nothing unframed may escape after WIRE_END, even if a pending client
     /// upgrade succeeds.
     fn drop_unsent(&mut self) {
         match &mut self.state {
-            State::Open(open) => open.message.clear(),
+            State::Open(open) => open.message = Vec::new(),
             State::Dialling(dial) => {
-                dial.held.clear();
-                dial.message.clear();
+                dial.held = Vec::new();
+                dial.message = Vec::new();
             }
             _ => {}
         }
@@ -1175,7 +1175,7 @@ impl Session {
         }
         let size = message.len().saturating_add(bytes.len());
         if max > 0 && size > max {
-            message.clear();
+            *message = Vec::new();
             return Err(Fail::failed_because(
                 failed::F_LIMIT,
                 "ws: the message is over the ceiling",
@@ -1216,7 +1216,7 @@ impl Session {
         if open.failed.is_some() {
             return;
         }
-        open.message.clear();
+        open.message = Vec::new();
         let wire = open.close(code, reason);
         self.queue.write(wire);
     }

@@ -1145,3 +1145,42 @@ fn a_frame_header_declaring_a_huge_length_is_refused_not_reserved() {
     assert_eq!(close_code(&items), Some(1009));
     assert!(items.contains(&Item::Reset(1009)));
 }
+
+#[test]
+fn a_long_masked_text_fragment_is_judged_at_its_bad_byte_and_a_valid_one_passes() {
+    // A bad byte after a long ASCII run, at a payload index the mask key does not start on.
+    let mut payload = vec![b'a'; 21];
+    payload.push(0xff);
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(false, 1, &payload)).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1007));
+    assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
+
+    // Valid text longer than one judged chunk, with code points across the chunk edges.
+    let text = format!("abc{}", "\u{20ac}".repeat(300));
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(false, 1, text.as_bytes()))
+        .unwrap();
+    s.ingest(&Example, &frame(true, 0, b"x")).unwrap();
+    assert_eq!(
+        s.take(),
+        [Item::Body {
+            flags: MSG_TEXT | MSG_FIN,
+            bytes: Bytes::from(format!("{text}x"))
+        }]
+    );
+}
+
+#[test]
+fn a_message_refused_over_the_ceiling_leaves_no_buffer_behind() {
+    let mut s = accepted(64);
+    s.emit(&Example, E_BODY, MSG_BINARY, &[&[0; 60]]).unwrap();
+    assert!(s
+        .emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&[0; 8]])
+        .is_err());
+    let State::Open(open) = &s.state else {
+        panic!("still open")
+    };
+    assert_eq!(open.message.capacity(), 0);
+}

@@ -35,6 +35,7 @@ fn unknown_keys_null_zero_and_non_integers_are_refused_with_the_plugins_number()
         br#"{"limits.request_body_max_bytes": -1}"#,
         br#"{"limits.request_body_max_bytes": 1.5}"#,
         br#"{"limits.request_body_max_bytes": "9"}"#,
+        br#"{"limits.request_body_max_bytes": 1, "limits.request_body_max_bytes": 9}"#,
         b"[]",
         b"{",
     ] {

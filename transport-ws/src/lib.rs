@@ -60,7 +60,7 @@ impl Open for Ws {
         settings::load(config).map(|_| ())
     }
 
-    /// A server and client framer: begin, ingest, emit, timer and (round 9) offer; it speaks `websocket`.
+    /// A server and client framer: begin, ingest, emit, timer and offer; it speaks `websocket`.
     fn describe(d: &mut Describe<'_>) {
         d.methods(tp::M_BEGIN | tp::M_INGEST | tp::M_EMIT | tp::M_TIMER | tp::M_OFFER)
             .facts(tp::FB_SERVER | tp::FB_CLIENT)
