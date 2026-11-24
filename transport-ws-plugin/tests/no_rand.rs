@@ -24,7 +24,11 @@ fn the_tungstenite_lock_entry_names_no_rand() {
         "tungstenite comes from the reviewed fork: {entry}"
     );
     assert!(
-        !entry.contains("\"rand\""),
+        !entry.lines().any(|line| {
+            // A dependency row is `"rand"`, or `"rand 0.9.2"` when the lock holds more than one rand.
+            let dep = line.trim().trim_end_matches(',');
+            dep == "\"rand\"" || dep.starts_with("\"rand ")
+        }),
         "tungstenite must build without its rand feature (client masks come from the host): {entry}"
     );
 }

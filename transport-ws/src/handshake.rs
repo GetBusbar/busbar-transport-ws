@@ -349,6 +349,12 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<String>)
             _ => {}
         }
     }
+    // A request target never carries a fragment (RFC 9112 section 3.2): sealed query pairs go before where it was.
+    let path = match path.split_once('#') {
+        Some(("", _)) => "/",
+        Some((target, _)) => target,
+        None => path,
+    };
     if path.bytes().any(invalid_target_byte) {
         return Err(bad());
     }

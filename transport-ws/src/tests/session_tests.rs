@@ -266,6 +266,11 @@ fn a_message_over_the_ceiling_is_not_buffered() {
         .emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&[0; 5]])
         .unwrap_err();
     assert_eq!(fail.code(), failed::F_LIMIT);
+    assert!(s.take().is_empty());
+    let State::Open(open) = &s.state else {
+        panic!("still open")
+    };
+    assert_eq!(open.message.capacity(), 0);
 }
 
 #[test]
@@ -1183,4 +1188,54 @@ fn a_message_refused_over_the_ceiling_leaves_no_buffer_behind() {
         panic!("still open")
     };
     assert_eq!(open.message.capacity(), 0);
+}
+
+#[test]
+fn a_refusal_whose_status_is_not_4xx_or_5xx_is_refused_and_sends_nothing() {
+    for status in [0, 200, 399, 600] {
+        let mut s = accepted(0);
+        let fail = s.emit(&Example, E_REFUSE, status, &[b"no"]).unwrap_err();
+        assert_eq!(fail.code(), refused::R_INVALID, "status {status}");
+        assert!(s.take().is_empty(), "status {status}");
+    }
+}
+
+#[test]
+fn a_dial_holds_at_most_its_cap_of_messages_before_the_101() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    for _ in 0..MAX_HELD_MESSAGES {
+        s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[b"m"])
+            .unwrap();
+    }
+    let fail = s
+        .emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[b"m"])
+        .unwrap_err();
+    assert_eq!(fail.code(), failed::F_LIMIT);
+}
+
+#[test]
+fn a_peer_close_with_a_code_no_endpoint_may_send_fails_with_1002() {
+    for code in [0u16, 999, 1005, 1006, 1015, 5000] {
+        let mut s = accepted(0);
+        s.ingest(&Example, &frame(true, 8, &code.to_be_bytes()))
+            .unwrap();
+        let items = s.take();
+        assert!(items.contains(&Item::Reset(1002)), "code {code}: {items:?}");
+        assert!(!items.contains(&Item::End), "code {code}");
+    }
+}
+
+#[test]
+fn a_dialled_end_fails_server_text_that_turns_invalid_with_1007() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.ingest(&Example, &answer_101()).unwrap();
+    s.take();
+    // An unmasked, non-final text frame from the server whose third byte is not UTF-8.
+    s.ingest(&Example, &[0x01, 3, b'o', b'k', 0xff]).unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::Reset(1007)), "{items:?}");
+    assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
 }

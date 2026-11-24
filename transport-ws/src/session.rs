@@ -1024,6 +1024,13 @@ impl Session {
                 "ws: stream output has ended",
             ));
         }
+        // A refusal states a neutral 4xx or 5xx status (the low 16 bits); any other is refused (IF §8.7).
+        if pieces == piece::REFUSE && !(400..=599).contains(&(arg & 0xFFFF)) {
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "ws: a refusal's status is not 4xx or 5xx",
+            ));
+        }
         self.stock(h)?;
         // RESET_STALLED (0xFFFF_0001) carries bit 31 as part of its code: core's stall cut is always an
         // ordinary reset that closes 1013 at once, never a deferred one.

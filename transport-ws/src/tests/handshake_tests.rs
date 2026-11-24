@@ -427,3 +427,31 @@ fn junk_after_a_chunk_or_an_overlong_chunk_line_ends_the_body_unwhole() {
     let mut inbound: VecDeque<u8> = std::iter::repeat_n(b'1', CHUNK_LINE_MAX + 1).collect();
     assert_eq!(decoder.feed(&mut inbound, &mut Vec::new()), Some(false));
 }
+
+#[test]
+fn a_dialled_targets_fragment_is_not_sent_and_sealed_query_pairs_go_before_it() {
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/socket?a=1#frag").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    let mut query = Vec::new();
+    query.extend_from_slice(&5u32.to_le_bytes());
+    query.extend_from_slice(&12u32.to_le_bytes());
+    query.extend_from_slice(b"token");
+    r.put(tag::H_SEALED_QUERY, &query).unwrap();
+    let (segs, _) = request(r.as_bytes(), KEY.as_bytes()).unwrap();
+    assert_eq!(segs[0], Seg::Bytes(b"GET /socket?a=1&token=".to_vec()));
+    assert_eq!(segs[1], Seg::Sealed { slot: 0, len: 12 });
+
+    let (wire, _) = request_flat(&dial_head_at("#only"), KEY).unwrap();
+    assert!(wire.starts_with(b"GET / HTTP/1.1\r\n"));
+}
+
+/// A dialled head with no lines, at `path`.
+fn dial_head_at(path: &str) -> Vec<u8> {
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, path).unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    r.as_bytes().to_vec()
+}
