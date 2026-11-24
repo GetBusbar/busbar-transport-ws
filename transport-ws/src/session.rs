@@ -29,7 +29,9 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig, WebSocketContext};
 use tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes};
 
-use crate::handshake::{self, Dechunk};
+use crate::handshake::{
+    self, Dechunk, ACCEPT_TEXT_LEN, KEY_BYTES, SHA1_BYTES, SWITCHING_PROTOCOLS,
+};
 use crate::parts::{self, piece};
 use crate::scan::TextScan;
 
@@ -320,16 +322,22 @@ const MASK_STOCK: usize = 4096;
 /// (one mask each) fails closed rather than draw from nothing.
 const MASK_LOW: usize = 2048;
 
+#[derive(Default)]
+struct MaskStock {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
 /// The frame masks a dialled end's protocol machine draws (RFC 6455 section 5.3): the host's random bytes, drawn
 /// at the start of each call that holds the host (the tungstenite fork's `MaskSource`), so no frame is masked by a
 /// crate's own generator and the library links no `rand`. Shared between the session, which fills it, and the
 /// machine, which takes four bytes per client frame; it fails the send when it runs dry, never a short or
 /// repeated mask.
 #[derive(Clone, Default)]
-struct Masks(Arc<Mutex<VecDeque<u8>>>);
+struct Masks(Arc<Mutex<MaskStock>>);
 
 impl Masks {
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<u8>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MaskStock> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -339,13 +347,11 @@ impl Masks {
 impl MaskSource for Masks {
     fn fill(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         let mut stock = self.lock();
-        let n = buf.len();
-        if stock.len() < n {
+        let Some(masks) = stock.bytes[stock.at..].get(..buf.len()) else {
             return Err(std::io::Error::other("ws: the mask stock ran out"));
-        }
-        for (byte, mask) in buf.iter_mut().zip(stock.drain(..n)) {
-            *byte = mask;
-        }
+        };
+        buf.copy_from_slice(masks);
+        stock.at += buf.len();
         Ok(())
     }
 }
@@ -356,7 +362,7 @@ impl MaskSource for Masks {
 #[cfg(feature = "test-seeded")]
 pub(crate) mod seeded {
     /// The handshake key a seeded dial sends (RFC 6455 section 1.3's own example).
-    pub(crate) const KEY: &str = concat!("dGhlIHNhbXBs", "ZSBub25jZQ==");
+    pub(crate) const KEY: &[u8; crate::handshake::KEY_TEXT_LEN] = b"dGhlIHNhbXBsZSBub25jZQ==";
 }
 
 /// The protocol machine's configuration under the message ceiling `max` (`0` = none: the library's defaults).
@@ -482,7 +488,7 @@ impl Drop for Open {
 /// A dialled conn whose upgrade request went out and whose answer is not whole.
 struct Dial {
     /// The `sec-websocket-accept` the 101 must carry, and the subprotocols the request offered.
-    expected: String,
+    expected: [u8; ACCEPT_TEXT_LEN],
     offered: Vec<String>,
     /// Every byte read since the request: the answer's head, then what follows it.
     seen: Vec<u8>,
@@ -542,20 +548,25 @@ impl std::fmt::Debug for Session {
 /// it reaches core as a Fail (IF §15.4 rule (f)); tests supply a fixed answer.
 pub(crate) trait Crypto {
     /// SHA-1 of `data` (RFC 6455 section 4.2.2's accept).
-    fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail>;
+    fn sha1(&self, data: &[u8]) -> Result<[u8; SHA1_BYTES], Fail>;
     /// The 16 random bytes of a fresh handshake key.
-    fn key_bytes(&self) -> Result<[u8; 16], Fail>;
+    fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail>;
     /// Fill `buf` with random bytes (a client frame's masks, RFC 6455 section 5.3).
     #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail>;
 }
 
 impl Crypto for Host {
-    fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail> {
-        Ok(self.digest(Hash::Sha1, data)?.as_slice().to_vec())
+    fn sha1(&self, data: &[u8]) -> Result<[u8; SHA1_BYTES], Fail> {
+        self.digest(Hash::Sha1, data)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| {
+                Fail::failed_because(failed::F_UNAVAILABLE, "ws: invalid SHA-1 digest length")
+            })
     }
-    fn key_bytes(&self) -> Result<[u8; 16], Fail> {
-        Ok(self.random::<16>()?)
+    fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail> {
+        Ok(self.random::<KEY_BYTES>()?)
     }
     #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail> {
@@ -614,16 +625,26 @@ impl Session {
             return Ok(());
         };
         let mut stock = masks.lock();
-        if stock.len() >= MASK_LOW {
+        let start = stock.at;
+        let remaining = stock.bytes.len() - start;
+        if remaining >= MASK_LOW {
             return Ok(());
         }
-        let mut fresh = vec![0_u8; MASK_STOCK - stock.len()];
+        stock.bytes.copy_within(start.., 0);
+        stock.at = 0;
+        stock.bytes.resize(MASK_STOCK, 0);
+        let fresh = &mut stock.bytes[remaining..];
         #[cfg(not(feature = "test-seeded"))]
-        h.mask_bytes(&mut fresh)?;
+        if let Err(fail) = h.mask_bytes(fresh) {
+            wipe_bytes(fresh);
+            stock.bytes.truncate(remaining);
+            return Err(fail);
+        }
         #[cfg(feature = "test-seeded")]
-        let _ = h;
-        stock.extend(fresh.iter());
-        wipe(&mut fresh);
+        {
+            let _ = h;
+            fresh.fill(0);
+        }
         Ok(())
     }
 
@@ -635,7 +656,7 @@ impl Session {
                 if bytes.is_empty() {
                     open.ended = true;
                 } else {
-                    open.scan.feed(bytes, true);
+                    open.scan.feed(bytes);
                 }
                 self.pump(bytes);
             }
@@ -765,12 +786,15 @@ impl Session {
                     ))
                 }
                 Ok(None) => {
-                    dial.search_from = dial.seen.len().saturating_sub(3);
+                    dial.search_from = dial
+                        .seen
+                        .len()
+                        .saturating_sub(handshake::HEAD_END.len() - 1);
                     return Ok(());
                 }
                 Err(why) => return Err(protocol(why)),
             };
-            if !(100..200).contains(&answer.status) || answer.status == 101 {
+            if !(100..200).contains(&answer.status) || answer.status == SWITCHING_PROTOCOLS {
                 break answer;
             }
             // An informational head before the final answer: dropped, the final one follows.
@@ -780,7 +804,7 @@ impl Session {
         let State::Dialling(mut dial) = std::mem::replace(&mut self.state, State::Done) else {
             return Ok(());
         };
-        if answer.status == 101 {
+        if answer.status == SWITCHING_PROTOCOLS {
             let switched = self.switch(&answer, &mut dial);
             wipe(&mut dial.seen);
             return switched;
@@ -804,7 +828,7 @@ impl Session {
         };
         let declared = if bodiless {
             Ok(Some(0))
-        } else if chunked.is_some() || answer.all("transfer-encoding").next().is_some() {
+        } else if chunked.is_some() {
             Ok(None)
         } else {
             handshake::content_length(&answer)
@@ -844,7 +868,7 @@ impl Session {
         if let Some(masks) = &self.masks {
             open.ws.set_mask_source(masks.clone());
         }
-        open.scan.feed(rest, true);
+        open.scan.feed(rest);
         open.ended = dial.ended;
         self.state = State::Open(open);
         for (text, bytes) in dial.held.drain(..) {
@@ -1015,17 +1039,17 @@ impl Session {
                 "ws: a dialled conn opens one stream",
             ));
         }
-        let drawn = handshake::key_text(&h.key_bytes()?);
+        let random = h.key_bytes()?;
         #[cfg(feature = "test-seeded")]
         let key = {
-            drop(drawn);
-            seeded::KEY.to_owned()
+            let _ = random;
+            *seeded::KEY
         };
         #[cfg(not(feature = "test-seeded"))]
-        let key = drawn;
+        let key = handshake::key_text(&random);
         // The accept is worked out before the request is built: a host that cannot hash leaves no request, which
         // can carry credentials, behind.
-        let digest = h.sha1(&handshake::accept_input(key.as_bytes()))?;
+        let digest = h.sha1(&handshake::accept_input(&key))?;
         let expected = handshake::accept_value(&digest);
         let (request, offered) = handshake::request(head, &key)?;
         // STREAM_OPENED first (rule L2), then the request in wire order: control parts around the place

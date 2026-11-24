@@ -23,15 +23,12 @@ use crate::handshake::tests::{good, head, ACCEPT, KEY};
 struct Example;
 
 impl Crypto for Example {
-    fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail> {
-        assert_eq!(
-            data,
-            handshake::accept_input(KEY.as_bytes()),
-            "only the example key is hashed"
-        );
-        Ok(STANDARD.decode(ACCEPT).unwrap())
+    fn sha1(&self, data: &[u8]) -> Result<[u8; SHA1_BYTES], Fail> {
+        let input = handshake::accept_input(KEY.as_bytes().try_into().unwrap());
+        assert_eq!(data, &input[..], "only the example key is hashed");
+        Ok(STANDARD.decode(ACCEPT).unwrap().try_into().unwrap())
     }
-    fn key_bytes(&self) -> Result<[u8; 16], Fail> {
+    fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail> {
         Ok(STANDARD.decode(KEY).unwrap().try_into().unwrap())
     }
     /// A counting pattern, so a test can read which host bytes a frame carries.
@@ -515,10 +512,10 @@ impl HostMasks {
 }
 
 impl Crypto for HostMasks {
-    fn sha1(&self, data: &[u8]) -> Result<Vec<u8>, Fail> {
+    fn sha1(&self, data: &[u8]) -> Result<[u8; SHA1_BYTES], Fail> {
         Example.sha1(data)
     }
-    fn key_bytes(&self) -> Result<[u8; 16], Fail> {
+    fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail> {
         Example.key_bytes()
     }
     #[cfg(not(feature = "test-seeded"))]

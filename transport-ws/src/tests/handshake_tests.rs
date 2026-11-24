@@ -49,7 +49,7 @@ fn without(name: &str) -> Vec<(&'static str, &'static str)> {
 fn a_good_upgrade_is_read_with_its_key_and_the_supplied_lines() {
     let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
     let upgrade = read_upgrade(&bytes).expect("a good upgrade");
-    assert_eq!(upgrade.key, KEY.as_bytes());
+    assert_eq!(&upgrade.key[..], KEY.as_bytes());
     assert_eq!(upgrade.respond, [("sec-websocket-protocol", &b"chat"[..])]);
 }
 
@@ -142,15 +142,16 @@ fn a_committed_status_other_than_101_is_refused() {
 #[test]
 fn the_accept_is_the_base64_sha1_of_the_key_and_the_guid() {
     // The digest of `KEY` + GUID is RFC 6455's example answer; the transport only encodes what the host computed.
-    let digest = STANDARD.decode(ACCEPT).unwrap();
-    assert_eq!(accept_value(&digest), ACCEPT);
-    assert_eq!(&accept_input(KEY.as_bytes())[..24], KEY.as_bytes());
-    assert!(accept_input(KEY.as_bytes()).ends_with(b"5AB0DC85B11"));
+    let digest = STANDARD.decode(ACCEPT).unwrap().try_into().unwrap();
+    let input = accept_input(KEY.as_bytes().try_into().unwrap());
+    assert_eq!(&accept_value(&digest)[..], ACCEPT.as_bytes());
+    assert_eq!(&input[..KEY_TEXT_LEN], KEY.as_bytes());
+    assert!(input.ends_with(b"5AB0DC85B11"));
 }
 
 #[test]
 fn the_101_states_its_own_lines_then_the_supplied_ones() {
-    let wire = response(ACCEPT, &[("sec-websocket-protocol", b"chat")]);
+    let wire = response(ACCEPT.as_bytes(), &[("sec-websocket-protocol", b"chat")]);
     assert_eq!(
         wire,
         format!(
@@ -221,8 +222,8 @@ fn an_answer_is_read_once_its_head_is_whole() {
     let answer = read_answer(wire, 27).unwrap().expect("whole");
     assert_eq!(answer.status, 101);
     assert_eq!(&wire[answer.head_len..], b"\x81\x00");
-    check_switch(&answer, ACCEPT, &[]).expect("a good 101");
-    assert!(check_switch(&answer, "other", &[]).is_err());
+    check_switch(&answer, ACCEPT.as_bytes(), &[]).expect("a good 101");
+    assert!(check_switch(&answer, b"other", &[]).is_err());
 }
 
 #[test]
@@ -231,7 +232,7 @@ fn a_101_that_names_an_extension_nobody_offered_is_refused() {
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n"
     );
     let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
-    assert!(check_switch(&answer, ACCEPT, &[]).is_err());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
 }
 
 #[test]
@@ -245,9 +246,9 @@ fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_hav
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: sub-a\r\n\r\n"
     );
     let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
-    assert!(check_switch(&answer, ACCEPT, &["sub-a".to_owned()]).is_ok());
-    assert!(check_switch(&answer, ACCEPT, &["other".to_owned()]).is_err());
-    assert!(check_switch(&answer, ACCEPT, &[]).is_err());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &["sub-a".to_owned()]).is_ok());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &["other".to_owned()]).is_err());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
 }
 
 #[test]

@@ -6,6 +6,11 @@
 
 use tungstenite::protocol::frame::coding::CloseCode;
 
+const MASK_BIT: u8 = 0x80;
+const LENGTH_BITS: u8 = 0x7f;
+const U16_LENGTH: u8 = 126;
+const U64_LENGTH: u8 = 127;
+
 /// RFC 6455 section 8.1 fails a text message at its first invalid UTF-8 byte, mid-frame (Autobahn
 /// 6.4.3, 6.4.4). The protocol library judges a frame only as it completes, so this reads the bytes
 /// the session ingests: frame headers by the library's own parser, text payload bytes through
@@ -48,12 +53,12 @@ pub(crate) struct TextScan {
 /// The size of a frame header whose second byte is `second` (RFC 6455 section 5.2): the first two
 /// bytes, the extended payload length (`126`: 2 bytes, `127`: 8), and the masking key if set.
 fn header_size(second: u8) -> usize {
-    let extended = match second & 0x7f {
-        126 => 2,
-        127 => 8,
+    let extended = match second & LENGTH_BITS {
+        U16_LENGTH => 2,
+        U64_LENGTH => 8,
         _ => 0,
     };
-    2 + extended + if second & 0x80 != 0 { 4 } else { 0 }
+    2 + extended + if second & MASK_BIT != 0 { 4 } else { 0 }
 }
 
 /// The bytes a text payload is judged in at once: unmasked into the stack, after the carried tail.
@@ -72,13 +77,9 @@ impl TextScan {
     /// known from its first two bytes) and read here, as the protocol library's parser reads it,
     /// without that parser's per-call trace records.
     ///
-    /// `read_now`: the library reads every frame whose last byte is in `bytes` during this same
-    /// call (the bytes are in its pipe, and the session's drive follows). The rest of a text
-    /// message's LAST frame found here is then not judged: the library judges the whole message as
-    /// it completes, in this call, so judging it here could fail it no earlier (and a third pass
-    /// over its bytes buys nothing). A non-final fragment, or a last frame still incomplete, is
-    /// judged as it arrives.
-    pub(crate) fn feed(&mut self, mut bytes: &[u8], read_now: bool) {
+    /// Defer validation of a completed text message to the library. Judge non-final fragments
+    /// and incomplete final frames as they arrive.
+    pub(crate) fn feed(&mut self, mut bytes: &[u8]) {
         while !(self.bad || self.off) && !bytes.is_empty() {
             if self.left == 0 {
                 let head = if self.head_len == 0 && bytes.len() >= 2 {
@@ -111,10 +112,10 @@ impl TextScan {
                 let fin = first & 0x80 != 0;
                 let rsv = first & 0x70 != 0;
                 let opcode = first & 0x0f;
-                let masked = second & 0x80 != 0;
-                let (len, mask_at) = match second & 0x7f {
-                    126 => (u64::from(u16::from_be_bytes([head[2], head[3]])), 4),
-                    127 => {
+                let masked = second & MASK_BIT != 0;
+                let (len, mask_at) = match second & LENGTH_BITS {
+                    U16_LENGTH => (u64::from(u16::from_be_bytes([head[2], head[3]])), 4),
+                    U64_LENGTH => {
                         let mut l = [0_u8; 8];
                         l.copy_from_slice(&head[2..10]);
                         (u64::from_be_bytes(l), 10)
@@ -159,7 +160,7 @@ impl TextScan {
                     .unwrap_or(usize::MAX)
                     .min(bytes.len());
                 if self.text {
-                    if read_now && self.fin && n as u64 == self.left {
+                    if self.fin && n as u64 == self.left {
                         self.tail_len = 0;
                     } else {
                         self.read_text(&bytes[..n]);

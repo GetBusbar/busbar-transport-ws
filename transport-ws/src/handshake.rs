@@ -18,17 +18,30 @@ use busbar_plugin_abi::records::{tag, Records, U32Rec};
 /// RFC 6455 section 1.3's fixed GUID, appended to the key before the SHA-1.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+pub(crate) const KEY_BYTES: usize = 16;
+pub(crate) const KEY_TEXT_LEN: usize = 24;
+pub(crate) const SHA1_BYTES: usize = 20;
+pub(crate) const ACCEPT_TEXT_LEN: usize = 28;
+pub(crate) const SWITCHING_PROTOCOLS: u16 = 101;
+pub(crate) const HEAD_END: &[u8] = b"\r\n\r\n";
+
 /// The most bytes an answer's head may take before it is judged malformed.
 pub(crate) const HEAD_MAX: usize = 64 * 1024;
 
+const UPGRADE: &str = "upgrade";
+const CONNECTION: &str = "connection";
+const KEY: &str = "sec-websocket-key";
+const VERSION: &str = "sec-websocket-version";
+const ACCEPT: &str = "sec-websocket-accept";
+const EXTENSIONS: &str = "sec-websocket-extensions";
+const SUBPROTOCOL: &str = "sec-websocket-protocol";
+const HOST: &str = "host";
+const CONTENT_LENGTH: &str = "content-length";
+const TRANSFER_ENCODING: &str = "transfer-encoding";
+
 /// The four names a framer adds itself on a dialled head (IF §8.7 round 23); core drops them from every head it
 /// sends, so a head that still carries one is not echoed.
-pub(crate) const HANDSHAKE_NAMES: [&str; 4] = [
-    "upgrade",
-    "connection",
-    "sec-websocket-key",
-    "sec-websocket-version",
-];
+pub(crate) const HANDSHAKE_NAMES: [&str; 4] = [UPGRADE, CONNECTION, KEY, VERSION];
 
 /// Why an accepted upgrade is refused before the 101 (core answers it as the HTTP transport would have).
 #[derive(Debug, PartialEq, Eq)]
@@ -56,7 +69,7 @@ impl From<Refuse> for Fail {
 /// A valid accepted opening: the client's key, and the lines core supplied for the 101.
 #[derive(Debug)]
 pub(crate) struct Upgrade<'a> {
-    pub(crate) key: &'a [u8],
+    pub(crate) key: &'a [u8; KEY_TEXT_LEN],
     pub(crate) respond: Vec<(&'a str, &'a [u8])>,
 }
 
@@ -92,6 +105,11 @@ fn is_value(value: &[u8]) -> bool {
         .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
+/// A byte disallowed in an HTTP request target or authority on the wire.
+fn invalid_target_byte(b: u8) -> bool {
+    b <= b' ' || b == 0x7f
+}
+
 /// Whether the comma-separated `value` lists `token`, compared ASCII case-insensitively.
 fn lists(value: &[u8], token: &str) -> bool {
     value
@@ -101,25 +119,25 @@ fn lists(value: &[u8], token: &str) -> bool {
 
 /// RFC 6455 section 4.1: a key is the base64 of 16 bytes, so 24 characters ending in `==`, the last one
 /// carrying only the two high bits of the final byte (`A`, `Q`, `g`, `w`).
-fn is_key(key: &[u8]) -> bool {
-    key.len() == 24
-        && key.ends_with(b"==")
-        && key[..22]
+fn is_key(key: &[u8; KEY_TEXT_LEN]) -> bool {
+    let (encoded, padding) = key.split_at(KEY_TEXT_LEN - 2);
+    padding == b"=="
+        && encoded
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
-        && b"AQgw".contains(&key[21])
+        && b"AQgw".contains(&encoded[encoded.len() - 1])
 }
 
 /// The names the 101 carries only as the transport writes them, and the hop-by-hop ones no 101 may carry.
 fn owned_by_the_101(name: &str) -> bool {
     [
-        "upgrade",
-        "connection",
-        "sec-websocket-accept",
-        "content-length",
-        "transfer-encoding",
+        UPGRADE,
+        CONNECTION,
+        ACCEPT,
+        CONTENT_LENGTH,
+        TRANSFER_ENCODING,
         "keep-alive",
-        "host",
+        HOST,
     ]
     .iter()
     .any(|owned| name.eq_ignore_ascii_case(owned))
@@ -145,7 +163,7 @@ pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
             tag::H_AUTHORITY => authority = Some(rec.text().map_err(|_| BAD)?),
             tag::H_STATUS => {
                 let status = rec.pod::<U32Rec>().map_err(|_| BAD)?;
-                if status.value != 101 {
+                if status.value != u32::from(SWITCHING_PROTOCOLS) {
                     return Err(Refuse::Invalid("the committed status is not 101"));
                 }
                 committed = true;
@@ -162,14 +180,14 @@ pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
                         ));
                     }
                     respond.push((name, value));
-                } else if name.eq_ignore_ascii_case("upgrade") {
-                    upgrade |= lists(value, "websocket");
-                } else if name.eq_ignore_ascii_case("connection") {
-                    connection |= lists(value, "upgrade");
-                } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+                } else if name.eq_ignore_ascii_case(UPGRADE) {
+                    upgrade = upgrade || lists(value, crate::UPGRADE_WORD);
+                } else if name.eq_ignore_ascii_case(CONNECTION) {
+                    connection = connection || lists(value, UPGRADE);
+                } else if name.eq_ignore_ascii_case(KEY) {
                     keys += 1;
                     key = Some(value.trim_ascii());
-                } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+                } else if name.eq_ignore_ascii_case(VERSION) {
                     versions += 1;
                     version = Some(value.trim_ascii());
                 }
@@ -192,7 +210,7 @@ pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
     if versions != 1 || version != Some(&b"13"[..]) {
         return Err(Refuse::Version);
     }
-    match key {
+    match key.and_then(|key| key.try_into().ok()) {
         Some(key) if keys == 1 && is_key(key) => Ok(Upgrade { key, respond }),
         _ => Err(Refuse::Invalid(
             "the sec-websocket-key is missing, repeated or malformed",
@@ -201,26 +219,31 @@ pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
 }
 
 /// What the SHA-1 of an accept is taken over: the key, then the GUID.
-pub(crate) fn accept_input(key: &[u8]) -> Vec<u8> {
-    let mut input = Vec::with_capacity(key.len() + GUID.len());
-    input.extend_from_slice(key);
-    input.extend_from_slice(GUID);
+pub(crate) fn accept_input(key: &[u8; KEY_TEXT_LEN]) -> [u8; KEY_TEXT_LEN + GUID.len()] {
+    let mut input = [0; KEY_TEXT_LEN + GUID.len()];
+    let (prefix, suffix) = input.split_at_mut(KEY_TEXT_LEN);
+    prefix.copy_from_slice(key);
+    suffix.copy_from_slice(GUID);
     input
 }
 
 /// The `sec-websocket-accept` value for a SHA-1 `digest` of [`accept_input`].
-pub(crate) fn accept_value(digest: &[u8]) -> String {
-    STANDARD.encode(digest)
+pub(crate) fn accept_value(digest: &[u8; SHA1_BYTES]) -> [u8; ACCEPT_TEXT_LEN] {
+    let mut accept = [0; ACCEPT_TEXT_LEN];
+    STANDARD
+        .encode_slice(digest, &mut accept)
+        .expect("the encoded SHA-1 digest fits in 28 bytes");
+    accept
 }
 
 /// The 101 an accepted opening is answered with: the three lines the transport owns, then the lines core supplied.
-pub(crate) fn response(accept: &str, respond: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn response(accept: &[u8], respond: &[(&str, &[u8])]) -> Vec<u8> {
     let mut wire = Vec::with_capacity(160);
     wire.extend_from_slice(
         b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n",
     );
     wire.extend_from_slice(b"sec-websocket-accept: ");
-    wire.extend_from_slice(accept.as_bytes());
+    wire.extend_from_slice(accept);
     wire.extend_from_slice(b"\r\n");
     for (name, value) in respond {
         wire.extend_from_slice(name.as_bytes());
@@ -233,14 +256,19 @@ pub(crate) fn response(accept: &str, respond: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// A fresh handshake key: the base64 of 16 bytes the host drew.
-pub(crate) fn key_text(random: &[u8; 16]) -> String {
-    STANDARD.encode(random)
+#[cfg(not(feature = "test-seeded"))]
+pub(crate) fn key_text(random: &[u8; KEY_BYTES]) -> [u8; KEY_TEXT_LEN] {
+    let mut key = [0; KEY_TEXT_LEN];
+    STANDARD
+        .encode_slice(random, &mut key)
+        .expect("the encoded handshake key fits in 24 bytes");
+    key
 }
 
 /// The dialled upgrade request: the request line, `host`, the four handshake lines, then `head`'s own lines
 /// as handed (IF §8.7 round 22 and 23; `head` is E_HEAD's records: H_METHOD, H_PATH, H_AUTHORITY, H_SCHEME,
 /// PAIR*, H_BUDGET_NS?, H_BODY_LEN?). A body-less GET upgrade carries neither budget nor length.
-pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<Seg>, Vec<String>), Fail> {
+pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<String>), Fail> {
     let bad = || {
         Fail::refused_because(
             refused::R_INVALID,
@@ -294,13 +322,13 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<Seg>, Vec<String>),
                 {
                     continue;
                 }
-                if name.eq_ignore_ascii_case("sec-websocket-extensions") {
+                if name.eq_ignore_ascii_case(EXTENSIONS) {
                     return Err(Fail::refused_because(
                         refused::R_INVALID,
                         "ws: websocket extensions are not negotiated",
                     ));
                 }
-                if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                if name.eq_ignore_ascii_case(SUBPROTOCOL) {
                     for token in value.split(|&b| b == b',') {
                         let token = token.trim_ascii();
                         if !token.is_empty() {
@@ -313,13 +341,10 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<Seg>, Vec<String>),
             _ => {}
         }
     }
-    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if path.bytes().any(invalid_target_byte) {
         return Err(bad());
     }
-    let host_line = pairs
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-        .map(|(_, value)| *value);
+    let authority = authority.filter(|host| !host.is_empty());
     // The request as runs of bytes around the places of its sealed values: this image never holds a
     // value, a filler, or anything of the value's length but the number the engine stated.
     let mut segs: Vec<Seg> = Vec::new();
@@ -329,7 +354,7 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<Seg>, Vec<String>),
     wire.extend_from_slice(path.as_bytes());
     let mut has_query = path.contains('?');
     for (name, len) in sealed_queries {
-        if name.iter().any(|b| *b <= 0x20 || *b == 0x7f) {
+        if name.iter().copied().any(invalid_target_byte) {
             return Err(bad());
         }
         wire.push(if has_query { b'&' } else { b'?' });
@@ -341,26 +366,27 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<Seg>, Vec<String>),
         slot += 1;
     }
     wire.extend_from_slice(b" HTTP/1.1\r\n");
-    match (authority, host_line) {
-        (Some(host), _) if !host.is_empty() => {
-            if host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-                return Err(bad());
-            }
-            wire.extend_from_slice(b"host: ");
-            wire.extend_from_slice(host.as_bytes());
-            wire.extend_from_slice(b"\r\n");
+    if let Some(host) = authority {
+        if host.bytes().any(invalid_target_byte) {
+            return Err(bad());
         }
-        (_, Some(_)) => {}
-        _ => return Err(bad()),
+        wire.extend_from_slice(b"host: ");
+        wire.extend_from_slice(host.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    } else if !pairs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(HOST))
+    {
+        return Err(bad());
     }
     wire.extend_from_slice(
         b"upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\n",
     );
     wire.extend_from_slice(b"sec-websocket-key: ");
-    wire.extend_from_slice(key.as_bytes());
+    wire.extend_from_slice(key);
     wire.extend_from_slice(b"\r\n");
     for (name, value) in pairs {
-        if authority.is_some_and(|host| !host.is_empty()) && name.eq_ignore_ascii_case("host") {
+        if authority.is_some() && name.eq_ignore_ascii_case(HOST) {
             continue;
         }
         wire.extend_from_slice(name.as_bytes());
@@ -384,7 +410,7 @@ pub(crate) fn request(head: &[u8], key: &str) -> Result<(Vec<Seg>, Vec<String>),
 /// The dialled upgrade request of a head that seals nothing, as its bytes (tests pin the wire with it).
 #[cfg(test)]
 pub(crate) fn request_flat(head: &[u8], key: &str) -> Result<(Vec<u8>, Vec<String>), Fail> {
-    let (segs, offered) = request(head, key)?;
+    let (segs, offered) = request(head, key.as_bytes())?;
     let mut wire = Vec::new();
     for seg in segs {
         match seg {
@@ -443,8 +469,8 @@ impl Answer {
 /// `Err` when it can never be one. Bytes before `search_from` cannot start the head terminator.
 pub(crate) fn read_answer(seen: &[u8], search_from: usize) -> Result<Option<Answer>, &'static str> {
     let Some(end) = seen[search_from..]
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+        .windows(HEAD_END.len())
+        .position(|w| w == HEAD_END)
     else {
         return if seen.len() > HEAD_MAX {
             Err("the answer's head is over 64 KiB")
@@ -453,7 +479,7 @@ pub(crate) fn read_answer(seen: &[u8], search_from: usize) -> Result<Option<Answ
         };
     };
     let end = search_from + end;
-    let head_len = end + 4;
+    let head_len = end + HEAD_END.len();
     let head = &seen[..end];
     let mut lines = head
         .split(|&b| b == b'\n')
@@ -498,24 +524,24 @@ pub(crate) fn read_answer(seen: &[u8], search_from: usize) -> Result<Option<Answ
 /// none, RFC 6455 section 4.1) and selects at most one of the `offered` subprotocols.
 pub(crate) fn check_switch(
     answer: &Answer,
-    expected: &str,
+    expected: &[u8],
     offered: &[String],
 ) -> Result<(), &'static str> {
-    if !answer.all("upgrade").any(|v| lists(v, "websocket")) {
+    if !answer.all(UPGRADE).any(|v| lists(v, crate::UPGRADE_WORD)) {
         return Err("the 101 does not upgrade to websocket");
     }
-    if !answer.all("connection").any(|v| lists(v, "upgrade")) {
+    if !answer.all(CONNECTION).any(|v| lists(v, UPGRADE)) {
         return Err("the 101 does not carry connection: upgrade");
     }
-    let mut accepts = answer.all("sec-websocket-accept");
+    let mut accepts = answer.all(ACCEPT);
     match (accepts.next(), accepts.next()) {
-        (Some(accept), None) if accept == expected.as_bytes() => {}
+        (Some(accept), None) if accept == expected => {}
         _ => return Err("the sec-websocket-accept does not match the key"),
     }
-    if answer.all("sec-websocket-extensions").next().is_some() {
+    if answer.all(EXTENSIONS).next().is_some() {
         return Err("the 101 names an extension nobody offered");
     }
-    let mut chosen = answer.all("sec-websocket-protocol");
+    let mut chosen = answer.all(SUBPROTOCOL);
     match (chosen.next(), chosen.next()) {
         (None, _) => {}
         (Some(one), None) if offered.iter().any(|o| o.as_bytes() == one) => {}
@@ -537,7 +563,7 @@ fn digits(s: &str, radix: u32) -> Option<u64> {
 /// length or its values disagree (RFC 9112 section 6.3), which leaves the body's end unknowable.
 pub(crate) fn content_length(answer: &Answer) -> Result<Option<u64>, ()> {
     let mut declared = None;
-    for value in answer.all("content-length") {
+    for value in answer.all(CONTENT_LENGTH) {
         let text = std::str::from_utf8(value).map_err(|_| ())?;
         for member in text.split(',') {
             let n = digits(member.trim(), 10).ok_or(())?;
@@ -553,7 +579,7 @@ pub(crate) fn content_length(answer: &Answer) -> Result<Option<u64>, ()> {
 /// transfer coding, which this transport cannot decode and so cannot hand up.
 pub(crate) fn chunked(answer: &Answer) -> Result<bool, ()> {
     let mut chunked = false;
-    for value in answer.all("transfer-encoding") {
+    for value in answer.all(TRANSFER_ENCODING) {
         let text = std::str::from_utf8(value).map_err(|_| ())?;
         for coding in text.split(',') {
             if chunked || !coding.trim().eq_ignore_ascii_case("chunked") {
@@ -627,10 +653,7 @@ impl Dechunk {
                 self.line.push(b);
                 continue;
             }
-            let mut line = std::mem::take(&mut self.line);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
+            let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
             self.stage = match self.stage {
                 Stage::Size => {
                     let size = line.split(|c| *c == b';').next().unwrap_or_default();
@@ -648,6 +671,7 @@ impl Dechunk {
                 Stage::Trailer => Stage::Trailer,
                 _ => Stage::Malformed,
             };
+            self.line.clear();
         }
     }
 }
