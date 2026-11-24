@@ -751,7 +751,8 @@ impl Session {
                 open.unread = wire.unread.to_vec();
             } else {
                 let remaining = wire.unread.len();
-                held.copy_within(held.len() - remaining.., 0);
+                let start = held.len() - remaining;
+                held.copy_within(start.., 0);
                 wipe_bytes(&mut held[remaining..]);
                 held.truncate(remaining);
                 open.unread = held;
