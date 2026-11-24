@@ -116,15 +116,34 @@ fn pack(plugins: &Path) -> PathBuf {
     out
 }
 
+/// The SHA-256 of a file, lowercase hex: what an operator writes as a `plugins.fetch` archive pin.
+fn file_sha256(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).expect("read the archive"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// `busbar --list-plugins` over a minimal config whose plugins directory is `plugins`: whether the
 /// command succeeded, and its whole output.
-fn run_list(work: &Path, plugins: &Path) -> (bool, String) {
+///
+/// `pin`: the archive's SHA-256 in the base `plugins.fetch` entry, as an operator writes it. Core
+/// opens a dropped-in archive it reads at start only under that exact pin (busbar appbuild.rs
+/// `validate_bootstrap_archive`); the file is already in `plugins`, so the pinned entry is served
+/// from it (cached) and nothing is downloaded.
+fn run_list(work: &Path, plugins: &Path, pin: Option<&str>) -> (bool, String) {
     // No providers file: core needs none beside the config (an absent default is an empty catalog).
     let config = work.join("config.yaml");
+    let fetch = pin.map_or_else(String::new, |sha256| {
+        format!(
+            "  fetch:\n    - {{ url: \"https://fixtures.example/{ARCHIVE}\", sha256: \"{sha256}\" }}\n"
+        )
+    });
     std::fs::write(
         &config,
         format!(
-            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: true\n",
+            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: true\n{fetch}",
             plugins.display()
         ),
     )
@@ -144,8 +163,8 @@ fn run_list(work: &Path, plugins: &Path) -> (bool, String) {
 }
 
 /// [`run_list`], which must succeed: its whole output and this archive's row, split into columns.
-fn list(work: &Path, plugins: &Path) -> (String, Vec<String>) {
-    let (ok, said) = run_list(work, plugins);
+fn list(work: &Path, plugins: &Path, pin: &str) -> (String, Vec<String>) {
+    let (ok, said) = run_list(work, plugins, Some(pin));
     assert!(ok, "busbar --list-plugins: {said}");
     assert!(
         said.contains("(plugins.enabled: true)"),
@@ -165,9 +184,9 @@ fn list(work: &Path, plugins: &Path) -> (String, Vec<String>) {
 fn core_admits_the_dropped_in_plugin() {
     let work = scratch();
     let plugins = work.0.join("plugins");
-    pack(&plugins);
+    let archive = pack(&plugins);
 
-    let (said, row) = list(&work.0, &plugins);
+    let (said, row) = list(&work.0, &plugins, &file_sha256(&archive));
     for column in ["busbar-transport-ws", "ws", "transport", "ready"] {
         assert!(
             row.iter().any(|c| c == column),
@@ -188,7 +207,7 @@ fn core_refuses_a_tampered_archive() {
 
     // Core refuses a plugins.dir holding an invalid archive loudly (the start scan never swallows it, busbar
     // 568999d99c): the command fails naming the archive. Listed instead, it must not be ready.
-    let (ok, said) = run_list(&work.0, &plugins);
+    let (ok, said) = run_list(&work.0, &plugins, None);
     if !ok {
         assert!(
             said.contains("invalid plugin") && said.contains(ARCHIVE),

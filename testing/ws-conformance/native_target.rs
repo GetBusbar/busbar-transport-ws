@@ -34,7 +34,7 @@ fn run() -> Result<(), String> {
     let limits = StreamLimits {
         header_bytes: 64 * 1024,
         header_fields: 128,
-        streams: 64,
+        stream_count: 64,
         messages: 1024,
         message_bytes: 64 * 1024 * 1024,
         assembly_bytes: 64 * 1024 * 1024,
