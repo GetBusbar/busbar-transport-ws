@@ -1292,3 +1292,73 @@ fn a_timer_states_taken_zero() {
     parts::taken(&mut out, 0).unwrap();
     assert_eq!(taken_of(&out), [(0, 0)]);
 }
+
+// ROW 18, the HAND rule: `ingest` states what the session ACTUALLY consumed. Bytes it will never frame are not
+// taken, so core sees the residue and closes the conn (a taken input hides request smuggling / desync). One test per
+// state where "TAKEN = the input's length" is false.
+
+#[test]
+fn an_idle_dial_takes_nothing_of_the_bytes_that_reach_it() {
+    // Nothing is read before `emit(E_HEAD)`: the session drops what comes in.
+    let mut s = Session::dialled(0);
+    let input = server_frame(1, b"early");
+    let taken = s.ingest(&Example, &input).unwrap();
+    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+}
+
+#[test]
+fn a_finished_session_takes_nothing_of_the_bytes_that_reach_it() {
+    // A refused upgrade whose body is whole ends the session (Done): later bytes are never read.
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.ingest(
+        &Example,
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+    )
+    .unwrap();
+    let input = b"late bytes";
+    let taken = s.ingest(&Example, input).unwrap();
+    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+}
+
+#[test]
+fn bytes_behind_a_completed_non_101_answer_are_not_taken() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    let answer = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\n\r\nnope";
+    let mut input = answer.to_vec();
+    input.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
+    let taken = s.ingest(&Example, &input).unwrap();
+    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+    assert_eq!(taken, answer.len(), "the answer's own bytes, no more");
+}
+
+#[test]
+fn bytes_behind_a_close_frame_are_not_taken() {
+    let mut s = accepted(0);
+    let close = frame(true, 8, &[0x03, 0xe8]);
+    let mut input = close.clone();
+    input.extend(frame(true, 1, b"after"));
+    let taken = s.ingest(&Example, &input).unwrap();
+    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+    assert_eq!(taken, close.len(), "up to the end of the close frame");
+    // The inbound frames are over: nothing more is taken.
+    let later = frame(true, 1, b"later");
+    let taken = s.ingest(&Example, &later).unwrap();
+    assert!(taken < later.len(), "taken {taken} of {}", later.len());
+}
+
+#[test]
+fn bytes_behind_a_protocol_failure_are_not_taken() {
+    let mut s = accepted(0);
+    // An unmasked client frame breaks RFC 6455 section 5.1; a whole frame follows it.
+    let mut input = server_frame(1, b"x");
+    input.extend(frame(true, 1, b"after"));
+    let taken = s.ingest(&Example, &input).unwrap();
+    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+    let later = frame(true, 1, b"later");
+    let taken = s.ingest(&Example, &later).unwrap();
+    assert!(taken < later.len(), "taken {taken} of {}", later.len());
+}

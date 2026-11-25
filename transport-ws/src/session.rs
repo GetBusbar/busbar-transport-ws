@@ -687,8 +687,8 @@ impl Session {
         Ok(())
     }
 
-    /// Bytes read from the conn (empty = the carrier's end).
-    pub(crate) fn ingest(&mut self, h: &impl Crypto, bytes: &[u8]) -> Result<(), Fail> {
+    /// Bytes read from the conn (empty = the carrier's end). Returns the bytes of `bytes` the session consumed.
+    pub(crate) fn ingest(&mut self, h: &impl Crypto, bytes: &[u8]) -> Result<usize, Fail> {
         self.stock(h)?;
         match &mut self.state {
             State::Open(open) => {
@@ -711,7 +711,7 @@ impl Session {
             }
             State::Idle | State::Done => {}
         }
-        Ok(())
+        Ok(bytes.len())
     }
 
     /// Hand the machine `bytes` (behind what an earlier call left unread) and read every whole message it then
