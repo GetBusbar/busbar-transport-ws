@@ -568,6 +568,9 @@ pub struct Session {
     more: bool,
     /// The masks a dialled end's frames carry; `None` on an accepted end, whose frames go unmasked.
     masks: Option<Masks>,
+    /// Bytes of the current `ingest` call's input the session will never frame (they follow a close frame or a
+    /// failure, or reach a session that reads nothing): not taken. Reset by each `ingest`.
+    unframed: usize,
 }
 
 impl std::fmt::Debug for Session {
@@ -627,6 +630,7 @@ impl Session {
             close_deferred: false,
             more: false,
             masks,
+            unframed: 0,
         }
     }
 
@@ -687,15 +691,19 @@ impl Session {
         Ok(())
     }
 
-    /// Bytes read from the conn (empty = the carrier's end). Returns the bytes of `bytes` the session consumed.
+    /// Bytes read from the conn (empty = the carrier's end). Returns how many of `bytes` the session took: all
+    /// of them but the ones it will never frame (those behind a close frame or a failure, behind a finished
+    /// answer, or at a session that reads nothing), which core is left holding and closes on (row 18).
     pub(crate) fn ingest(&mut self, h: &impl Crypto, bytes: &[u8]) -> Result<usize, Fail> {
         self.stock(h)?;
+        self.unframed = 0;
         match &mut self.state {
             State::Open(open) => {
                 if bytes.is_empty() {
                     open.ended = true;
                 } else {
                     open.scan.feed(bytes);
+                    self.unframed = open.scan.unjudged();
                 }
                 self.pump(bytes);
             }
@@ -709,9 +717,9 @@ impl Session {
                 answered.ended |= bytes.is_empty();
                 self.answered_body();
             }
-            State::Idle | State::Done => {}
+            State::Idle | State::Done => self.unframed = bytes.len(),
         }
-        Ok(bytes.len())
+        Ok(bytes.len() - self.unframed.min(bytes.len()))
     }
 
     /// Hand the machine `bytes` (behind what an earlier call left unread) and read every whole message it then
@@ -723,6 +731,7 @@ impl Session {
         };
         self.more = false;
         if open.over {
+            self.unframed = self.unframed.max(bytes.len());
             return;
         }
         let mut held = std::mem::take(&mut open.unread);
@@ -778,6 +787,10 @@ impl Session {
         // What the machine owes the far end (a pong, the echo of a close) goes out now; a flush that finds the
         // connection gone has no one to tell.
         let _ = open.ws.flush(&mut wire);
+        if ended {
+            // The machine read its last frame: what it left unread is never framed.
+            self.unframed = self.unframed.max(wire.unread.len());
+        }
         self.more &= !ended;
         if self.more && !wire.unread.is_empty() {
             if held.is_empty() {
@@ -858,6 +871,7 @@ impl Session {
             return switched;
         }
         let rest = dial.seen.split_off(answer.head_len);
+        let rest_len = rest.len();
         wipe(&mut dial.seen);
         // Not an upgrade: the answer is the stream's head and body, as the framer's `Answered` phase handed up.
         let bodiless = matches!(answer.status, 100..=199 | 204 | 304);
@@ -892,6 +906,7 @@ impl Session {
             }
             Err(()) => {
                 self.queue.push(Item::Head { end: true, records });
+                self.unframed = rest_len;
                 self.queue.finish(Some(CloseCode::Protocol), true);
             }
         }
@@ -914,6 +929,7 @@ impl Session {
             open.ws.set_mask_source(masks.clone());
         }
         open.scan.feed(rest);
+        self.unframed = open.scan.unjudged();
         open.ended = dial.ended;
         self.state = State::Open(open);
         for (text, bytes) in dial.held.drain(..) {
@@ -929,8 +945,10 @@ impl Session {
             return;
         };
         let mut body = Vec::new();
+        let mut dropped = 0;
         // `Some(whole)` once the body ended: at its declared end, or short of it.
         let finished = if a.left == Some(0) && a.chunked.is_none() {
+            dropped = a.inbound.len();
             a.inbound.clear();
             Some(true)
         } else if let Some(decoder) = a.chunked.as_mut() {
@@ -957,6 +975,8 @@ impl Session {
             self.queue.body(0, 0, body.into());
         }
         if let Some(whole) = finished {
+            // Bytes behind the answer's end are never framed.
+            self.unframed = dropped.max(a.inbound.len());
             self.state = State::Done;
             self.queue
                 .finish((!whole).then_some(CloseCode::Protocol), !whole);

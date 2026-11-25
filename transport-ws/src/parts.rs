@@ -87,9 +87,9 @@ pub(crate) fn session(out: &mut impl Writer) -> Result<(), Full> {
 /// of the call's input the session consumed (row 18).
 const TAKEN: u16 = 0x0121;
 
-/// Row 18: the answer's one TAKEN. `n` is the bytes of the call's input the session consumed: the whole input
-/// for an `ingest` (the session keeps every byte it is handed, as its scan's or its handshake's unread bytes,
-/// and frames what it can; it leaves core nothing to offer again), 0 for a `timer`. An input longer than the
+/// Row 18: the answer's one TAKEN, the first record of an `ingest` or `timer` answer. `n` is the bytes of the
+/// call's input the session consumed: what `Session::ingest` returns (the bytes it framed or holds to frame; never
+/// bytes it will not frame, which core is left holding and closes on), 0 for a `timer`. An input longer than the
 /// record can state fails the call whole (F_LIMIT), never a count that is not the true one.
 pub(crate) fn taken(out: &mut impl Writer, n: usize) -> Result<(), Fail> {
     let value = u32::try_from(n)

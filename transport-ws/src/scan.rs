@@ -48,6 +48,9 @@ pub(crate) struct TextScan {
     pub(crate) bad_close: bool,
     /// Switched off: a header the scan cannot follow, or the peer's Close.
     off: bool,
+    /// Bytes of the last `feed` the scan stopped before: it stopped at an invalid byte, a header that breaks the
+    /// protocol or the end of a Close frame, and the library frames none of what lies past that point.
+    unjudged: usize,
 }
 
 /// The size of a frame header whose second byte is `second` (RFC 6455 section 5.2): the first two
@@ -174,7 +177,6 @@ impl TextScan {
                     if self.at == 2 {
                         self.bad_close =
                             !CloseCode::from(u16::from_be_bytes(self.close_code)).is_allowed();
-                        self.off = true;
                     }
                 }
                 self.left -= n as u64;
@@ -189,6 +191,13 @@ impl TextScan {
                 self.off = true;
             }
         }
+        self.unjudged = if self.bad || self.off { bytes.len() } else { 0 };
+    }
+
+    /// How many bytes of the last `feed` lie past the point where the scan stopped: bytes the machine will never
+    /// frame (past an invalid byte, a protocol break or a Close frame).
+    pub(crate) fn unjudged(&self) -> usize {
+        self.unjudged
     }
 
     /// Judge `bytes` (UTF-8 so far) after the incomplete tail: `false` at an invalid byte, else the

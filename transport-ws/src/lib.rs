@@ -113,9 +113,12 @@ impl Transport for Ws {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // Row 18: the session keeps every byte it is handed (`Session::ingest`), so it takes all of them.
-        parts::taken(out, bytes.get().len())?;
-        s.ingest(h, bytes.get())?;
+        // Row 18: the session states what it consumed, and it states that first. `Session::ingest` writes nothing
+        // to `out`, so the one TAKEN is the answer's first record; bytes it will never frame (behind a close
+        // frame or a failure, behind a finished answer, at a session that reads nothing) are not taken, and core
+        // closes on the residue. An error owes no TAKEN.
+        let taken = s.ingest(h, bytes.get())?;
+        parts::taken(out, taken)?;
         s.flush(h, out);
         Ok(())
     }
@@ -152,9 +155,10 @@ impl Transport for Ws {
 
     /// The WAKE_AT time passed: write what an earlier answer could not hold.
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
-        // Row 18: a timer has no input.
-        parts::taken(out, 0)?;
+        // Row 18: a timer has no input: TAKEN 0, the answer's first record (`Session::timer` writes nothing to
+        // `out`; an error owes no TAKEN).
         s.timer(h)?;
+        parts::taken(out, 0)?;
         s.flush(h, out);
         Ok(())
     }
