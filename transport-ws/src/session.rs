@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::records::{tag as rec, Full, Out, U32Rec, Writer};
 use busbar_plugin_abi::transport::{
     tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
@@ -592,12 +592,11 @@ pub(crate) trait Crypto {
 
 impl Crypto for Host {
     fn sha1(&self, data: &[u8]) -> Result<[u8; SHA1_BYTES], Fail> {
-        self.digest(Hash::Sha1, data)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| {
-                Fail::failed_because(failed::F_UNAVAILABLE, "ws: invalid SHA-1 digest length")
-            })
+        let mut digest = Digest::empty();
+        self.digest_into(Hash::Sha1, data, &mut digest)?;
+        digest.as_slice().try_into().map_err(|_| {
+            Fail::failed_because(failed::F_UNAVAILABLE, "ws: invalid SHA-1 digest length")
+        })
     }
     fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail> {
         Ok(self.random::<KEY_BYTES>()?)

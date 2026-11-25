@@ -113,6 +113,8 @@ impl Transport for Ws {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // Row 18: the session keeps every byte it is handed (`Session::ingest`), so it takes all of them.
+        parts::taken(out, bytes.get().len())?;
         s.ingest(h, bytes.get())?;
         s.flush(h, out);
         Ok(())
@@ -150,6 +152,8 @@ impl Transport for Ws {
 
     /// The WAKE_AT time passed: write what an earlier answer could not hold.
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+        // Row 18: a timer has no input.
+        parts::taken(out, 0)?;
         s.timer(h)?;
         s.flush(h, out);
         Ok(())

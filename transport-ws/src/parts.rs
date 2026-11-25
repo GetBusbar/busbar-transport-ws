@@ -10,6 +10,7 @@
 //! the image depends on nothing but the record writer. When the contract's own `part` / `end` writers land,
 //! this file is three one-line calls.
 
+use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::records::{Full, Writer};
 
 /// WIRE_PART: `{ stream: u64, class: u32, _r: u32 }` then the bytes (not empty).
@@ -80,4 +81,22 @@ pub(crate) fn end(out: &mut impl Writer, stream: u64, how: u32, arg: u32) -> Res
 /// what it holds by not reading the socket, which is exact for one stream.
 pub(crate) fn session(out: &mut impl Writer) -> Result<(), Full> {
     out.put_parts(SESSION, &[&[0u8; 16]])
+}
+
+/// TAKEN: `{ value: u32, _r: u32 }`, the one record of an `ingest` or `timer` answer that states how many bytes
+/// of the call's input the session consumed (row 18).
+const TAKEN: u16 = 0x0121;
+
+/// Row 18: the answer's one TAKEN. `n` is the bytes of the call's input the session consumed: the whole input
+/// for an `ingest` (the session keeps every byte it is handed, as its scan's or its handshake's unread bytes,
+/// and frames what it can; it leaves core nothing to offer again), 0 for a `timer`. An input longer than the
+/// record can state fails the call whole (F_LIMIT), never a count that is not the true one.
+pub(crate) fn taken(out: &mut impl Writer, n: usize) -> Result<(), Fail> {
+    let value = u32::try_from(n)
+        .map_err(|_| {
+            Fail::failed_because(failed::F_LIMIT, "ws: an input longer than TAKEN can state")
+        })?
+        .to_le_bytes();
+    out.put_parts(TAKEN, &[&value, &[0u8; 4]])
+        .map_err(|_| Fail::failed(failed::F_LIMIT))
 }

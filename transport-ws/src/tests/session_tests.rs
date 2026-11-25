@@ -1239,3 +1239,56 @@ fn a_dialled_end_fails_server_text_that_turns_invalid_with_1007() {
     assert!(items.contains(&Item::Reset(1007)), "{items:?}");
     assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
 }
+
+// ROW 18 (interface move): every `ingest` and `timer` answer states exactly one TAKEN, the bytes of its input the
+// session consumed. This session keeps every byte it is handed (its scan holds a partial message, its handshake
+// reader the bytes behind the head), so an `ingest` takes its whole input and a `timer` takes 0. The record is
+// written by `parts::taken`, which the plugin's `ingest` and `timer` call first.
+
+/// The TAKEN values an answer states, as `(value, reserved word)`.
+fn taken_of(out: &Reply) -> Vec<(u32, u32)> {
+    busbar_plugin_abi::records::Records::new(out.as_bytes())
+        .map(|r| r.expect("well framed"))
+        .filter(|r| r.tag == 0x0121)
+        .map(|r| {
+            assert_eq!(r.body.len(), 8, "TAKEN is a U32Rec");
+            (
+                u32::from_le_bytes(r.body[..4].try_into().unwrap()),
+                u32::from_le_bytes(r.body[4..].try_into().unwrap()),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn taken_states_the_whole_input_of_one_message_once() {
+    let one = frame(true, 1, b"hello");
+    let mut out = Reply::new();
+    parts::taken(&mut out, one.len()).unwrap();
+    assert_eq!(taken_of(&out), [(one.len() as u32, 0)]);
+}
+
+#[test]
+fn a_pipelined_pair_is_taken_whole_and_both_messages_are_read_from_it() {
+    let mut both = frame(true, 1, b"one");
+    both.extend(frame(true, 1, b"two"));
+    let mut out = Reply::new();
+    parts::taken(&mut out, both.len()).unwrap();
+    assert_eq!(taken_of(&out), [(both.len() as u32, 0)]);
+    // Nothing is left for core to offer again: the session reads both from the one input.
+    let mut s = accepted(0);
+    s.ingest(&Example, &both).unwrap();
+    let bodies = s
+        .take()
+        .into_iter()
+        .filter(|item| matches!(item, Item::Body { .. }))
+        .count();
+    assert_eq!(bodies, 2);
+}
+
+#[test]
+fn a_timer_states_taken_zero() {
+    let mut out = Reply::new();
+    parts::taken(&mut out, 0).unwrap();
+    assert_eq!(taken_of(&out), [(0, 0)]);
+}
