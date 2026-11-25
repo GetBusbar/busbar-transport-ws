@@ -105,7 +105,7 @@ autobahn() {
 ws_answers() {
   { curl -sS -N --http1.1 -m 2 -D - -o /dev/null \
       -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
-      -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "http://127.0.0.1:$1$2" 2>/dev/null || true; } \
+      -H "Sec-WebSocket-Key: $(printf 'busbar-ws-probe1' | base64)" "http://127.0.0.1:$1$2" 2>/dev/null || true; } \
     | head -n 1 | grep -q '^HTTP/1\.1 101'
 }
 
