@@ -1,0 +1,46 @@
+{
+  "busbar-subject-signed-drop-in": {
+    "1.1.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 3,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_1_1_1.json"
+    },
+    "3.1": {
+      "behavior": "NON-STRICT",
+      "behaviorClose": "NON-STRICT",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_3_1.json"
+    },
+    "5.1": {
+      "behavior": "FAILED",
+      "behaviorClose": "FAILED",
+      "duration": 1,
+      "remoteCloseCode": 1002,
+      "reportfile": "busbar_subject_signed_drop_in_case_5_1.json"
+    },
+    "5.2": {
+      "behavior": "UNIMPLEMENTED",
+      "behaviorClose": "UNIMPLEMENTED",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_5_2.json"
+    },
+    "6.1.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_6_1_1.json"
+    },
+    "12.1.1": {
+      "behavior": "UNIMPLEMENTED",
+      "behaviorClose": "UNIMPLEMENTED",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_12_1_1.json"
+    }
+  }
+}
