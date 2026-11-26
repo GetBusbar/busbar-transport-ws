@@ -180,3 +180,10 @@ granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
 # END RENDERED by `busbar-release plugin heal`
+
+[profile.release]
+# Fleet release profile (FLEET-CUTS-NOW 1): same as engine core, but fat LTO.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
