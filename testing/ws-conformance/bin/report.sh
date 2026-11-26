@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Busbar Inc and contributors
+#
+# Writes the `ws` row's $CONFORMANCE_OUT/report.json (busbar.conformance.report/1) from Autobahn|Testsuite's OWN
+# `index.json` files (the fuzzingclient's per-agent, per-case summary), never from a harness tally. Shell and jq only.
+#
+# usage: report.sh --reports <dir> --out <report.json> --control-rc <n> --negative-rc <n> [--suite-commit <id>]
+#   <dir>/control/index.json                  the control leg (Autobahn's testee server, a known-good peer)
+#   <dir>/negative-control/index.json         the same server behind a corrupting relay
+#   <dir>/subject-linked/index.json           the subject, linked image
+#   <dir>/subject-signed-drop-in/index.json   the subject, signed drop-in image
+#   --control-rc / --negative-rc              the exit codes of run.sh --control / --negative-control
+#
+# THE MAPPING, one Autobahn `behavior` per case to exactly one bucket:
+#   OK                                      passed
+#   INFORMATIONAL                           skipped   Autobahn's own "no verdict" outcome; neither pass nor fail
+#   UNIMPLEMENTED on 12.* / 13.*            skipped   permessage-deflate (RFC 7692): this transport negotiates no
+#                                                     extension (transport-ws handshake.rs, README), so Autobahn
+#                                                     correctly scores those cases UNIMPLEMENTED. Never passed.
+#   NON-STRICT                              failed    Autobahn lists it as its own outcome, apart from the "Pass"
+#                                                     it gives OK: it does not grade it a pass, neither do we
+#   FAILED                                  failed
+#   UNIMPLEMENTED on any other case         failed
+#   anything else (or no behavior)          failed
+# No case is dropped: the set of cases is whatever Autobahn's `cases` / `exclude-cases` (config/fuzzingclient.json.tmpl,
+# the only skip mechanism; exclude-cases is empty) put in the index.
+# `total` is passed + failed: the cases Autobahn graded. The gate passes a row only when passed == total, so skipped
+# cases are reported in `skipped` and never in `total`; they are never counted as passed.
+# The subject counts are the sum over both images' indexes. A leg with no index counts nothing.
+#
+# CONTROLS (the gate disarms the row unless control == pass and negative_control == graded-red):
+#   control           pass when the leg exited 0 and its index is non-empty with no failed case; fail otherwise;
+#                     not-run with no index.
+#   negative_control  graded-red when the leg exited 0 and its index has a FAILED echo/UTF-8/message-size case
+#                     (1.*, 6.*, 9.*), the corruption the relay plants; not-red otherwise; not-run with no index.
+#   baseline          null: the control is held to "no failed case", there is no baseline file.
+set -uo pipefail
+
+reports="" out="" crc="" nrc="" commit=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --reports) reports="$2"; shift 2 ;;
+    --out) out="$2"; shift 2 ;;
+    --control-rc) crc="$2"; shift 2 ;;
+    --negative-rc) nrc="$2"; shift 2 ;;
+    --suite-commit) commit="$2"; shift 2 ;;
+    *) echo "report.sh: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+{ [ -n "$reports" ] && [ -n "$out" ] && [ -n "$crc" ] && [ -n "$nrc" ]; } \
+  || { echo "usage: report.sh --reports <dir> --out <report.json> --control-rc <n> --negative-rc <n> [--suite-commit <id>]" >&2; exit 2; }
+
+# bucket: the cases of an index as {case, behavior, bucket}; an unreadable index has none.
+BUCKETS='
+def deflate: (startswith("12.") or startswith("13."));
+def bucket($case; $b):
+  if $b == "OK" then "passed"
+  elif $b == "INFORMATIONAL" then "skipped"
+  elif $b == "UNIMPLEMENTED" and ($case | deflate) then "skipped"
+  else "failed" end;
+def cases:
+  if type == "object" then
+    [ to_entries[] | .key as $agent | (.value | if type == "object" then to_entries[] else empty end)
+      | { agent: $agent, case: .key, behavior: (.value.behavior // "MISSING"),
+          bucket: bucket(.key; (.value.behavior // "MISSING")) } ]
+  else [] end;
+'
+
+# counts <index.json>...: {passed, failed, skipped} over every given index that exists.
+counts() {
+  local f files=()
+  for f in "$@"; do [ -s "$f" ] && files+=("$f"); done
+  [ ${#files[@]} -gt 0 ] || { echo '{"passed":0,"failed":0,"skipped":0}'; return; }
+  jq -s -c "$BUCKETS"'
+    [ .[] | cases[] ] as $all
+    | { passed: ([$all[] | select(.bucket == "passed")] | length),
+        failed: ([$all[] | select(.bucket == "failed")] | length),
+        skipped: ([$all[] | select(.bucket == "skipped")] | length) }' "${files[@]}" 2>/dev/null \
+    || echo '{"passed":0,"failed":0,"skipped":0}'
+}
+
+# control_state <rc> <index>: pass | fail | not-run
+control_state() {
+  [ -s "$2" ] || { echo not-run; return; }
+  if [ "$1" = 0 ] && jq -e "$BUCKETS"'cases as $c | ($c | length) > 0 and ([$c[] | select(.bucket == "failed")] | length) == 0' "$2" >/dev/null 2>&1; then
+    echo pass
+  else
+    echo fail
+  fi
+}
+
+# negative_state <rc> <index>: graded-red | not-red | not-run
+negative_state() {
+  [ -s "$2" ] || { echo not-run; return; }
+  if [ "$1" = 0 ] && jq -e "$BUCKETS"'[ cases[] | select(.behavior == "FAILED" and (.case | startswith("1.") or startswith("6.") or startswith("9."))) ] | length > 0' "$2" >/dev/null 2>&1; then
+    echo graded-red
+  else
+    echo not-red
+  fi
+}
+
+c="$(counts "$reports/subject-linked/index.json" "$reports/subject-signed-drop-in/index.json")"
+cstate="$(control_state "$crc" "$reports/control/index.json")"
+nstate="$(negative_state "$nrc" "$reports/negative-control/index.json")"
+
+jq -n --argjson c "$c" --arg commit "$commit" --arg control "$cstate" --arg negative "$nstate" \
+  '{schema: "busbar.conformance.report/1",
+    suite: {name: "autobahn-testsuite", version: "25.10.1", commit: $commit},
+    passed: $c.passed, total: ($c.passed + $c.failed), failed: $c.failed, skipped: $c.skipped,
+    controls: {control: $control, negative_control: $negative, baseline: null}}' >"$out"

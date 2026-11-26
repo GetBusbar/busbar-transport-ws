@@ -9,8 +9,9 @@
 #   3–4. SUBJECT         SDK native host target, linked + production-admitted signed drop-in     (run.sh --subject)
 #   5–6. MUTANT          both images with actual first-message corruption, MUST be caught        (run.sh --mutant)
 # All six always run. Host target; kernel not present. Missing inputs are failures, never a linked fallback.
-# Writes $CONFORMANCE_OUT/verdict.json. Nothing here builds anything (busbar-transport-ws #11): no core build, no
-# cargo, no Python, no Node. Autobahn runs from its pinned, cached image (the ws instrument at
+# Writes $CONFORMANCE_OUT/verdict.json and report.json (bin/report.sh, counted from Autobahn's index.json files).
+# No core build; one cargo step builds this repo's native target example when the runner does not supply it; no
+# Python, no Node. Autobahn runs from its pinned, cached image (the ws instrument at
 # /opt/busbar-conformance/ws, busbar-release ci/instruments.tsv); needs docker, jq and curl on the runner.
 set -uo pipefail
 : "${CONFORMANCE_OUT:?}"
@@ -21,6 +22,24 @@ say() { printf 'ws: %s\n' "$*" >&2; }
 tools_rc=0
 [ -f /opt/busbar-conformance/ws/image-id ] && [ -f /opt/busbar-conformance/ws/autobahn-testsuite.tar.gz ] || tools_rc=1
 for t in docker jq curl timeout sha256sum; do command -v "$t" >/dev/null 2>&1 || { say "$t is not on PATH"; tools_rc=1; }; done
+
+# The release gate (busbar-release gate.rs suite_env) provides BUSBAR_PLUGIN_CDYLIB (the release cdylib it packed into
+# BUSBAR_CONFORMANCE_SELF_PACK) but neither the native target nor the cdylib digest run.sh requires. Derive both when unset:
+# the digest is the packed library's own sha256; the target is this repo's own example, built (like the a2a row's driver)
+# by cargo into the job's target dir. Values a runner already supplies are left alone.
+if [ -z "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" ] && [ -f "${BUSBAR_PLUGIN_CDYLIB:-}" ]; then
+  BUSBAR_PLUGIN_CDYLIB_SHA256="$(sha256sum <"$BUSBAR_PLUGIN_CDYLIB" | cut -d' ' -f1)"
+  export BUSBAR_PLUGIN_CDYLIB_SHA256
+fi
+if [ -z "${BUSBAR_WS_NATIVE_TARGET:-}" ] && command -v cargo >/dev/null 2>&1; then
+  ws_target_dir="${CARGO_TARGET_DIR:-$repo/target}"
+  say "building the native target (cargo build --locked -p busbar-transport-ws --example native_ws_target)"
+  if (cd "$repo" && cargo build --locked -p busbar-transport-ws --example native_ws_target --target-dir "$ws_target_dir" >&2); then
+    export BUSBAR_WS_NATIVE_TARGET="$ws_target_dir/debug/examples/native_ws_target"
+  else
+    say "the native target did not build"
+  fi
+fi
 
 export WS_REPORTS_DIR="$CONFORMANCE_OUT/reports"
 rm -rf "$WS_REPORTS_DIR"
@@ -42,6 +61,10 @@ reason_of() {
   done
   return 0
 }
+# report.json (busbar.conformance.report/1): counts and controls from Autobahn's own index.json files, always written.
+bash "$repo/testing/ws-conformance/bin/report.sh" --reports "$WS_REPORTS_DIR" --out "$CONFORMANCE_OUT/report.json" \
+  --control-rc "$c_rc" --negative-rc "$n_rc" --suite-commit "$(cat /opt/busbar-conformance/ws/image-id 2>/dev/null || true)" \
+  || say "report.json was not written"
 cs="$(status_of control)"; ss="$(status_of subject)"
 why=""
 add() { why="${why:+$why; }$1"; }
