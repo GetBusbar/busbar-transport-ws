@@ -1,0 +1,88 @@
+{
+  "busbar-subject-signed-drop-in": {
+    "1.1.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 3,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_1_1_1.json"
+    },
+    "1.1.2": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 2,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_1_1_2.json"
+    },
+    "2.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_2_1.json"
+    },
+    "3.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_3_1.json"
+    },
+    "5.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_5_1.json"
+    },
+    "6.1.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_6_1_1.json"
+    },
+    "7.1.6": {
+      "behavior": "INFORMATIONAL",
+      "behaviorClose": "INFORMATIONAL",
+      "duration": 502,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_7_1_6.json"
+    },
+    "9.1.1": {
+      "behavior": "INFORMATIONAL",
+      "behaviorClose": "INFORMATIONAL",
+      "duration": 120,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_9_1_1.json"
+    },
+    "10.1.1": {
+      "behavior": "OK",
+      "behaviorClose": "OK",
+      "duration": 2,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_10_1_1.json"
+    },
+    "12.1.1": {
+      "behavior": "UNIMPLEMENTED",
+      "behaviorClose": "UNIMPLEMENTED",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_12_1_1.json"
+    },
+    "12.1.2": {
+      "behavior": "UNIMPLEMENTED",
+      "behaviorClose": "UNIMPLEMENTED",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_12_1_2.json"
+    },
+    "13.1.1": {
+      "behavior": "UNIMPLEMENTED",
+      "behaviorClose": "UNIMPLEMENTED",
+      "duration": 1,
+      "remoteCloseCode": 1000,
+      "reportfile": "busbar_subject_signed_drop_in_case_13_1_1.json"
+    }
+  }
+}
