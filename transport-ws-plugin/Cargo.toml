@@ -42,3 +42,7 @@ workspace = true
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_WS_CDYLIB"]
+
+# PLUGINS-NEVER-NETWORK (owner 21237, 2A 21242 g3): busbar-ci-checks plugin-deps reads the declared kind here.
+[package.metadata.busbar]
+kind = "transport"
