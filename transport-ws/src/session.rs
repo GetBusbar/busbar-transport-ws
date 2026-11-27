@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::http1::{self, BadFraming, Dechunk, ResponseHead};
 use busbar_plugin_sdk::records::{tag as rec, Full, Out, U32Rec, Writer};
 use busbar_plugin_sdk::transport::{
     tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
@@ -29,9 +30,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig, WebSocketContext};
 use tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes};
 
-use crate::handshake::{
-    self, Dechunk, ACCEPT_TEXT_LEN, KEY_BYTES, SHA1_BYTES, SWITCHING_PROTOCOLS,
-};
+use crate::handshake::{self, ACCEPT_TEXT_LEN, KEY_BYTES, SHA1_BYTES, SWITCHING_PROTOCOLS};
 use crate::parts::{self, piece};
 use crate::scan::TextScan;
 
@@ -837,7 +836,7 @@ impl Session {
         // Informational heads before the final answer are skipped here and dropped once, not one by one.
         let mut skip = 0;
         let answer = loop {
-            let answer = match handshake::read_answer(&dial.seen[skip..], dial.search_from) {
+            let answer = match http1::read_response_head(&dial.seen[skip..], dial.search_from) {
                 Ok(Some(answer)) => answer,
                 Ok(None) if dial.ended => {
                     return Err(protocol(
@@ -846,10 +845,7 @@ impl Session {
                 }
                 Ok(None) => {
                     dial.seen.drain(..skip);
-                    dial.search_from = dial
-                        .seen
-                        .len()
-                        .saturating_sub(handshake::HEAD_END.len() - 1);
+                    dial.search_from = dial.seen.len().saturating_sub(http1::HEAD_END.len() - 1);
                     return Ok(());
                 }
                 Err(why) => return Err(protocol(why)),
@@ -880,13 +876,13 @@ impl Session {
         let chunked = if bodiless {
             Ok(false)
         } else {
-            handshake::chunked(&answer)
+            http1::chunked(&answer)
         };
         let declared = match chunked {
             _ if bodiless => Ok(Some(0)),
             Ok(true) => Ok(None),
-            Ok(false) => handshake::content_length(&answer),
-            Err(()) => Err(()),
+            Ok(false) => http1::content_length(&answer),
+            Err(BadFraming) => Err(BadFraming),
         };
         let chunked = (chunked == Ok(true)).then(Box::<Dechunk>::default);
         let records = head_records(&answer)?;
@@ -904,7 +900,7 @@ impl Session {
                 });
                 self.answered_body();
             }
-            Err(()) => {
+            Err(BadFraming) => {
                 self.queue.push(Item::Head { end: true, records });
                 self.unframed = rest_len;
                 self.queue.finish(Some(CloseCode::Protocol), true);
@@ -914,7 +910,7 @@ impl Session {
     }
 
     /// Adopt the upgraded client connection and borrow any frames that arrived behind the 101.
-    fn switch(&mut self, answer: &handshake::Answer, dial: &mut Dial) -> Result<(), Fail> {
+    fn switch(&mut self, answer: &ResponseHead, dial: &mut Dial) -> Result<(), Fail> {
         handshake::check_switch(answer, &dial.expected, &dial.offered).map_err(protocol)?;
         self.queue.push(Item::Head {
             end: false,
@@ -1334,7 +1330,7 @@ fn wake_now(h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
 }
 
 /// The nested head records of an answer: H_STATUS, then its lines as PAIR* (names lowercase).
-fn head_records(answer: &handshake::Answer) -> Result<Vec<u8>, Fail> {
+fn head_records(answer: &ResponseHead) -> Result<Vec<u8>, Fail> {
     use busbar_plugin_sdk::records::Reply;
     let mut records = Reply::new();
     let full =

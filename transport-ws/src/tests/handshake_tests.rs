@@ -3,7 +3,13 @@
 
 //! The opening handshake, both ends, over plain bytes: RFC 6455 section 1.3's own example key and accept.
 
+use std::collections::VecDeque;
+
 use base64::engine::general_purpose::STANDARD;
+use busbar_plugin_sdk::http1::{
+    chunked, content_length, read_response_head, BadFraming, Dechunk, CHUNK_LINE_MAX,
+    RESPONSE_HEAD_MAX,
+};
 use busbar_plugin_sdk::records::{tag, Reply, U32Rec, Writer};
 
 use super::*;
@@ -221,8 +227,8 @@ fn a_dialled_head_with_a_line_break_is_refused() {
 #[test]
 fn an_answer_is_read_once_its_head_is_whole() {
     let wire = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x00";
-    assert!(read_answer(&wire[..30], 0).unwrap().is_none());
-    let answer = read_answer(wire, 27).unwrap().expect("whole");
+    assert!(read_response_head(&wire[..30], 0).unwrap().is_none());
+    let answer = read_response_head(wire, 27).unwrap().expect("whole");
     assert_eq!(answer.status, 101);
     assert_eq!(&wire[answer.head_len..], b"\x81\x00");
     check_switch(&answer, ACCEPT.as_bytes(), &[]).expect("a good 101");
@@ -234,7 +240,7 @@ fn a_101_that_names_an_extension_nobody_offered_is_refused() {
     let wire = format!(
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n"
     );
-    let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
+    let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
 }
 
@@ -248,7 +254,7 @@ fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_hav
     let wire = format!(
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: sub-a\r\n\r\n"
     );
-    let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
+    let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &["sub-a".to_owned()]).is_ok());
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &["other".to_owned()]).is_err());
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
@@ -256,36 +262,36 @@ fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_hav
 
 #[test]
 fn a_malformed_answer_head_is_an_error_not_a_wait() {
-    assert!(read_answer(b"SMTP/1.1 220 hi\r\n\r\n", 0).is_err());
-    assert!(read_answer(b"HTTP/1.1 20 x\r\n\r\n", 0).is_err());
-    assert!(read_answer(b"HTTP/1.1 200 x\r\nno colon\r\n\r\n", 0).is_err());
-    assert!(read_answer(&vec![b'a'; HEAD_MAX + 1], 0).is_err());
+    assert!(read_response_head(b"SMTP/1.1 220 hi\r\n\r\n", 0).is_err());
+    assert!(read_response_head(b"HTTP/1.1 20 x\r\n\r\n", 0).is_err());
+    assert!(read_response_head(b"HTTP/1.1 200 x\r\nno colon\r\n\r\n", 0).is_err());
+    assert!(read_response_head(&vec![b'a'; RESPONSE_HEAD_MAX + 1], 0).is_err());
 }
 
 #[test]
 fn an_answers_body_framing_is_its_declared_length_or_one_chunked_coding() {
-    let a = read_answer(b"HTTP/1.1 403 x\r\ncontent-length: 5, 5\r\n\r\n", 0)
+    let a = read_response_head(b"HTTP/1.1 403 x\r\ncontent-length: 5, 5\r\n\r\n", 0)
         .unwrap()
         .unwrap();
     assert_eq!(content_length(&a), Ok(Some(5)));
-    let a = read_answer(
+    let a = read_response_head(
         b"HTTP/1.1 403 x\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n",
         0,
     )
     .unwrap()
     .unwrap();
-    assert_eq!(content_length(&a), Err(()));
-    let a = read_answer(b"HTTP/1.1 403 x\r\ntransfer-encoding: chunked\r\n\r\n", 0)
+    assert_eq!(content_length(&a), Err(BadFraming));
+    let a = read_response_head(b"HTTP/1.1 403 x\r\ntransfer-encoding: chunked\r\n\r\n", 0)
         .unwrap()
         .unwrap();
     assert_eq!(chunked(&a), Ok(true));
-    let a = read_answer(
+    let a = read_response_head(
         b"HTTP/1.1 403 x\r\ntransfer-encoding: gzip, chunked\r\n\r\n",
         0,
     )
     .unwrap()
     .unwrap();
-    assert_eq!(chunked(&a), Err(()));
+    assert_eq!(chunked(&a), Err(BadFraming));
 }
 
 #[test]
@@ -309,9 +315,9 @@ fn a_malformed_chunk_size_ends_the_body_unwhole() {
 #[test]
 fn a_whole_answer_head_over_the_limit_is_refused_too() {
     let mut wire = b"HTTP/1.1 403 x\r\nx-pad: ".to_vec();
-    wire.resize(HEAD_MAX + 1, b'a');
+    wire.resize(RESPONSE_HEAD_MAX + 1, b'a');
     wire.extend_from_slice(b"\r\n\r\n");
-    assert!(read_answer(&wire, 0).is_err());
+    assert!(read_response_head(&wire, 0).is_err());
 }
 
 #[test]
@@ -395,13 +401,13 @@ fn a_101_that_is_not_a_websocket_upgrade_or_repeats_its_accept_is_refused() {
         ),
     ] {
         let wire = format!("HTTP/1.1 101 x\r\n{lines}\r\n");
-        let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
+        let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
         assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err(), "{lines:?}");
     }
     let wire = format!(
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: a\r\nsec-websocket-protocol: b\r\n\r\n"
     );
-    let answer = read_answer(wire.as_bytes(), 0).unwrap().unwrap();
+    let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
     let offered = ["a".to_owned(), "b".to_owned()];
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &offered).is_err());
 }
@@ -409,10 +415,10 @@ fn a_101_that_is_not_a_websocket_upgrade_or_repeats_its_accept_is_refused() {
 #[test]
 fn an_answer_head_of_exactly_the_limit_is_read() {
     let mut wire = b"HTTP/1.1 403 x\r\nx-pad: ".to_vec();
-    wire.resize(HEAD_MAX - 4, b'a');
+    wire.resize(RESPONSE_HEAD_MAX - 4, b'a');
     wire.extend_from_slice(b"\r\n\r\n");
-    let answer = read_answer(&wire, 0).unwrap().expect("whole");
-    assert_eq!(answer.head_len, HEAD_MAX);
+    let answer = read_response_head(&wire, 0).unwrap().expect("whole");
+    assert_eq!(answer.head_len, RESPONSE_HEAD_MAX);
 }
 
 #[test]
@@ -567,13 +573,13 @@ fn the_answer_reader_texts_and_reading_are_pinned() {
             "a header value carries a control byte",
         ),
     ] {
-        assert_eq!(read_answer(wire, 0).unwrap_err(), text, "{wire:?}");
+        assert_eq!(read_response_head(wire, 0).unwrap_err(), text, "{wire:?}");
     }
     assert_eq!(
-        read_answer(&vec![b'a'; HEAD_MAX + 1], 0).unwrap_err(),
+        read_response_head(&vec![b'a'; RESPONSE_HEAD_MAX + 1], 0).unwrap_err(),
         "the answer's head is over 64 KiB"
     );
-    let answer = read_answer(
+    let answer = read_response_head(
         b"HTTP/1.0 403 Nope Nope\r\nX-One:  a \r\nx-one: b\r\nContent-Length: 0\r\n\r\nrest",
         0,
     )
@@ -591,12 +597,12 @@ fn the_answer_reader_texts_and_reading_are_pinned() {
     );
 }
 
-/// S6: the HTTP/1.1 reading and line writing are the SDK's `busbar_plugin_abi::http1`, not a copy kept here.
+/// S6: the HTTP/1.1 reading and line writing are the SDK's `busbar_plugin_sdk::http1`, not a copy kept here.
 #[test]
 fn the_http1_reader_and_writers_are_the_sdks() {
     let source = include_str!("../handshake.rs");
     assert!(
         !source.contains("fn read_answer"),
-        "handshake.rs keeps its own HTTP/1.1 answer reader; use busbar_plugin_abi::http1"
+        "handshake.rs keeps its own HTTP/1.1 answer reader; use busbar_plugin_sdk::http1"
     );
 }
