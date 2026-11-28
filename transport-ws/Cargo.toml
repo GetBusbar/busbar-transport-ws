@@ -41,10 +41,3 @@ serde = { workspace = true }
 workspace = true
 
 
-[dev-dependencies]
-# Host-driven tests (the native Autobahn target) stay on the SDK test host pending the owner ruling.
-busbar-plugin-test = { workspace = true, features = ["target-native-stream"] }
-
-[[example]]
-name = "native_ws_target"
-path = "../testing/ws-conformance/native_target.rs"
