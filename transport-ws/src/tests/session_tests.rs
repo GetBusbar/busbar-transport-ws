@@ -6,8 +6,8 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use busbar_plugin_abi::records::{tag, Reply, Writer};
-use busbar_plugin_abi::transport::{CR_REVOKED, CR_TIMEOUT, E_REFUSE_HEAD_SENT};
+use busbar_plugin_sdk::records::{tag, Reply, Writer};
+use busbar_plugin_sdk::transport::{CR_REVOKED, CR_TIMEOUT, E_REFUSE_HEAD_SENT};
 
 use super::*;
 
@@ -330,12 +330,12 @@ fn core_closing_a_conn_with_no_stream_names_no_stream() {
 fn the_session_statement_is_one_stream_never_multiplexed() {
     let mut out = Reply::new();
     parts::session(&mut out).unwrap();
-    let rec = busbar_plugin_abi::records::Records::new(out.as_bytes())
+    let rec = busbar_plugin_sdk::records::Records::new(out.as_bytes())
         .find_map(Result::ok)
         .expect("one SESSION record");
     let flags = u32::from_le_bytes(rec.body[..4].try_into().unwrap());
     assert_eq!(
-        flags & busbar_plugin_abi::transport::S_MULTIPLEX,
+        flags & busbar_plugin_sdk::transport::S_MULTIPLEX,
         0,
         "no S_MULTIPLEX on an adopted session"
     );
@@ -800,8 +800,8 @@ fn an_unfinished_message_ends_the_stream_failed() {
 }
 
 /// Read one complete record from the answer the transport would return to core.
-fn only_record(answer: &[u8], tag: u16) -> busbar_plugin_abi::records::Rec<'_> {
-    let mut records = busbar_plugin_abi::records::Records::new(answer);
+fn only_record(answer: &[u8], tag: u16) -> busbar_plugin_sdk::records::Rec<'_> {
+    let mut records = busbar_plugin_sdk::records::Records::new(answer);
     let record = records.next().expect("missing record").unwrap();
     assert_eq!(record.tag, tag);
     assert!(records.next().is_none(), "unexpected trailing record");
@@ -809,7 +809,7 @@ fn only_record(answer: &[u8], tag: u16) -> busbar_plugin_abi::records::Rec<'_> {
 }
 
 fn assert_wire_part(answer: &[u8], stream: u64, class: u32, bytes: &[u8]) {
-    use busbar_plugin_abi::transport as abi;
+    use busbar_plugin_sdk::transport as abi;
     let (part, payload) = only_record(answer, abi::tag::WIRE_PART)
         .pod_tail::<abi::WirePart>()
         .unwrap();
@@ -818,7 +818,7 @@ fn assert_wire_part(answer: &[u8], stream: u64, class: u32, bytes: &[u8]) {
 
 #[test]
 fn deferred_terminals_flush_framed_output_before_core_chooses_the_close() {
-    use busbar_plugin_abi::{records::Fixed, transport as abi};
+    use busbar_plugin_sdk::{records::Fixed, transport as abi};
     for (terminal, arg, how) in [
         (E_END, 0, abi::END_FLUSH),
         // Core's deferred reset (owner cancel) carries no code: arg is E_DEFER_CLOSE alone.
@@ -1247,7 +1247,7 @@ fn a_dialled_end_fails_server_text_that_turns_invalid_with_1007() {
 
 /// The TAKEN values an answer states, as `(value, reserved word)`.
 fn taken_of(out: &Reply) -> Vec<(u32, u32)> {
-    busbar_plugin_abi::records::Records::new(out.as_bytes())
+    busbar_plugin_sdk::records::Records::new(out.as_bytes())
         .map(|r| r.expect("well framed"))
         .filter(|r| r.tag == 0x0121)
         .map(|r| {

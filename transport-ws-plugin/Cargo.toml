@@ -24,12 +24,12 @@ dropped-in = []
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-ws = { path = "../transport-ws" }
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The SDK conformance suites and the safe test host: the one busbar dev-dependency (IF §15 rule 1b).
-busbar-plugin-test = { workspace = true }
 sha2 = { workspace = true }
+serde = { workspace = true }
+sonic-rs = { workspace = true }
 # THE TEST SEED (`test-seeded`): a fixed handshake key and an all-zero mask on a DIALLED end's frames, so the
 # suite's scripted dial reads the same bytes every run. It is listed in `[workspace.metadata.busbar]
 # test-only-features`, so the suite library core admits is built without it. It touches only the dial path

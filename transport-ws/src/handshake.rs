@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::records::{tag, Records, U32Rec};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::records::{tag, Records, U32Rec};
 
 /// RFC 6455 section 1.3's fixed GUID, appended to the key before the SHA-1.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

@@ -1,0 +1,37 @@
+format = "busbar.conformance.cases/1"
+kind = "transport"
+
+[image]
+former_names = ["ws"]
+
+[describe]
+name = "busbar-transport-ws"
+
+# Was conformance.rs `the_transport_suite_passes`: the dial arm. One 101 (RFC 6455's example accept) and one
+# unmasked text frame `hi` is one stream. It needs the `test-seeded` handshake key; see the MR inventory.
+[[transport]]
+name = "dialled client: one 101 and one message is one stream"
+settings = {}
+
+[[transport.cases]]
+role = "client"
+alpn = "http/1.1"
+input = [{ hex = "485454502f312e312031303120537769746368696e672050726f746f636f6c730d0a757067726164653a20776562736f636b65740d0a636f6e6e656374696f6e3a20557067726164650d0a7365632d776562736f636b65742d6163636570743a20733370504c4d426954786151396b59477a7a685a52624b2b784f6f3d0d0a0d0a81026869" }]
+streams = 1
+
+# Was conformance.rs `a_current_bag_settles_nothing` (both bags).
+[[migrate]]
+name = "an empty bag settles nothing"
+bag = {}
+expect = { settled = {} }
+
+[[migrate]]
+name = "a bag naming the ceiling settles nothing"
+bag = { "limits.request_body_max_bytes" = 4096 }
+expect = { settled = {} }
+
+# Was conformance.rs `an_unknown_key_is_refused`.
+[[migrate]]
+name = "a key this transport never read is refused"
+bag = { "limits.read_timeout_ms" = 5 }
+expect = { refused = "R_CONFIG" }

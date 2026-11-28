@@ -5,7 +5,7 @@
 //! answer is exactly what `open` accepts (IF §7.2). It runs once per open or reconfigure, never per message,
 //! so it is a cold module.
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 

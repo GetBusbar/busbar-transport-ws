@@ -16,10 +16,10 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::records::{tag as rec, Full, Out, U32Rec, Writer};
-use busbar_plugin_abi::transport::{
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::records::{tag as rec, Full, Out, U32Rec, Writer};
+use busbar_plugin_sdk::transport::{
     tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
     CLOSE_GRACEFUL, CR_DRAIN, CR_NORMAL, CR_REVOKED, CR_TIMEOUT, MSG_BINARY, MSG_FIN, MSG_TEXT,
     RESET_STALLED, SH_END_STREAM,
@@ -1335,7 +1335,7 @@ fn wake_now(h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
 
 /// The nested head records of an answer: H_STATUS, then its lines as PAIR* (names lowercase).
 fn head_records(answer: &handshake::Answer) -> Result<Vec<u8>, Fail> {
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
     let mut records = Reply::new();
     let full =
         |_: Full| Fail::failed_because(failed::F_LIMIT, "ws: the answer's head does not fit");

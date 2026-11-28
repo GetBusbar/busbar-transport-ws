@@ -8,8 +8,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
-# (crate `busbar-transport-ws-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
-# is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
+# (crate `busbar-transport-ws-plugin`). Its only busbar dependency is busbar-plugin-sdk; there is none
+# in dev (conformance runs in CI). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -61,8 +61,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -181,12 +180,3 @@ granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
 # END RENDERED by `busbar-release plugin heal`
-# DTLS (core #288, DIMPL-PLUGIN-BUILDS): core patches dimpl 0.7.6 in-tree (third_party/dimpl: every random byte
-# drawn through the crypto provider's SecureRandom, the cookie secret at the first ClientHello, no rand) by a path
-# row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
-# check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
-# Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18" }
-# The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
-[patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18", version = "=1.6.0" }

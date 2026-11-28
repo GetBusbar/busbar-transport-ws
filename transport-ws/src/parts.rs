@@ -10,8 +10,8 @@
 //! the image depends on nothing but the record writer. When the contract's own `part` / `end` writers land,
 //! this file is three one-line calls.
 
-use busbar_plugin_abi::fail::{failed, Fail};
-use busbar_plugin_abi::records::{Full, Writer};
+use busbar_plugin_sdk::fail::{failed, Fail};
+use busbar_plugin_sdk::records::{Full, Writer};
 
 /// WIRE_PART: `{ stream: u64, class: u32, _r: u32 }` then the bytes (not empty).
 const WIRE_PART: u16 = 0x0119;

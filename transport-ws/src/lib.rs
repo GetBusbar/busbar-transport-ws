@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! **`busbar-transport-ws`**: the WebSocket transport as a `kind: transport` plugin on the MIN-3 interface
-//! (`busbar-plugin-abi`, IF §8.7). It is a framer: core owns the listener, the socket and TLS, runs the HTTP
+//! (`busbar-plugin-sdk`, IF §8.7). It is a framer: core owns the listener, the socket and TLS, runs the HTTP
 //! upgrade on its own HTTP transport (IF §12.27), and hands this transport the adopted conn
 //! (`begin` with CONN_UPGRADED and the request head) or, for an upstream `ws`/`wss` dial, the signed head to
 //! write (`emit(E_HEAD)` on ROLE_CLIENT). One header, [`PLUGIN`], linked into the binary as a compiled-in row
@@ -20,14 +20,14 @@ mod scan;
 mod session;
 mod settings;
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{Out, Writer};
-use busbar_plugin_abi::transport::{self as tp, tag, ConnInfo};
-use busbar_plugin_abi::types::{Bytes, Slice};
-use busbar_plugin_abi::Transport;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{Out, Writer};
+use busbar_plugin_sdk::transport::{self as tp, tag, ConnInfo};
+use busbar_plugin_sdk::types::{Bytes, Slice};
+use busbar_plugin_sdk::Transport;
 
 pub use session::Session;
 
@@ -176,7 +176,7 @@ impl Transport for Ws {
     }
 }
 
-busbar_plugin_abi::plugin!(Transport, Ws, former_names: "ws");
+busbar_plugin_sdk::plugin!(Transport, Ws, former_names: "ws");
 
 /// The URL schemes this transport serves, with their default ports and SCH_* flags (D_SCHEME).
 pub const SCHEMES: [(&str, u32, u32); 2] = [("ws", 80, 0), ("wss", 443, tp::SCH_TLS)];
