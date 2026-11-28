@@ -28,18 +28,23 @@ test-seeded = []
 
 # DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else; third-party crates come
 # from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. A transport opens no
-# socket, dials nothing and does no TLS (core's), and states no endpoint. JSON is sonic-rs. The SHA-1 of the
+# socket, dials nothing and does no TLS (core's), and states no endpoint. JSON is the SDK json seam, base64 its codec. The SHA-1 of the
 # handshake and its random key come from the host (`Host::digest`, `Host::random`), never a crate here.
 [dependencies]
-busbar-plugin-sdk = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["codec", "http1", "json"] }
 # The protocol machine the session drives over its in-memory pipe (`tungstenite`, sync; no runtime). The
 # handshake is this crate's own (`handshake.rs`), so the library's handshake machines are not built.
 tungstenite = { workspace = true }
-base64 = { workspace = true }
 serde = { workspace = true }
-sonic-rs = { workspace = true }
 
 [lints]
 workspace = true
 
 
+[dev-dependencies]
+# Host-driven tests (the native Autobahn target) stay on the SDK test host pending the owner ruling.
+busbar-plugin-test = { workspace = true, features = ["target-native-stream"] }
+
+[[example]]
+name = "native_ws_target"
+path = "../testing/ws-conformance/native_target.rs"

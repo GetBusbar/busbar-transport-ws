@@ -4,8 +4,7 @@
 //! A WebSocket conn end to end, without a host: a fixed `Crypto` answers the SHA-1 and the key (RFC 6455
 //! section 1.3's example), and every call's answer is read as the queue of items it owes core.
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
+use busbar_plugin_sdk::codec::base64_decode;
 use busbar_plugin_sdk::records::{tag, Reply, Writer};
 use busbar_plugin_sdk::transport::{CR_REVOKED, CR_TIMEOUT, E_REFUSE_HEAD_SENT};
 
@@ -26,10 +25,18 @@ impl Crypto for Example {
     fn sha1(&self, data: &[u8]) -> Result<[u8; SHA1_BYTES], Fail> {
         let input = handshake::accept_input(KEY.as_bytes().try_into().unwrap());
         assert_eq!(data, &input[..], "only the example key is hashed");
-        Ok(STANDARD.decode(ACCEPT).unwrap().try_into().unwrap())
+        Ok(base64_decode(ACCEPT.as_bytes())
+            .unwrap()
+            .as_slice()
+            .try_into()
+            .unwrap())
     }
     fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail> {
-        Ok(STANDARD.decode(KEY).unwrap().try_into().unwrap())
+        Ok(base64_decode(KEY.as_bytes())
+            .unwrap()
+            .as_slice()
+            .try_into()
+            .unwrap())
     }
     /// A counting pattern, so a test can read which host bytes a frame carries.
     #[cfg(not(feature = "test-seeded"))]

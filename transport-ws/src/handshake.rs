@@ -9,8 +9,7 @@
 //! checks, field lines, the status line, the answer reader, body framing and the chunked decoder) are the SDK's
 //! `busbar_plugin_sdk::http1`. Nothing here needs the host: the caller passes the SHA-1 and the random key in.
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
+use busbar_plugin_sdk::codec::base64_encode;
 use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::http1::{
     is_field_value, is_token, lists_token, push_field, push_status_line, ResponseHead,
@@ -189,9 +188,7 @@ pub(crate) fn accept_input(key: &[u8; KEY_TEXT_LEN]) -> [u8; KEY_TEXT_LEN + GUID
 /// The `sec-websocket-accept` value for a SHA-1 `digest` of [`accept_input`].
 pub(crate) fn accept_value(digest: &[u8; SHA1_BYTES]) -> [u8; ACCEPT_TEXT_LEN] {
     let mut accept = [0; ACCEPT_TEXT_LEN];
-    STANDARD
-        .encode_slice(digest, &mut accept)
-        .expect("the encoded SHA-1 digest fits in 28 bytes");
+    accept.copy_from_slice(base64_encode(digest).as_bytes());
     accept
 }
 
@@ -212,9 +209,7 @@ pub(crate) fn response(accept: &[u8], respond: &[(&str, &[u8])]) -> Vec<u8> {
 #[cfg(not(feature = "test-seeded"))]
 pub(crate) fn key_text(random: &[u8; KEY_BYTES]) -> [u8; KEY_TEXT_LEN] {
     let mut key = [0; KEY_TEXT_LEN];
-    STANDARD
-        .encode_slice(random, &mut key)
-        .expect("the encoded handshake key fits in 24 bytes");
+    key.copy_from_slice(base64_encode(random).as_bytes());
     key
 }
 

@@ -62,6 +62,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0-rc.2" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -180,6 +181,12 @@ granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
 # END RENDERED by `busbar-release plugin heal`
+
+# DTLS (core #288): the test host links dimpl, so its lock takes it from core's tree at the same commit (kept with busbar-plugin-test).
+dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67" }
+# The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
+[patch.'https://github.com/GetBusbar/busbar']
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0" }
 
 [profile.release]
 # Fleet release profile (FLEET-CUTS-NOW 1): same as engine core, but fat LTO.

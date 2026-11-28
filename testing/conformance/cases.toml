@@ -6,6 +6,7 @@ former_names = ["ws"]
 
 [describe]
 name = "busbar-transport-ws"
+schema = true
 
 # Was conformance.rs `the_transport_suite_passes`: the dial arm. One 101 (RFC 6455's example accept) and one
 # unmasked text frame `hi` is one stream. It needs the `test-seeded` handshake key; see the MR inventory.
@@ -35,3 +36,49 @@ expect = { settled = {} }
 name = "a key this transport never read is refused"
 bag = { "limits.read_timeout_ms" = 5 }
 expect = { refused = "R_CONFIG" }
+
+[[open]]
+name = "no settings opens"
+settings = {}
+expect = "ok"
+
+[[open]]
+name = "the message ceiling opens"
+settings = { "limits.request_body_max_bytes" = 4096 }
+expect = "ok"
+
+[[open]]
+name = "an unknown key is refused"
+settings = { "limits.read_timeout_ms" = 5 }
+expect = "config"
+code = "R_CONFIG"
+text = "ws:"
+
+[[open]]
+name = "a zero ceiling is refused"
+settings = { "limits.request_body_max_bytes" = 0 }
+expect = "config"
+code = "R_CONFIG"
+text = "at least 1"
+
+[[open]]
+name = "a ceiling that is not an integer is refused"
+settings = { "limits.request_body_max_bytes" = "big" }
+expect = "config"
+code = "R_CONFIG"
+text = "ws:"
+
+# The release image draws a random handshake key, so a scripted dial cannot know its accept: the case drives the
+# accepted end. An upgraded server conn (RFC 6455 section 1.3's example request, answered 101 by the host's SHA-1)
+# then reads one masked client text frame, "hi", as one stream.
+[[transport]]
+name = "an upgraded server conn serves one message stream"
+settings = {}
+
+[[transport.cases]]
+role = "server"
+alpn = "http/1.1"
+flags = "upgraded"
+head = { hex = "2000000003000000474554000000000021000000050000002f6563686f00000022000000080000007376632e7465737408000000140000000400000000000000686f73747376632e74657374000000000800000018000000070000000000000075706772616465776562736f636b657408000000190000000a00000000000000636f6e6e656374696f6e5570677261646500000000000000080000003100000011000000000000007365632d776562736f636b65742d6b65796447686c49484e68625842735a5342756232356a5a513d3d00000000000000080000001f00000015000000000000007365632d776562736f636b65742d76657273696f6e31330024000000080000006500000000000000" }
+input = [{ hex = "818237fa213d5f93" }]
+streams = 1

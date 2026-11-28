@@ -27,6 +27,8 @@ busbar-transport-ws = { path = "../transport-ws" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
+# Host-driven suites (conformance.rs, abi_scan.rs) stay on the SDK test host pending the owner ruling.
+busbar-plugin-test = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }

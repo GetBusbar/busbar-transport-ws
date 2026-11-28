@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use base64::engine::general_purpose::STANDARD;
+use busbar_plugin_sdk::codec::base64_decode;
 use busbar_plugin_sdk::http1::{
     chunked, content_length, read_response_head, BadFraming, Dechunk, CHUNK_LINE_MAX,
     RESPONSE_HEAD_MAX,
@@ -151,7 +151,11 @@ fn a_committed_status_other_than_101_is_refused() {
 #[test]
 fn the_accept_is_the_base64_sha1_of_the_key_and_the_guid() {
     // The digest of `KEY` + GUID is RFC 6455's example answer; the transport only encodes what the host computed.
-    let digest = STANDARD.decode(ACCEPT).unwrap().try_into().unwrap();
+    let digest = base64_decode(ACCEPT.as_bytes())
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap();
     let input = accept_input(KEY.as_bytes().try_into().unwrap());
     assert_eq!(&accept_value(&digest)[..], ACCEPT.as_bytes());
     assert_eq!(&input[..KEY_TEXT_LEN], KEY.as_bytes());
