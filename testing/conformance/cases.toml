@@ -79,6 +79,9 @@ streams = 1
 # client sends each message over the HTTP upgrade and needs it echoed back exactly, then runs against the
 # corrupting mutant, which it must catch. The old target's ceiling is the case's setting.
 [[echo]]
+upgrade_head = ["Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13"]
+accept_header = "Sec-WebSocket-Accept"
+accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 name = "text, binary, empty and a second connection"
 settings = { "limits.request_body_max_bytes" = 67108864 }
 path = "/"
