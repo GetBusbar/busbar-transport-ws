@@ -37,6 +37,10 @@ busbar-plugin-sdk = { workspace = true, features = ["codec", "http1", "json"] }
 tungstenite = { workspace = true }
 serde = { workspace = true }
 
+# The wire golden recorder (tests/golden): the SDK host side drives this image through its real entries.
+[dev-dependencies]
+busbar-plugin-sdk = { workspace = true, features = ["host"] }
+
 [lints]
 workspace = true
 
