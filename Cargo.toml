@@ -32,7 +32,7 @@ members = [
 # 10.4 item 1 and template check 4). `test-seeded` seeds a DIALLED end's handshake key and frame masks; it
 # cannot change an accepted connection's bytes (transport-ws/Cargo.toml).
 [workspace.metadata.busbar]
-test-only-features = ["busbar-transport-ws/test-seeded"]
+test-only-features = ["busbar-transport-ws/test-seeded", "busbar-transport-ws/golden"]
 
 [workspace.package]
 edition = "2021"

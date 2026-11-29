@@ -35,7 +35,7 @@ sonic-rs = { workspace = true }
 # test-only-features`, so the suite library core admits is built without it. It touches only the dial path
 # (a dialled session's key and the frames of a pipe only that session sets), never an accepted conn's bytes.
 # Cargo (resolver 2) unifies it onto this workspace's test builds; a shipped build never has it.
-busbar-transport-ws = { path = "../transport-ws", features = ["test-seeded"] }
+busbar-transport-ws = { path = "../transport-ws", features = ["test-seeded", "golden"] }
 
 [lints]
 workspace = true
