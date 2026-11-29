@@ -165,7 +165,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar d46b4f7af654cb8d290fe43d32c6b074d0599f18 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 914afe9fc8d8ce59e5b5e1a4f3e72a172827ec1b Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
 http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
 tungstenite = { git = "https://github.com/MattJackson/tungstenite-rs", rev = "357a1896b7bb87f4c446262d0cb48272de8c0c46" }
