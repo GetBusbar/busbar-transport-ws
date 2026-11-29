@@ -21,13 +21,10 @@ mod session;
 mod settings;
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::Host;
-use busbar_plugin_sdk::need::ChainBytes;
-use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::records::{Out, Writer};
-use busbar_plugin_sdk::transport::{self as tp, tag, ConnInfo};
-use busbar_plugin_sdk::types::{Bytes, Slice};
-use busbar_plugin_sdk::Transport;
+use busbar_plugin_sdk::typed::transport::{
+    scheme, Conn, Declare, Emit, Methods, Role, Sides, Sink, Transport, Wire,
+};
+use busbar_plugin_sdk::typed::{Ctx, Plugin};
 
 pub use session::Session;
 
@@ -48,49 +45,55 @@ pub struct Ws {
     max_message_bytes: usize,
 }
 
-impl Open for Ws {
-    /// Reads the settings. No Need: this transport opens no socket of its own.
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let max_message_bytes = config.with(settings::load)?;
+impl Plugin for Ws {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
+    /// Reads the settings. No Need: this transport opens no socket of its own. `check` is the same parse: a framer
+    /// states no endpoint, core owns every socket.
+    fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        let max_message_bytes = settings::load(settings)?;
         Ok(Ws { max_message_bytes })
-    }
-
-    /// DRY_RUN: the same parse `open` does, no state. A framer states no endpoint: core owns every socket.
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        settings::load(config).map(|_| ())
-    }
-
-    /// A server and client framer: begin, ingest, emit, timer and offer; it speaks `websocket`.
-    fn describe(d: &mut Describe<'_>) {
-        d.methods(tp::M_BEGIN | tp::M_INGEST | tp::M_EMIT | tp::M_TIMER | tp::M_OFFER)
-            .facts(tp::FB_SERVER | tp::FB_CLIENT)
-            .schema(SETTINGS_SCHEMA)
-            .errors(ERRORS)
-            .item_text(tag::D_PROTOCOL, "websocket");
-        declare(d);
     }
 }
 
 impl Transport for Ws {
     type Session = Session;
 
-    /// ROLE_SERVER with CONN_UPGRADED: validate the upgrade head, answer the 101 (WRITE), serve stream 1.
-    /// ROLE_CLIENT: a conn core dialled; nothing goes out until `emit(E_HEAD)`.
-    fn begin(&self, h: &Host, conn: &ConnInfo<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
-        let mut session = match conn.role {
-            tp::ROLE_SERVER if conn.flags & tp::CONN_UPGRADED != 0 => Session::accept(
-                h,
-                conn.head.get(),
-                conn.leftover.get(),
-                self.max_message_bytes,
-            )?,
-            tp::ROLE_SERVER => {
+    /// A server and client framer: begin, ingest, emit, timer and offer; it speaks `websocket`. Then what core
+    /// reads instead of knowing this protocol: the schemes, the upgrade word, that it frames messages, and the head
+    /// fields it writes itself on an opening.
+    fn declare(d: &mut Declare<'_, '_>) {
+        d.methods(
+            Methods::BEGIN | Methods::INGEST | Methods::EMIT | Methods::TIMER | Methods::OFFER,
+        )
+        .sides(Sides::SERVER | Sides::CLIENT)
+        .schema(SETTINGS_SCHEMA)
+        .errors(ERRORS)
+        .protocol("websocket");
+        for (name, port, flags) in SCHEMES {
+            d.scheme(name, port, flags);
+        }
+        d.upgrade_word(UPGRADE_WORD).messages();
+        for name in OWNED_HEAD {
+            d.owned_head(name);
+        }
+    }
+
+    /// Server, upgraded: validate the upgrade head, answer the 101, serve stream 1. Client: a conn core dialled;
+    /// nothing goes out until `emit(E_HEAD)`.
+    fn begin(&self, cx: Ctx<'_>, conn: &Conn<'_>, out: &mut Wire<'_, '_>) -> Result<Session, Fail> {
+        let h = cx.services();
+        let mut session = match conn.role() {
+            Role::Server if conn.upgraded() => {
+                Session::accept(h, conn.head(), conn.leftover(), self.max_message_bytes)?
+            }
+            Role::Server => {
                 return Err(Fail::refused_because(
                     refused::R_INVALID,
                     "ws: a websocket conn begins only from an upgrade",
                 ))
             }
-            tp::ROLE_CLIENT => Session::dialled(self.max_message_bytes),
+            Role::Client => Session::dialled(self.max_message_bytes),
             _ => {
                 return Err(Fail::refused_because(
                     refused::R_UNSUPPORTED,
@@ -100,52 +103,42 @@ impl Transport for Ws {
         };
         // SESSION first: one stream, no multiplexing. Then what `begin` owes the far end (an accepted
         // upgrade's 101, a part on stream 1, control).
-        parts::session(out)?;
+        out.session(false, 0, 0)?;
         session.flush(h, out);
         Ok(session)
     }
 
-    /// Bytes read from the conn (empty = EOF): whole messages become STREAM_BODY on stream 1.
+    /// Bytes read from the conn (empty = EOF): whole messages become stream bodies on stream 1.
     fn ingest(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        bytes: Bytes<'_>,
-        out: &mut Out<'_>,
+        rx: &[u8],
+        out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        // Row 18: the session states what it consumed, and it states that first. `Session::ingest` writes nothing
-        // to `out`, so the one TAKEN is the answer's first record; bytes it will never frame (behind a close
-        // frame or a failure, behind a finished answer, at a session that reads nothing) are not taken, and core
-        // closes on the residue. An error owes no TAKEN.
-        let taken = s.ingest(h, bytes.get())?;
+        // Row 18: the session states what it consumed, first. `Session::ingest` writes nothing to `out`; bytes it
+        // will never frame are not taken, and core closes on the residue. An error owes no TAKEN.
+        let h = cx.services();
+        let taken = s.ingest(h, rx)?;
         parts::taken(out, taken)?;
         s.flush(h, out);
         Ok(())
     }
 
     /// A piece from core. A deferred terminal ends the stream's output here and leaves the connection's
-    /// close frame to E_CLOSE.
+    /// close frame to E_CLOSE. This session stated no multiplexing, so it is never given credit.
     fn emit(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        _stream: u64,
-        pieces: u32,
-        arg: u32,
-        _credit: u64,
-        parts: Slice<'_, Bytes<'_>>,
-        out: &mut Out<'_>,
+        e: &Emit<'_>,
+        out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        // This session stated no S_MULTIPLEX, so it is never given credit.
-        let blobs = parts.get();
+        let h = cx.services();
         // At most three pieces of a set carry bytes (HEAD, BODY, TRAILERS): borrowed, on the stack.
-        let mut lent: [&[u8]; 3] = [&[]; 3];
-        let n = blobs.len().min(lent.len());
-        for (slot, blob) in lent.iter_mut().zip(blobs) {
-            *slot = blob.get();
-        }
-        s.emit(h, pieces, arg, &lent[..n])?;
-        if pieces == parts::piece::CLOSE {
+        let (lent, n) = e.lend::<3>();
+        s.emit(h, e.pieces, e.arg, &lent[..n])?;
+        if e.pieces == parts::piece::CLOSE {
             s.flush_close(out);
         } else {
             s.flush(h, out);
@@ -153,10 +146,9 @@ impl Transport for Ws {
         Ok(())
     }
 
-    /// The WAKE_AT time passed: write what an earlier answer could not hold.
-    fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
-        // Row 18: a timer has no input: TAKEN 0, the answer's first record (`Session::timer` writes nothing to
-        // `out`; an error owes no TAKEN).
+    /// The wake time passed: write what an earlier answer could not hold (TAKEN 0 first: a timer has no input).
+    fn timer(&self, cx: Ctx<'_>, s: &mut Session, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
+        let h = cx.services();
         s.timer(h)?;
         parts::taken(out, 0)?;
         s.flush(h, out);
@@ -165,40 +157,24 @@ impl Transport for Ws {
 
     /// The ALPN ids the dial offers: `http/1.1` (a websocket upgrade is an HTTP/1.1 exchange). The accepted
     /// side is an adopted conn, so it advertises none.
-    fn offer(&self, _h: &Host, role: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn offer(&self, _cx: Ctx<'_>, role: Role, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
         match role {
-            tp::ROLE_CLIENT => out
-                .put_text(tag::ALPN, "http/1.1")
+            Role::Client => out
+                .alpn("http/1.1")
                 .map_err(|_| Fail::failed(failed::F_LIMIT)),
-            tp::ROLE_SERVER => Ok(()),
+            Role::Server => Ok(()),
             _ => Err(Fail::refused(refused::R_UNSUPPORTED)),
         }
     }
 }
 
-busbar_plugin_sdk::plugin!(Transport, Ws, former_names: "ws");
+busbar_plugin_sdk::typed_plugin!(Transport, Ws, former_names: "ws");
 
-/// The URL schemes this transport serves, with their default ports and SCH_* flags (D_SCHEME).
-pub const SCHEMES: [(&str, u32, u32); 2] = [("ws", 80, 0), ("wss", 443, tp::SCH_TLS)];
+/// The URL schemes this transport serves, with their default ports and scheme flags.
+pub const SCHEMES: [(&str, u32, u32); 2] = [("ws", 80, 0), ("wss", 443, scheme::TLS)];
 
-/// The HTTP upgrade token this transport takes a conn over for (D_UPGRADE_WORD).
+/// The HTTP upgrade token this transport takes a conn over for.
 pub const UPGRADE_WORD: &str = "websocket";
 
-/// What core reads instead of knowing this protocol: the schemes, the upgrade word, that it frames messages
-/// (D_MESSAGES), and the head fields it writes itself on an opening (D_OWNED_HEAD).
-fn declare(d: &mut Describe<'_>) {
-    for (scheme, port, flags) in SCHEMES {
-        let mut head = [0u8; 8];
-        head[..4].copy_from_slice(&port.to_le_bytes());
-        head[4..].copy_from_slice(&flags.to_le_bytes());
-        d.item_parts(tag::D_SCHEME, &[&head, scheme.as_bytes()]);
-    }
-    d.item_text(tag::D_UPGRADE_WORD, UPGRADE_WORD);
-    d.item(tag::D_MESSAGES, &[]);
-    for name in OWNED_HEAD {
-        d.item_text(tag::D_OWNED_HEAD, name);
-    }
-}
-
-/// The head fields this transport writes itself on an opening; core neither forwards nor judges them (D_OWNED_HEAD).
+/// The head fields this transport writes itself on an opening; core neither forwards nor judges them.
 pub const OWNED_HEAD: [&str; 4] = handshake::HANDSHAKE_NAMES;

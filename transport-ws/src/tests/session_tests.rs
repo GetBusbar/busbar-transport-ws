@@ -5,8 +5,11 @@
 //! section 1.3's example), and every call's answer is read as the queue of items it owes core.
 
 use busbar_plugin_sdk::codec::base64_decode;
-use busbar_plugin_sdk::records::{tag, Reply, Writer};
-use busbar_plugin_sdk::transport::{CR_REVOKED, CR_TIMEOUT, E_REFUSE_HEAD_SENT};
+use busbar_plugin_sdk::records::{tag, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::transport::{
+    CR_DRAIN, CR_NORMAL, CR_REVOKED, CR_TIMEOUT, E_REFUSE_HEAD_SENT, MSG_BINARY, MSG_FIN, MSG_TEXT,
+    RESET_STALLED,
+};
 
 use super::*;
 
@@ -76,7 +79,8 @@ fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 fn accepted(max: usize) -> Session {
-    let mut s = Session::accept(&Example, &head(&good(), &[]), b"", max).expect("accepts");
+    let mut s =
+        Session::accept(&Example, Head::of(&head(&good(), &[])), b"", max).expect("accepts");
     let first = s.take();
     assert!(matches!(first.as_slice(), [Item::Write(w)] if w.starts_with(b"HTTP/1.1 101 ")));
     s
@@ -95,7 +99,7 @@ fn close_code(items: &[Item]) -> Option<u16> {
 #[test]
 fn an_upgrade_is_answered_with_the_101_and_the_supplied_lines() {
     let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
-    let mut s = Session::accept(&Example, &bytes, b"", 0).unwrap();
+    let mut s = Session::accept(&Example, Head::of(&bytes), b"", 0).unwrap();
     let items = s.take();
     let [Item::Write(wire)] = items.as_slice() else {
         panic!("one write: {items:?}")
@@ -109,13 +113,19 @@ fn an_upgrade_is_answered_with_the_101_and_the_supplied_lines() {
 fn a_bad_upgrade_is_refused_before_any_write() {
     let mut lines = good();
     lines.retain(|(n, _)| *n != "sec-websocket-version");
-    let fail = Session::accept(&Example, &head(&lines, &[]), b"", 0).unwrap_err();
+    let fail = Session::accept(&Example, Head::of(&head(&lines, &[])), b"", 0).unwrap_err();
     assert_eq!(fail.code(), refused::R_INVALID);
 }
 
 #[test]
 fn bytes_that_rode_in_with_the_head_are_the_first_message() {
-    let mut s = Session::accept(&Example, &head(&good(), &[]), &frame(true, 1, b"hi"), 0).unwrap();
+    let mut s = Session::accept(
+        &Example,
+        Head::of(&head(&good(), &[])),
+        &frame(true, 1, b"hi"),
+        0,
+    )
+    .unwrap();
     let items = s.take();
     assert!(matches!(&items[0], Item::Write(_)));
     assert_eq!(
@@ -328,23 +338,6 @@ fn core_closing_a_conn_with_no_stream_names_no_stream() {
             .iter()
             .all(|i| !matches!(i, Item::WireEnd { .. } | Item::Write(_) | Item::Payload(_))),
         "nothing names stream 1: {items:?}"
-    );
-}
-
-/// The upgraded session carries one stream: its SESSION statement sets no S_MULTIPLEX (an adopted session
-/// that stated it would be refused by the engine's rule, ENGINE-EXPECTED-ERRORS row 62).
-#[test]
-fn the_session_statement_is_one_stream_never_multiplexed() {
-    let mut out = Reply::new();
-    parts::session(&mut out).unwrap();
-    let rec = busbar_plugin_sdk::records::Records::new(out.as_bytes())
-        .find_map(Result::ok)
-        .expect("one SESSION record");
-    let flags = u32::from_le_bytes(rec.body[..4].try_into().unwrap());
-    assert_eq!(
-        flags & busbar_plugin_sdk::transport::S_MULTIPLEX,
-        0,
-        "no S_MULTIPLEX on an adopted session"
     );
 }
 
@@ -621,7 +614,7 @@ fn a_host_that_cannot_draw_masks_fails_the_dial_never_a_predictable_mask() {
 fn an_accepted_end_draws_no_masks() {
     // This host panics if asked for a mask byte; an accepted end sends unmasked frames.
     let host = HostMasks::no_masks();
-    let mut s = Session::accept(&host, &head(&good(), &[]), b"", 0).unwrap();
+    let mut s = Session::accept(&host, Head::of(&head(&good(), &[])), b"", 0).unwrap();
     s.take();
     s.ingest(&host, &frame(true, 9, b"p")).unwrap();
     s.emit(&host, E_BODY, MSG_TEXT | MSG_FIN, &[b"out"])

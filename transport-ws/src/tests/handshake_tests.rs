@@ -14,6 +14,11 @@ use busbar_plugin_sdk::records::{tag, Reply, U32Rec, Writer};
 
 use super::*;
 
+/// The upgrade reader over a head's bytes.
+fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
+    super::read_upgrade(Head::of(head))
+}
+
 /// RFC 6455 section 1.3's example key, and the accept it derives.
 pub(crate) const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 pub(crate) const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";

@@ -17,14 +17,10 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
 use busbar_plugin_sdk::http1::{self, BadFraming, Dechunk, ResponseHead};
-use busbar_plugin_sdk::records::{tag as rec, Full, Out, U32Rec, Writer};
-use busbar_plugin_sdk::transport::{
-    tag, CloseRec, StreamBody, StreamFlow, StreamHead, StreamReset, WakeAt, CLOSE_ABORT,
-    CLOSE_GRACEFUL, CR_DRAIN, CR_NORMAL, CR_REVOKED, CR_TIMEOUT, MSG_BINARY, MSG_FIN, MSG_TEXT,
-    RESET_STALLED, SH_END_STREAM,
-};
+use busbar_plugin_sdk::typed::transport::{close, msg, Head, HeadBuf, HeadWrite, Sink};
+use busbar_plugin_sdk::typed::Full;
 use tungstenite::error::ProtocolError;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig, WebSocketContext};
@@ -87,7 +83,7 @@ pub(crate) enum Item {
     /// The stream's one end mark.
     WireEnd { how: u32, arg: u32 },
     /// A stream's head: nested head records.
-    Head { end: bool, records: Vec<u8> },
+    Head { end: bool, records: HeadBuf },
     /// A message fragment, flags as STREAM_BODY's: a view of the message's one buffer.
     Body { flags: u32, bytes: Bytes },
     /// The stream ended cleanly.
@@ -105,56 +101,31 @@ impl Item {
     fn weight(&self) -> usize {
         RECORD_OVERHEAD
             + match self {
-                Item::Write(bytes)
-                | Item::Payload(bytes)
-                | Item::Conn(bytes)
-                | Item::Head { records: bytes, .. } => bytes.len(),
+                Item::Write(bytes) | Item::Payload(bytes) | Item::Conn(bytes) => bytes.len(),
+                Item::Head { records, .. } => records.len(),
                 Item::Body { bytes, .. } => bytes.len(),
                 _ => 0,
             }
     }
 
     /// Write this item as its record, or `Full` with nothing written.
-    fn put(&self, out: &mut impl Writer) -> Result<(), Full> {
+    fn put(&self, out: &mut impl Sink) -> Result<(), Full> {
         match self {
-            Item::Write(bytes) => parts::part(out, STREAM, parts::WIRE_CONTROL, bytes),
-            Item::Payload(bytes) => parts::part(out, STREAM, parts::WIRE_PAYLOAD, bytes),
-            Item::Conn(bytes) => parts::part(out, 0, parts::WIRE_CONTROL, bytes),
-            Item::Sealed { slot, len } => parts::sealed(out, STREAM, *slot, *len),
-            Item::WireEnd { how, arg } => parts::end(out, STREAM, *how, *arg),
-            Item::Head { end, records } => {
-                let head = StreamHead {
-                    stream: STREAM,
-                    flags: if *end { SH_END_STREAM } else { 0 },
-                    _r: 0,
-                };
-                out.put_pod_tail(tag::STREAM_HEAD, &head, records)
-            }
-            Item::Body { flags, bytes } => {
-                let body = StreamBody {
-                    stream: STREAM,
-                    flags: *flags,
-                    _r: 0,
-                };
-                out.put_pod_tail(tag::STREAM_BODY, &body, bytes)
-            }
-            Item::End => out.put_pod(tag::STREAM_END, &StreamFlow { stream: STREAM }),
-            Item::Reset(code) => out.put_pod(
-                tag::STREAM_RESET,
-                &StreamReset {
-                    stream: STREAM,
-                    code: *code,
-                    flags: 0,
-                },
-            ),
-            Item::Opened => out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: STREAM }),
-            Item::Close { abort } => out.put_pod(
-                tag::CLOSE,
-                &CloseRec {
-                    how: if *abort { CLOSE_ABORT } else { CLOSE_GRACEFUL },
-                    _r: 0,
-                },
-            ),
+            Item::Write(bytes) => out.part(STREAM, parts::WIRE_CONTROL, bytes),
+            Item::Payload(bytes) => out.part(STREAM, parts::WIRE_PAYLOAD, bytes),
+            Item::Conn(bytes) => out.part(0, parts::WIRE_CONTROL, bytes),
+            Item::Sealed { slot, len } => out.sealed(STREAM, *slot, 0, *len),
+            Item::WireEnd { how, arg } => out.end(STREAM, *how, *arg),
+            Item::Head { end, records } => out.head(STREAM, *end, records),
+            Item::Body { flags, bytes } => out.body(STREAM, *flags, bytes),
+            Item::End => out.stream_end(STREAM),
+            Item::Reset(code) => out.reset(STREAM, *code, 0),
+            Item::Opened => out.opened(STREAM),
+            Item::Close { abort } => out.close(if *abort {
+                close::ABORT
+            } else {
+                close::GRACEFUL
+            }),
         }
     }
 }
@@ -204,7 +175,7 @@ impl Queue {
     }
 
     /// Leave the first record that does not fit, and everything after it, for the next answer.
-    fn flush_into(&mut self, out: &mut impl Writer) {
+    fn flush_into(&mut self, out: &mut impl Sink) {
         while self.items.front().is_some_and(|item| item.put(out).is_ok()) {
             self.pop();
         }
@@ -409,10 +380,10 @@ fn config_for(max: usize) -> WebSocketConfig {
 /// The RFC 6455 close code an `E_CLOSE` reason puts on the wire (IF §8.7 round 16).
 fn close_code_for(reason: u32) -> CloseCode {
     match reason {
-        CR_NORMAL => CloseCode::Normal,
-        CR_DRAIN => CloseCode::Restart,
-        CR_REVOKED => CloseCode::Policy,
-        CR_TIMEOUT => CloseCode::Again,
+        close::NORMAL => CloseCode::Normal,
+        close::DRAIN => CloseCode::Restart,
+        close::REVOKED => CloseCode::Policy,
+        close::TIMEOUT => CloseCode::Again,
         _ => CloseCode::Error,
     }
 }
@@ -428,7 +399,7 @@ fn close_code_of_status(status: u32) -> CloseCode {
 /// The close code an `E_RESET` code puts on the wire: a stall cut asks the peer to retry later, a code the
 /// protocol allows goes as given, anything else is a server error.
 fn close_code_of_reset(code: u32) -> CloseCode {
-    if code == RESET_STALLED {
+    if code == piece::RESET_STALLED {
         return CloseCode::Again;
     }
     match u16::try_from(code).map(CloseCode::from) {
@@ -592,7 +563,7 @@ pub(crate) trait Crypto {
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail>;
 }
 
-impl Crypto for Host {
+impl<H: HostExt> Crypto for H {
     fn sha1(&self, data: &[u8]) -> Result<[u8; SHA1_BYTES], Fail> {
         let mut digest = Digest::empty();
         self.digest_into(Hash::Sha1, data, &mut digest)?;
@@ -637,7 +608,7 @@ impl Session {
     /// then read what rode in behind the head as the first frames.
     pub(crate) fn accept(
         h: &impl Crypto,
-        head: &[u8],
+        head: Head<'_>,
         leftover: &[u8],
         max: usize,
     ) -> Result<Session, Fail> {
@@ -755,8 +726,8 @@ impl Session {
                 break;
             }
             match open.ws.read(&mut wire) {
-                Ok(Message::Binary(data)) => self.queue.body(MSG_BINARY, MSG_FIN, data),
-                Ok(Message::Text(text)) => self.queue.body(MSG_TEXT, MSG_FIN, text.into()),
+                Ok(Message::Binary(data)) => self.queue.body(msg::BINARY, msg::FIN, data),
+                Ok(Message::Text(text)) => self.queue.body(msg::TEXT, msg::FIN, text.into()),
                 Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
                 Ok(Message::Close(_)) => {
                     if open.scan.bad_close {
@@ -1025,7 +996,7 @@ impl Session {
     /// An ordinary terminal writes its close frame ahead of the end mark. With E_DEFER_CLOSE the mark
     /// follows the framed output and core chooses the close frame later. Only a complete END may then
     /// claim END_FLUSH. A reset, refusal, unfinished fragment or unopened upgrade ends failed. A stall reset
-    /// (RESET_STALLED, whose code has bit 31 set) is never deferred.
+    /// (piece::RESET_STALLED, whose code has bit 31 set) is never deferred.
     pub(crate) fn emit(
         &mut self,
         h: &impl Crypto,
@@ -1047,10 +1018,10 @@ impl Session {
             ));
         }
         self.stock(h)?;
-        // RESET_STALLED (0xFFFF_0001) carries bit 31 as part of its code: core's stall cut is always an
+        // piece::RESET_STALLED (0xFFFF_0001) carries bit 31 as part of its code: core's stall cut is always an
         // ordinary reset that closes 1013 at once, never a deferred one.
-        let defer =
-            arg & parts::E_DEFER_CLOSE != 0 && !(pieces == piece::RESET && arg == RESET_STALLED);
+        let defer = arg & parts::E_DEFER_CLOSE != 0
+            && !(pieces == piece::RESET && arg == piece::RESET_STALLED);
         let open = |state: &State| matches!(state, State::Open(_));
         if pieces & piece::TOGETHER != 0 && pieces & !piece::TOGETHER == 0 {
             let mut blobs = blobs.iter().copied();
@@ -1179,8 +1150,8 @@ impl Session {
     /// `emit(E_BODY)`: a fragment of an outbound message.
     fn body(&mut self, flags: u32, bytes: &[u8]) -> Result<(), Fail> {
         let max = self.max;
-        let fin = flags & MSG_FIN != 0;
-        let text = flags & MSG_TEXT != 0;
+        let fin = flags & msg::FIN != 0;
+        let text = flags & msg::TEXT != 0;
         let (message, kind) = match &mut self.state {
             State::Dialling(dial) => (&mut dial.message, &mut dial.text),
             State::Open(open) => (&mut open.message, &mut open.text),
@@ -1276,7 +1247,7 @@ impl Session {
 
     /// Write as many queued items as the answer takes. What does not fit stays queued, with the wake that writes
     /// it asked for in this same answer (the only time the clock is read).
-    pub(crate) fn flush(&mut self, h: &Host, out: &mut Out<'_>) {
+    pub(crate) fn flush(&mut self, h: &impl HostExt, out: &mut impl Sink) {
         // A queue that may not fit one answer asks for its wake first: the record is small, and a flush that
         // filled the buffer could not write it afterwards.
         let wake = self.more || (self.queue.items.len() > 1 && self.queue.bytes > FITS);
@@ -1306,7 +1277,7 @@ impl Session {
 
     /// `emit(E_CLOSE)`'s answer: the queued WRITEs, no other record; what does not fit is dropped (the conn is
     /// closing).
-    pub(crate) fn flush_close(&mut self, out: &mut impl Writer) {
+    pub(crate) fn flush_close(&mut self, out: &mut impl Sink) {
         self.queue.flush_into(out);
         self.queue = Queue::default();
     }
@@ -1320,34 +1291,20 @@ impl Session {
 }
 
 /// Ask core for the `timer` call at once: the one place the clock is read.
-fn wake_now(h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
-    out.put_pod(
-        tag::WAKE_AT,
-        &WakeAt {
-            mono_ns: h.mono_ns(),
-        },
-    )
+fn wake_now(h: &impl HostExt, out: &mut impl Sink) -> Result<(), Full> {
+    out.wake_at(h.mono_ns())
 }
 
 /// The nested head records of an answer: H_STATUS, then its lines as PAIR* (names lowercase).
-fn head_records(answer: &ResponseHead) -> Result<Vec<u8>, Fail> {
-    use busbar_plugin_sdk::records::Reply;
-    let mut records = Reply::new();
+fn head_records(answer: &ResponseHead) -> Result<HeadBuf, Fail> {
+    let mut records = HeadBuf::new();
     let full =
         |_: Full| Fail::failed_because(failed::F_LIMIT, "ws: the answer's head does not fit");
-    records
-        .put_pod(
-            rec::H_STATUS,
-            &U32Rec {
-                value: u32::from(answer.status),
-                _r: 0,
-            },
-        )
-        .map_err(full)?;
+    records.status(u32::from(answer.status)).map_err(full)?;
     for (name, value) in &answer.headers {
-        records.put_pair(rec::PAIR, name, value).map_err(full)?;
+        records.pair(name, value).map_err(full)?;
     }
-    Ok(records.as_bytes().to_vec())
+    Ok(records)
 }
 
 #[cfg(test)]

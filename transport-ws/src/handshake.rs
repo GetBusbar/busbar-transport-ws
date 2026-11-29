@@ -14,7 +14,7 @@ use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::http1::{
     is_field_value, is_token, lists_token, push_field, push_status_line, ResponseHead,
 };
-use busbar_plugin_sdk::records::{tag, Records, U32Rec};
+use busbar_plugin_sdk::typed::transport::{Head, Name};
 
 /// RFC 6455 section 1.3's fixed GUID, appended to the key before the SHA-1.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -103,7 +103,7 @@ fn owned_by_the_101(name: &str) -> bool {
 
 /// Read and judge an accepted upgrade's `head` (`ConnInfo::head`, IF §8.7): H_METHOD, H_PATH, H_AUTHORITY,
 /// the request's PAIR*, then H_STATUS(101) and the response lines core supplied (RESPOND PAIR*).
-pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
+pub(crate) fn read_upgrade(head: Head<'_>) -> Result<Upgrade<'_>, Refuse> {
     const BAD: Refuse = Refuse::Invalid("the head is not well-formed records");
     let mut method = None;
     let mut authority = None;
@@ -114,20 +114,20 @@ pub(crate) fn read_upgrade(head: &[u8]) -> Result<Upgrade<'_>, Refuse> {
     let (mut upgrade, mut connection) = (false, false);
     let mut committed = false;
     let mut respond = Vec::new();
-    for rec in Records::new(head) {
+    for rec in head.fields() {
         let rec = rec.map_err(|_| BAD)?;
-        match rec.tag {
-            tag::H_METHOD => method = Some(rec.text().map_err(|_| BAD)?),
-            tag::H_AUTHORITY => authority = Some(rec.text().map_err(|_| BAD)?),
-            tag::H_STATUS => {
-                let status = rec.pod::<U32Rec>().map_err(|_| BAD)?;
-                if status.value != u32::from(SWITCHING_PROTOCOLS) {
+        match rec.name {
+            Name::Method => method = Some(rec.value.text().map_err(|_| BAD)?),
+            Name::Authority => authority = Some(rec.value.text().map_err(|_| BAD)?),
+            Name::Status => {
+                let status = rec.value.status().map_err(|_| BAD)?;
+                if status != u32::from(SWITCHING_PROTOCOLS) {
                     return Err(Refuse::Invalid("the committed status is not 101"));
                 }
                 committed = true;
             }
-            tag::PAIR => {
-                let (name, value) = rec.pair().map_err(|_| BAD)?;
+            Name::Pair => {
+                let (name, value) = rec.value.pair().map_err(|_| BAD)?;
                 if committed {
                     if owned_by_the_101(name) {
                         continue;
@@ -239,17 +239,17 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<String>)
     // covered in order), then header lines.
     let mut sealed_queries: Vec<(&[u8], u32)> = Vec::new();
     let mut sealed_lines: Vec<(&str, u32)> = Vec::new();
-    for rec in Records::new(head) {
+    for rec in Head::of(head).fields() {
         let rec = rec.map_err(|_| bad())?;
-        match rec.tag {
-            tag::H_SEALED_QUERY => {
+        match rec.name {
+            Name::SealedQuery => {
                 if !sealed_lines.is_empty() {
                     return Err(bad());
                 }
-                sealed_queries.push(sealed_record(rec.body).ok_or_else(bad)?);
+                sealed_queries.push(rec.value.sealed().ok_or_else(bad)?);
             }
-            tag::H_SEALED_PAIR => {
-                let (name, len) = sealed_record(rec.body).ok_or_else(bad)?;
+            Name::SealedPair => {
+                let (name, len) = rec.value.sealed().ok_or_else(bad)?;
                 let name = std::str::from_utf8(name).map_err(|_| bad())?;
                 if !is_token(name)
                     || HANDSHAKE_NAMES
@@ -263,15 +263,15 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<String>)
                 }
                 sealed_lines.push((name, len));
             }
-            tag::H_PATH => {
-                let text = rec.text().map_err(|_| bad())?;
+            Name::Path => {
+                let text = rec.value.text().map_err(|_| bad())?;
                 if !text.is_empty() {
                     path = text;
                 }
             }
-            tag::H_AUTHORITY => authority = Some(rec.text().map_err(|_| bad())?),
-            tag::PAIR => {
-                let (name, value) = rec.pair().map_err(|_| bad())?;
+            Name::Authority => authority = Some(rec.value.text().map_err(|_| bad())?),
+            Name::Pair => {
+                let (name, value) = rec.value.pair().map_err(|_| bad())?;
                 if !is_token(name) || !is_field_value(value) {
                     return Err(bad());
                 }
@@ -383,17 +383,6 @@ pub(crate) enum Seg {
     Bytes(Vec<u8>),
     /// The whole of sealed value `slot` (`len` bytes), which the engine writes.
     Sealed { slot: u32, len: u32 },
-}
-
-/// A sealed record's name and its value's length (H_SEALED_PAIR, H_SEALED_QUERY: engine-written, a dial's head
-/// only; the head vocabulary's `SealedPairRec { name_len, len }` then the name).
-fn sealed_record(body: &[u8]) -> Option<(&[u8], u32)> {
-    let fixed = body.get(..8)?;
-    let name_len = u32::from_le_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]);
-    let len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]);
-    let name = body.get(8..)?;
-    (u32::try_from(name.len()).ok()? == name_len && !name.is_empty() && len != 0)
-        .then_some((name, len))
 }
 
 /// Judge a 101: an upgrade to websocket whose accept is `expected`, which names no extension (this end offered
