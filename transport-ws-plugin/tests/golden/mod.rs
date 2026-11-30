@@ -13,7 +13,9 @@ use busbar_plugin_sdk::ffi::host::{Instance, OpenAnswer, OutLease, Session};
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::ffi::LinkedPlugin;
 use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
+use busbar_plugin_sdk::host_side::watch::{ENTRY_CANCEL, ENTRY_CLOSE, ENTRY_DESCRIBE, ENTRY_OPEN};
 use busbar_plugin_sdk::transport as tp;
 use busbar_plugin_sdk::types::{Bytes, Call, Slice, Status};
 /// Deterministic stand-in crypto: every answer is a mix (FNV-1a lanes) of the algorithm, the key and the data, as long
@@ -95,17 +97,42 @@ impl HostCrypto for NoCrypto {
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// One crossing, recorded as a line. Returns its answer bytes.
-fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) -> Vec<u8> {
-    let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
-    let status = f(&mut lease);
-    let bytes = lease.with_answer(<[u8]>::to_vec);
+/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
+/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
+/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+const SLOT: u32 = 1;
+
+/// A method's entry index (its slot), as core's guard records it.
+fn method(slot: usize) -> u8 {
+    u8::try_from(slot).expect("a method slot below 56")
+}
+
+/// One crossing, recorded as a line: `f` runs as entry `entry_index` of [`SLOT`] inside the entry guard, over a
+/// MAX_OUT answer block. Returns its answer bytes.
+fn cross(
+    log: &mut String,
+    label: &str,
+    entry_index: u8,
+    f: impl FnOnce(&mut OutLease) -> Status,
+) -> Vec<u8> {
+    let mut block = vec![0; MAX_OUT];
+    let (status, bytes) = entry::guard_fixed(SLOT, entry_index, &mut block, |lease| {
+        let status = f(lease);
+        (status, lease.with_answer(<[u8]>::to_vec))
+    })
+    .expect("the entry guard ran");
     let _ = write!(log, "{label} {} ", status.0);
     for b in &recorded(label, &bytes) {
         let _ = write!(log, "{b:02x}");
     }
     log.push('\n');
     bytes
+}
+
+/// Drops `handle` (an instance's close, a session's cancel: entries with no answer) inside the entry guard, as core
+/// releases it.
+fn release<T>(entry_index: u8, handle: T) {
+    let _ = entry::guard_fixed(SLOT, entry_index, &mut [], |_| drop(handle));
 }
 
 /// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
@@ -176,7 +203,9 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
     const NOW: u64 = 1_000_000_000;
     let mut log = String::new();
     let image = Admitted::linked(plugin).expect("a linked image");
-    cross(&mut log, "describe", |lease| image.describe(&FIXED, lease));
+    cross(&mut log, "describe", ENTRY_DESCRIBE, |lease| {
+        image.describe(&FIXED, lease)
+    });
     let open =
         |flags, lease: &mut OutLease, inst: &mut Option<Instance<tp::Marker>>| match image
             .open::<tp::Marker>(&FIXED, settings.to_vec(), flags, lease)
@@ -187,11 +216,13 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
             }
             OpenAnswer::Chain(_) => Status::FAULT,
         };
-    cross(&mut log, "check", |lease| {
+    cross(&mut log, "check", ENTRY_OPEN, |lease| {
         open(OPEN_DRY_RUN, lease, &mut None)
     });
     let mut inst = None;
-    cross(&mut log, "open", |lease| open(0, lease, &mut inst));
+    cross(&mut log, "open", ENTRY_OPEN, |lease| {
+        open(0, lease, &mut inst)
+    });
     let Some(inst) = inst.map(std::sync::Arc::new) else {
         return log;
     };
@@ -205,47 +236,71 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
             None => Status::FAULT,
         };
         match step {
-            Step::Offer(role) => cross(&mut log, &format!("{n}.offer"), |lease| {
-                tp::pack::offer(NOW, *role, |c| inst.call(tp::slot::offer, c, lease))
-            }),
-            Step::Begin(conn) => cross(&mut log, &format!("{n}.begin"), |lease| {
-                let (status, opened) =
-                    tp::pack::begin(NOW, conn, |c| inst.open_session(tp::slot::begin, c, lease));
-                session = opened;
-                status
-            }),
-            Step::Ingest(bytes) => cross(&mut log, &format!("{n}.ingest"), |lease| {
-                tp::pack::ingest(NOW, Bytes::new(bytes), |c| {
-                    on(&mut session, tp::slot::ingest, lease, c)
-                })
-            }),
+            Step::Offer(role) => cross(
+                &mut log,
+                &format!("{n}.offer"),
+                method(tp::slot::offer),
+                |lease| tp::pack::offer(NOW, *role, |c| inst.call(tp::slot::offer, c, lease)),
+            ),
+            Step::Begin(conn) => cross(
+                &mut log,
+                &format!("{n}.begin"),
+                method(tp::slot::begin),
+                |lease| {
+                    let (status, opened) = tp::pack::begin(NOW, conn, |c| {
+                        inst.open_session(tp::slot::begin, c, lease)
+                    });
+                    session = opened;
+                    status
+                },
+            ),
+            Step::Ingest(bytes) => cross(
+                &mut log,
+                &format!("{n}.ingest"),
+                method(tp::slot::ingest),
+                |lease| {
+                    tp::pack::ingest(NOW, Bytes::new(bytes), |c| {
+                        on(&mut session, tp::slot::ingest, lease, c)
+                    })
+                },
+            ),
             Step::Emit {
                 stream,
                 pieces,
                 arg,
                 credit,
                 parts,
-            } => cross(&mut log, &format!("{n}.emit"), |lease| {
-                let blobs: Vec<Bytes<'_>> = parts.iter().map(|p| Bytes::new(p)).collect();
-                tp::pack::emit(
-                    NOW,
-                    *stream,
-                    *pieces,
-                    *arg,
-                    *credit,
-                    Slice::new(&blobs),
-                    |c| on(&mut session, tp::slot::emit, lease, c),
-                )
-            }),
-            Step::Timer => cross(&mut log, &format!("{n}.timer"), |lease| {
-                tp::pack::timer(NOW, |c| on(&mut session, tp::slot::timer, lease, c))
-            }),
+            } => cross(
+                &mut log,
+                &format!("{n}.emit"),
+                method(tp::slot::emit),
+                |lease| {
+                    let blobs: Vec<Bytes<'_>> = parts.iter().map(|p| Bytes::new(p)).collect();
+                    tp::pack::emit(
+                        NOW,
+                        *stream,
+                        *pieces,
+                        *arg,
+                        *credit,
+                        Slice::new(&blobs),
+                        |c| on(&mut session, tp::slot::emit, lease, c),
+                    )
+                },
+            ),
+            Step::Timer => cross(
+                &mut log,
+                &format!("{n}.timer"),
+                method(tp::slot::timer),
+                |lease| tp::pack::timer(NOW, |c| on(&mut session, tp::slot::timer, lease, c)),
+            ),
             Step::Drop => {
-                session = None;
+                release(ENTRY_CANCEL, session.take());
                 let _ = writeln!(log, "{n}.drop");
                 Vec::new()
             }
         };
     }
+    release(ENTRY_CANCEL, session);
+    release(ENTRY_CLOSE, inst);
     log
 }
