@@ -5,7 +5,7 @@
 //! section 1.3's example), and every call's answer is read as the queue of items it owes core.
 
 use busbar_plugin_sdk::codec::base64_decode;
-use busbar_plugin_sdk::records::{tag, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::records::{tag, Reply, Writer};
 use busbar_plugin_sdk::transport::{
     CR_DRAIN, CR_NORMAL, CR_REVOKED, CR_TIMEOUT, E_REFUSE_HEAD_SENT, MSG_BINARY, MSG_FIN, MSG_TEXT,
     RESET_STALLED,
