@@ -10,10 +10,9 @@
 #   5–6. MUTANT          both images with actual first-message corruption, MUST be caught        (run.sh --mutant)
 # All six always run. Host target; kernel not present. Missing inputs are failures, never a linked fallback.
 # Writes $CONFORMANCE_OUT/verdict.json and report.json (bin/report.sh, counted from Autobahn's index.json files).
-# No core build; one cargo step builds this repo's native target example when the runner does not supply it; no
-# Python of ours, no Node. Autobahn runs natively from its pinned, staged bundle (the ws instrument at
-# /opt/busbar-conformance/ws, busbar-release conformance/instruments.tsv: wstest over a private PyPy); needs jq and curl,
-# and docker for the negative control's relay only.
+# No core build; the native target is the runner's ws-target (bin/native-target.sh); no Python of ours, no Node.
+# Autobahn runs natively from its pinned, staged bundle (the ws instrument at /opt/busbar-conformance/ws, busbar-release
+# conformance/instruments.tsv: wstest over a private PyPy); needs jq and curl, and docker for the negative control's relay only.
 set -uo pipefail
 : "${CONFORMANCE_OUT:?}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -28,20 +27,14 @@ for t in docker jq curl timeout sha256sum; do command -v "$t" >/dev/null 2>&1 ||
 
 # The release gate (busbar-release gate.rs suite_env) provides BUSBAR_PLUGIN_CDYLIB (the release cdylib it packed into
 # BUSBAR_CONFORMANCE_SELF_PACK) but neither the native target nor the cdylib digest run.sh requires. Derive both when unset:
-# the digest is the packed library's own sha256; the target is this repo's own example, built (like the a2a row's driver)
-# by cargo into the job's target dir. Values a runner already supplies are left alone.
+# the digest is the packed library's own sha256; the target is the engine runner's `ws-target` (bin/native-target.sh),
+# which needs no cargo build. Values a runner already supplies are left alone.
 if [ -z "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" ] && [ -f "${BUSBAR_PLUGIN_CDYLIB:-}" ]; then
   BUSBAR_PLUGIN_CDYLIB_SHA256="$(sha256sum <"$BUSBAR_PLUGIN_CDYLIB" | cut -d' ' -f1)"
   export BUSBAR_PLUGIN_CDYLIB_SHA256
 fi
-if [ -z "${BUSBAR_WS_NATIVE_TARGET:-}" ] && command -v cargo >/dev/null 2>&1; then
-  ws_target_dir="${CARGO_TARGET_DIR:-$repo/target}"
-  say "building the native target (cargo build --locked -p busbar-transport-ws --example native_ws_target)"
-  if (cd "$repo" && cargo build --locked -p busbar-transport-ws --example native_ws_target --target-dir "$ws_target_dir" >&2); then
-    export BUSBAR_WS_NATIVE_TARGET="$ws_target_dir/debug/examples/native_ws_target"
-  else
-    say "the native target did not build"
-  fi
+if [ -z "${BUSBAR_WS_NATIVE_TARGET:-}" ]; then
+  export BUSBAR_WS_NATIVE_TARGET="$repo/testing/ws-conformance/bin/native-target.sh"
 fi
 
 export WS_REPORTS_DIR="$CONFORMANCE_OUT/reports"
