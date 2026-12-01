@@ -24,6 +24,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "testing/conformance/capabilities",
     "transport-ws",
     "transport-ws-plugin",
 ]
