@@ -16,7 +16,7 @@ fn the_schemes_are_ws_and_a_secured_wss() {
     assert_eq!((ws_port, ws_flags), (80, 0));
     assert_eq!(
         (wss_port, wss_flags),
-        (443, busbar_plugin_abi::transport::SCH_TLS)
+        (443, busbar_plugin_sdk::transport::SCH_TLS)
     );
 }
 

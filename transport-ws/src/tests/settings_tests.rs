@@ -3,7 +3,7 @@
 
 //! The settings document: one key, unsigned integers only, nothing else.
 
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 
 use super::*;
 

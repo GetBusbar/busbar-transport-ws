@@ -5,7 +5,8 @@
 //! answer is exactly what `open` accepts (IF §7.2). It runs once per open or reconfigure, never per message,
 //! so it is a cold module.
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::json;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 
@@ -65,7 +66,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<usize, Fail> {
     let bag: Bag = if bytes.iter().all(u8::is_ascii_whitespace) {
         Bag { max: DEFAULT_MAX }
     } else {
-        sonic_rs::from_slice(bytes).map_err(|e| refuse(e.to_string()))?
+        json::parse(bytes).map_err(|e| refuse(e.to_string()))?
     };
     if bag.max == 0 {
         return Err(refuse(
