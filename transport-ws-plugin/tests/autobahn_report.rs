@@ -54,7 +54,7 @@ fn run_report(dir: &Path, control_rc: &str, negative_rc: &str) -> PathBuf {
         .arg("--out")
         .arg(&out)
         .args(["--control-rc", control_rc, "--negative-rc", negative_rc])
-        .args(["--suite-commit", "sha256:feedface"])
+        .args(["--instrument-id", "sha256:feedface"])
         .status()
         .expect("bash report.sh");
     assert!(status.success(), "report.sh exited {status}");
@@ -79,19 +79,23 @@ fn jq(file: &Path, expr: &str) -> String {
 }
 
 #[test]
-fn counts_come_from_the_two_subject_indexes_with_deflate_cases_skipped() {
+fn counts_come_from_the_admitted_subject_without_counting_a_stale_linked_index() {
     let dir = reports("clean", &ALL);
     let r = run_report(&dir, "0", "0");
     assert_eq!(jq(&r, ".schema"), "busbar.conformance.report/1");
     assert_eq!(jq(&r, ".suite.name"), "autobahn-testsuite");
     assert_eq!(jq(&r, ".suite.version"), "25.10.1");
-    assert_eq!(jq(&r, ".suite.commit"), "sha256:feedface");
-    // Per image: 7 OK; 7.1.6, 9.1.1 INFORMATIONAL and 12.1.1, 12.1.2, 13.1.1 UNIMPLEMENTED are skipped.
-    assert_eq!(jq(&r, ".passed"), "14");
+    assert_eq!(jq(&r, ".suite.commit"), "6ed6f43");
+    assert_eq!(jq(&r, ".suite.instrument_id"), "sha256:feedface");
+    assert_eq!(jq(&r, ".kind"), "conformance");
+    assert_eq!(jq(&r, ".origin"), "third-party");
+    // Only the admitted image counts, even with a stale linked index present: 7 OK; 7.1.6, 9.1.1 INFORMATIONAL and 12.1.1, 12.1.2, 13.1.1 UNIMPLEMENTED are skipped.
+    assert_eq!(jq(&r, ".passed"), "7");
     assert_eq!(jq(&r, ".failed"), "0");
-    assert_eq!(jq(&r, ".skipped"), "10");
+    assert_eq!(jq(&r, ".skipped"), "5");
     // total is the cases Autobahn graded pass or fail: the gate passes a row only when passed == total.
-    assert_eq!(jq(&r, ".total"), "14");
+    assert_eq!(jq(&r, ".total"), "7");
+    assert_eq!(jq(&r, ".non_strict | length"), "0");
     assert_eq!(jq(&r, ".controls.control"), "pass");
     assert_eq!(jq(&r, ".controls.negative_control"), "graded-red");
     assert_eq!(jq(&r, ".controls.baseline"), "null");
@@ -99,7 +103,7 @@ fn counts_come_from_the_two_subject_indexes_with_deflate_cases_skipped() {
 }
 
 #[test]
-fn non_strict_failed_and_unimplemented_outside_deflate_are_failed_never_passed() {
+fn non_strict_is_listed_by_case_and_failed_and_unimplemented_outside_deflate_are_failed() {
     let dir = reports(
         "bad",
         &[
@@ -110,12 +114,14 @@ fn non_strict_failed_and_unimplemented_outside_deflate_are_failed_never_passed()
         ],
     );
     let r = run_report(&dir, "0", "0");
-    // linked: 7 passed, 5 skipped. drop-in: 1.1.1 and 6.1.1 passed; 3.1 NON-STRICT, 5.1 FAILED and
-    // 5.2 UNIMPLEMENTED (not a 12.*/13.* case) failed; 12.1.1 skipped.
-    assert_eq!(jq(&r, ".passed"), "9");
-    assert_eq!(jq(&r, ".failed"), "3");
-    assert_eq!(jq(&r, ".skipped"), "6");
-    assert_eq!(jq(&r, ".total"), "12");
+    // The stale linked index is ignored. Drop-in: 1.1.1 and 6.1.1 passed; 5.1 FAILED and 5.2 UNIMPLEMENTED (not a
+    // 12.*/13.* case) failed; 12.1.1 skipped. 3.1 is Autobahn's own NON-STRICT grade (PM ruling, 1 Dec): listed by
+    // case in `non_strict`, part of `total`, never passed and never failed.
+    assert_eq!(jq(&r, ".passed"), "2");
+    assert_eq!(jq(&r, ".failed"), "2");
+    assert_eq!(jq(&r, ".non_strict | join(\",\")"), "3.1");
+    assert_eq!(jq(&r, ".skipped"), "1");
+    assert_eq!(jq(&r, ".total"), "5");
     let _ = fs::remove_dir_all(&dir);
 }
 
