@@ -9,8 +9,8 @@
 # Autobahn runs NATIVELY from the bundle busbar-release's ws stager writes (wstest over its private PyPy; no Docker image);
 # --instrument prints the instrument id every leg uses, or exits 3 when the bundle is unavailable. The negative control's
 # corrupting relay (not the instrument) is busybox from the job's docker, by digest.
-# Required CI inputs: BUSBAR_WS_NATIVE_TARGET (native_ws_target example), BUSBAR_CONFORMANCE_SELF_PACK,
-# BUSBAR_PLUGIN_CDYLIB_SHA256 (the gate-recorded digest of the packed library: BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256, or derived from the same gate-packed file; not an independent build), and BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY.
+# Required CI inputs: BUSBAR_WS_NATIVE_TARGET (native_ws_target example), BUSBAR_CONFORMANCE_SELF_PACK, BUSBAR_PLUGIN_CDYLIB (the library ws-target admits),
+# BUSBAR_PLUGIN_CDYLIB_SHA256 (the sha256 of BUSBAR_PLUGIN_CDYLIB; not an independent build), and BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY.
 # The binary admits signed bytes with production trust, then drives the same bounded native TransportPort
 # as the engine target. Missing inputs, crashes, missing mutations and failed joined shutdown are failures.
 # SCOPE: busbar's ws transport does not negotiate RFC 7692 permessage-deflate, so Autobahn scores every case in
@@ -169,7 +169,7 @@ graded_red() {
 boot_core() {
   local why="" v n
   mkdir -p "$REPORTS_DIR/$tag"
-  for v in BUSBAR_WS_NATIVE_TARGET BUSBAR_CONFORMANCE_SELF_PACK; do
+  for v in BUSBAR_WS_NATIVE_TARGET BUSBAR_CONFORMANCE_SELF_PACK BUSBAR_PLUGIN_CDYLIB; do
     [ -n "$why" ] || [ -f "${!v:-}" ] || why="$v names no file"
   done
   [ -n "$why" ] || [ -x "${BUSBAR_WS_NATIVE_TARGET:-}" ] || why="BUSBAR_WS_NATIVE_TARGET is not executable"

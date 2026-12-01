@@ -31,12 +31,9 @@ docker_ok=1; command -v docker >/dev/null 2>&1 || { say "docker is not on PATH: 
 # BUSBAR_CONFORMANCE_SELF_PACK) but neither the native target nor the cdylib digest run.sh requires. Derive both when unset:
 # the digest is the packed library's own sha256; the target is the engine runner's `ws-target` (bin/native-target.sh),
 # which needs no cargo build. Values a runner already supplies are left alone.
-# The expected library digest: the gate's own subject record (BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256) when it provides one;
-# otherwise derived from BUSBAR_PLUGIN_CDYLIB, in which case both values come from the same gate-packed file.
-if [ -z "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" ] && [ -n "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:-}" ]; then
-  BUSBAR_PLUGIN_CDYLIB_SHA256="$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256"
-  export BUSBAR_PLUGIN_CDYLIB_SHA256
-elif [ -z "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" ] && [ -f "${BUSBAR_PLUGIN_CDYLIB:-}" ]; then
+# The expected library digest is the sha256 of BUSBAR_PLUGIN_CDYLIB, the same file ws-target admits (the gate's
+# BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256 is the PACK's digest, not the library's, so it cannot stand in here).
+if [ -z "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" ] && [ -f "${BUSBAR_PLUGIN_CDYLIB:-}" ]; then
   BUSBAR_PLUGIN_CDYLIB_SHA256="$(sha256sum <"$BUSBAR_PLUGIN_CDYLIB" | cut -d' ' -f1)"
   export BUSBAR_PLUGIN_CDYLIB_SHA256
 fi
