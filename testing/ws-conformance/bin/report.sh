@@ -17,15 +17,17 @@
 #   UNIMPLEMENTED on 12.* / 13.*            skipped   permessage-deflate (RFC 7692): this transport negotiates no
 #                                                     extension (transport-ws handshake.rs, README), so Autobahn
 #                                                     correctly scores those cases UNIMPLEMENTED. Never passed.
-#   NON-STRICT                              failed    Autobahn lists it as its own outcome, apart from the "Pass"
-#                                                     it gives OK: it does not grade it a pass, neither do we
+#   NON-STRICT                              non_strict Autobahn's own grade, acceptable but not strict (PM ruling, 1 Dec):
+#                                                     listed by case id in `non_strict`, part of `total`, never
+#                                                     passed and never failed; the gate lists it and does not fail on it
 #   FAILED                                  failed
 #   UNIMPLEMENTED on any other case         failed
 #   anything else (or no behavior)          failed
 # No case is dropped: the set of cases is whatever Autobahn's `cases` / `exclude-cases` (config/fuzzingclient.json.tmpl,
 # the only skip mechanism; exclude-cases is empty) put in the index.
-# `total` is passed + failed: the cases Autobahn graded. The gate passes a row only when passed == total, so skipped
-# cases are reported in `skipped` and never in `total`; they are never counted as passed.
+# `total` is passed + failed + the NON-STRICT cases: the cases Autobahn graded. The gate passes a row only when passed +
+# NON-STRICT == total with no failure, so skipped cases are reported in `skipped` and never in `total`; they are never
+# counted as passed.
 # The subject counts are the one signed-drop-in index (the engine target has no other image). A leg with no index counts nothing.
 #
 # suite.commit is the upstream revision (vcs-ref 6ed6f43 of the pinned 25.10.1 reference image); suite.instrument_id is
@@ -59,6 +61,7 @@ BUCKETS='
 def deflate: (startswith("12.") or startswith("13."));
 def bucket($case; $b):
   if $b == "OK" then "passed"
+  elif $b == "NON-STRICT" then "non_strict"
   elif $b == "INFORMATIONAL" then "skipped"
   elif $b == "UNIMPLEMENTED" and ($case | deflate) then "skipped"
   else "failed" end;
@@ -70,17 +73,19 @@ def cases:
   else [] end;
 '
 
-# counts <index.json>...: {passed, failed, skipped} over every given index that exists.
+# counts <index.json>...: {passed, failed, skipped, non_strict: [case ids]} over every given index that exists.
 counts() {
   local f files=()
+  local none='{"passed":0,"failed":0,"skipped":0,"non_strict":[]}'
   for f in "$@"; do [ -s "$f" ] && files+=("$f"); done
-  [ ${#files[@]} -gt 0 ] || { echo '{"passed":0,"failed":0,"skipped":0}'; return; }
+  [ ${#files[@]} -gt 0 ] || { echo "$none"; return; }
   jq -s -c "$BUCKETS"'
     [ .[] | cases[] ] as $all
     | { passed: ([$all[] | select(.bucket == "passed")] | length),
         failed: ([$all[] | select(.bucket == "failed")] | length),
-        skipped: ([$all[] | select(.bucket == "skipped")] | length) }' "${files[@]}" 2>/dev/null \
-    || echo '{"passed":0,"failed":0,"skipped":0}'
+        skipped: ([$all[] | select(.bucket == "skipped")] | length),
+        non_strict: [$all[] | select(.bucket == "non_strict") | .case] }' "${files[@]}" 2>/dev/null \
+    || echo "$none"
 }
 
 # control_state <rc> <index>: pass | fail | not-run
@@ -115,5 +120,6 @@ else mstate=not-run; fi
 jq -n --argjson c "$c" --arg iid "$iid" --arg control "$cstate" --arg negative "$nstate" --arg mutant "$mstate" \
   '{schema: "busbar.conformance.report/1", kind: "conformance", origin: "third-party",
     suite: {name: "autobahn-testsuite", version: "25.10.1", commit: "6ed6f43", instrument_id: $iid},
-    passed: $c.passed, total: ($c.passed + $c.failed), failed: $c.failed, skipped: $c.skipped,
+    passed: $c.passed, total: ($c.passed + $c.failed + ($c.non_strict | length)), failed: $c.failed, skipped: $c.skipped,
+    non_strict: $c.non_strict,
     controls: {control: $control, negative_control: $negative, mutant: $mutant, baseline: null}}' >"$out"
