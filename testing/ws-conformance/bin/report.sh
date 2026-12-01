@@ -5,11 +5,10 @@
 # Writes the `ws` row's $CONFORMANCE_OUT/report.json (busbar.conformance.report/1) from Autobahn|Testsuite's OWN
 # `index.json` files (the fuzzingclient's per-agent, per-case summary), never from a harness tally. Shell and jq only.
 #
-# usage: report.sh --reports <dir> --out <report.json> --control-rc <n> --negative-rc <n> [--suite-commit <id>]
+# usage: report.sh --reports <dir> --out <report.json> --control-rc <n> --negative-rc <n> [--mutant-rc <n>] [--instrument-id <id>]
 #   <dir>/control/index.json                  the control leg (Autobahn's testee server, a known-good peer)
 #   <dir>/negative-control/index.json         the same server behind a corrupting relay
-#   <dir>/subject-linked/index.json           the subject, linked image
-#   <dir>/subject-signed-drop-in/index.json   the subject, signed drop-in image
+#   <dir>/subject-signed-drop-in/index.json   the subject (the one admitted signed drop-in image)
 #   --control-rc / --negative-rc              the exit codes of run.sh --control / --negative-control
 #
 # THE MAPPING, one Autobahn `behavior` per case to exactly one bucket:
@@ -27,9 +26,12 @@
 # the only skip mechanism; exclude-cases is empty) put in the index.
 # `total` is passed + failed: the cases Autobahn graded. The gate passes a row only when passed == total, so skipped
 # cases are reported in `skipped` and never in `total`; they are never counted as passed.
-# The subject counts are the sum over both images' indexes. A leg with no index counts nothing.
+# The subject counts are the one signed-drop-in index (the engine target has no other image). A leg with no index counts nothing.
 #
-# CONTROLS (the gate disarms the row unless control == pass and negative_control == graded-red):
+# suite.commit is the upstream revision (vcs-ref 6ed6f43 of the pinned 25.10.1 reference image); suite.instrument_id is
+# our staged instrument id (the sha256 of its runtime.json), its own field.
+
+# CONTROLS (health only; they never change the subject verdict):
 #   control           pass when the leg exited 0 and its index is non-empty with no failed case; fail otherwise;
 #                     not-run with no index.
 #   negative_control  graded-red when the leg exited 0 and its index has a FAILED echo/UTF-8/message-size case
@@ -37,19 +39,20 @@
 #   baseline          null: the control is held to "no failed case", there is no baseline file.
 set -uo pipefail
 
-reports="" out="" crc="" nrc="" commit=""
+reports="" out="" crc="" nrc="" mrc="" iid=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --reports) reports="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --control-rc) crc="$2"; shift 2 ;;
     --negative-rc) nrc="$2"; shift 2 ;;
-    --suite-commit) commit="$2"; shift 2 ;;
+    --mutant-rc) mrc="$2"; shift 2 ;;
+    --instrument-id) iid="$2"; shift 2 ;;
     *) echo "report.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 { [ -n "$reports" ] && [ -n "$out" ] && [ -n "$crc" ] && [ -n "$nrc" ]; } \
-  || { echo "usage: report.sh --reports <dir> --out <report.json> --control-rc <n> --negative-rc <n> [--suite-commit <id>]" >&2; exit 2; }
+  || { echo "usage: report.sh --reports <dir> --out <report.json> --control-rc <n> --negative-rc <n> [--mutant-rc <n>] [--instrument-id <id>]" >&2; exit 2; }
 
 # bucket: the cases of an index as {case, behavior, bucket}; an unreadable index has none.
 BUCKETS='
@@ -100,12 +103,17 @@ negative_state() {
   fi
 }
 
-c="$(counts "$reports/subject-linked/index.json" "$reports/subject-signed-drop-in/index.json")"
+c="$(counts "$reports/subject-signed-drop-in/index.json")"
 cstate="$(control_state "$crc" "$reports/control/index.json")"
 nstate="$(negative_state "$nrc" "$reports/negative-control/index.json")"
+# mutant (the subject's corrupting-echo leg, a negative control: health only, ruling #39.2): graded-red when run.sh --mutant exited 0
+# (it proved the corruption was caught), not-red otherwise, not-run with no index or no exit code.
+if [ -s "$reports/mutant-signed-drop-in/index.json" ] && [ -n "$mrc" ]; then
+  if [ "$mrc" = 0 ]; then mstate=graded-red; else mstate=not-red; fi
+else mstate=not-run; fi
 
-jq -n --argjson c "$c" --arg commit "$commit" --arg control "$cstate" --arg negative "$nstate" \
-  '{schema: "busbar.conformance.report/1",
-    suite: {name: "autobahn-testsuite", version: "25.10.1", commit: $commit},
+jq -n --argjson c "$c" --arg iid "$iid" --arg control "$cstate" --arg negative "$nstate" --arg mutant "$mstate" \
+  '{schema: "busbar.conformance.report/1", kind: "conformance", origin: "third-party",
+    suite: {name: "autobahn-testsuite", version: "25.10.1", commit: "6ed6f43", instrument_id: $iid},
     passed: $c.passed, total: ($c.passed + $c.failed), failed: $c.failed, skipped: $c.skipped,
-    controls: {control: $control, negative_control: $negative, baseline: null}}' >"$out"
+    controls: {control: $control, negative_control: $negative, mutant: $mutant, baseline: null}}' >"$out"
