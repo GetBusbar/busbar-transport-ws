@@ -11,8 +11,9 @@
 # All six always run. Host target; kernel not present. Missing inputs are failures, never a linked fallback.
 # Writes $CONFORMANCE_OUT/verdict.json and report.json (bin/report.sh, counted from Autobahn's index.json files).
 # No core build; one cargo step builds this repo's native target example when the runner does not supply it; no
-# Python, no Node. Autobahn runs from its pinned, cached image (the ws instrument at
-# /opt/busbar-conformance/ws, busbar-release ci/instruments.tsv); needs docker, jq and curl on the runner.
+# Python of ours, no Node. Autobahn runs natively from its pinned, staged bundle (the ws instrument at
+# /opt/busbar-conformance/ws, busbar-release conformance/instruments.tsv: wstest over a private PyPy); needs jq and curl,
+# and docker for the negative control's relay only.
 set -uo pipefail
 : "${CONFORMANCE_OUT:?}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -20,7 +21,9 @@ RUN="$repo/testing/ws-conformance/scripts/run.sh"
 say() { printf 'ws: %s\n' "$*" >&2; }
 
 tools_rc=0
-[ -f /opt/busbar-conformance/ws/image-id ] && [ -f /opt/busbar-conformance/ws/autobahn-testsuite.tar.gz ] || tools_rc=1
+# The native instrument (run.sh --instrument: the staged bundle's wstest and instrument-id); docker only for the
+# negative control's busybox relay.
+instrument_id="$(bash "$RUN" --instrument 2>/dev/null)" || { say "the pinned native Autobahn instrument is unavailable"; tools_rc=1; }
 for t in docker jq curl timeout sha256sum; do command -v "$t" >/dev/null 2>&1 || { say "$t is not on PATH"; tools_rc=1; }; done
 
 # The release gate (busbar-release gate.rs suite_env) provides BUSBAR_PLUGIN_CDYLIB (the release cdylib it packed into
@@ -63,7 +66,7 @@ reason_of() {
 }
 # report.json (busbar.conformance.report/1): counts and controls from Autobahn's own index.json files, always written.
 bash "$repo/testing/ws-conformance/bin/report.sh" --reports "$WS_REPORTS_DIR" --out "$CONFORMANCE_OUT/report.json" \
-  --control-rc "$c_rc" --negative-rc "$n_rc" --suite-commit "$(cat /opt/busbar-conformance/ws/image-id 2>/dev/null || true)" \
+  --control-rc "$c_rc" --negative-rc "$n_rc" --suite-commit "${instrument_id:-}" \
   || say "report.json was not written"
 cs="$(status_of control)"; ss="$(status_of subject)"
 why=""

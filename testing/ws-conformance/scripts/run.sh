@@ -6,6 +6,9 @@
 # The independent Autobahn reference and corrupting relay remain separate controls.
 # --subject runs linked + signed-drop-in images; --mutant runs both images with real echo corruption.
 # Every leg uses the complete pinned Autobahn case set. Nothing in this script builds code.
+# Autobahn runs NATIVELY from the bundle busbar-release's ws stager writes (wstest over its private PyPy; no Docker image);
+# --instrument prints the instrument id every leg uses, or exits 3 when the bundle is unavailable. The negative control's
+# corrupting relay (not the instrument) is busybox from the job's docker, by digest.
 # Required CI inputs: BUSBAR_WS_NATIVE_TARGET (native_ws_target example), BUSBAR_CONFORMANCE_SELF_PACK,
 # BUSBAR_PLUGIN_CDYLIB_SHA256 (recorded by the unseeded build), and BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY.
 # The binary admits signed bytes with production trust, then drives the same bounded native TransportPort
@@ -18,7 +21,9 @@ REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
 JUDGE="$ROOT/bin/judge.sh"
 FIXTURES="$ROOT/fixtures"
 REPORTS_DIR="${WS_REPORTS_DIR:-${CONFORMANCE_OUT:-${TMPDIR:-/tmp}/ws-conformance}/reports}"
-BUNDLE=/opt/busbar-conformance/ws
+# The native Autobahn instrument busbar-release's ws stager writes: a relocatable wstest over its private PyPy, and
+# instrument-id (the sha256 of its runtime.json). BUSBAR_WS_BUNDLE points at a fixture bundle in tests only.
+BUNDLE="${BUSBAR_WS_BUNDLE:-/opt/busbar-conformance/ws}"
 # The relay of the negative control: busybox, by the digest busbar-release's CI already pins.
 BUSYBOX=mirror.gcr.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
 ECHO_PATH=/ws-echo
@@ -32,6 +37,7 @@ COMMIT="${CI_COMMIT_SHA:-${GITHUB_SHA:-$(git -C "$REPO_ROOT" rev-parse HEAD 2>/d
 mode="${1:---selftest}"
 tag="${mode#--}"
 containers=()
+pids=()
 core_pid=""
 work=""
 AUTOBAHN=""
@@ -67,6 +73,10 @@ cleanup() {
     docker logs "$c" >"$REPORTS_DIR/$tag/$c.log" 2>&1 || true
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
+  for c in "${pids[@]+"${pids[@]}"}"; do
+    kill "$c" 2>/dev/null || true
+    wait "$c" 2>/dev/null || true
+  done
   stop_core || true
   [ -z "$work" ] || rm -rf "$work"
   return "$status"
@@ -75,30 +85,28 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# autobahn_image: the pinned Autobahn image, loaded from the instrument bundle once. Sets AUTOBAHN to its id.
-# Returns 3 when the instrument is unavailable.
+# autobahn_image: the pinned native Autobahn instrument (the staged bundle's wstest and instrument-id). Sets
+# AUTOBAHN to sha256:<instrument-id>. Returns 3 when the instrument is unavailable: no bundle, no executable
+# wstest, or no 64-hex instrument-id. No Docker image is involved.
 autobahn_image() {
   [ -z "$AUTOBAHN" ] || return 0
-  if [ ! -f "$BUNDLE/image-id" ] || [ ! -f "$BUNDLE/autobahn-testsuite.tar.gz" ] || ! command -v docker >/dev/null 2>&1; then
-    echo "Pinned offline Autobahn instrument is unavailable ($BUNDLE/image-id, $BUNDLE/autobahn-testsuite.tar.gz, docker)" >&2
+  local id=""
+  [ ! -f "$BUNDLE/instrument-id" ] || id="$(tr -d '[:space:]' <"$BUNDLE/instrument-id")"
+  if [ ! -x "$BUNDLE/wstest" ] || [ ! -f "$BUNDLE/wstest" ] || ! [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Pinned offline Autobahn instrument is unavailable ($BUNDLE/wstest, $BUNDLE/instrument-id)" >&2
     return 3
   fi
-  local id
-  id="$(cat "$BUNDLE/image-id")"
-  docker image inspect "$id" >/dev/null 2>&1 || docker load -q -i "$BUNDLE/autobahn-testsuite.tar.gz" >/dev/null || true
-  if ! docker image inspect "$id" >/dev/null 2>&1; then
-    echo "Pinned offline Autobahn instrument is unavailable: the bundle did not load as image $id" >&2
-    return 3
-  fi
-  AUTOBAHN="$id"
+  AUTOBAHN="sha256:$id"
 }
 
-# autobahn <name> <args...>: a detached wstest from the pinned image on the host network, as this user.
+# autobahn <name> <args...>: a background native wstest on the loopback, as this user; its log lands in the leg's
+# reports, and cleanup stops it.
 autobahn() {
   local name="$1"
   shift
-  docker run -d --rm --network host -u "$(id -u):$(id -g)" -e HOME=/tmp --name "$name" --entrypoint wstest "$AUTOBAHN" "$@" >/dev/null
-  containers+=("$name")
+  mkdir -p "$REPORTS_DIR/$tag"
+  (cd "$REPORTS_DIR/$tag" && HOME="$REPORTS_DIR/$tag" exec "$BUNDLE/wstest" "$@") >"$REPORTS_DIR/$tag/$name.log" 2>&1 &
+  pids+=("$!")
 }
 
 # ws_answers <port> <path>: a WebSocket upgrade there is answered 101.
@@ -122,18 +130,17 @@ wait_ws() {
 
 # run_autobahn <agent> <url> <tag>: the fuzzingclient, full default case set, report at $REPORTS_DIR/<tag>.
 run_autobahn() {
-  local agent="$1" url="$2" out="$REPORTS_DIR/$3" cfg rc=0 name="ws-conf-$$-$3-fuzzer"
+  local agent="$1" url="$2" out="$REPORTS_DIR/$3" cfg rc=0
   # Called in an `||` list, where Bash disables errexit: refuse an unwritable destination up front, and never
   # grade a stale index.json as this run's.
   mkdir -p "$out" || return 1
+  out="$(cd "$out" && pwd)" || return 1
   rm -f "$out/index.json" || return 1
   autobahn_image || return 3
   cfg="$(mktemp -d)"
-  sed -e "s|__AGENT__|$agent|" -e "s|__URL__|$url|" "$ROOT/config/fuzzingclient.json.tmpl" >"$cfg/fuzzingclient.json"
-  chmod -R a+rX "$cfg"
-  containers+=("$name")
-  timeout 7250 docker run --rm --name "$name" --network host -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$cfg:/config:ro" -v "$out:/reports" \
-    --entrypoint wstest "$AUTOBAHN" -m fuzzingclient -s /config/fuzzingclient.json || rc=$?
+  # Only the agent, the URL and where the reports go are filled in; the case set is the template's (every case).
+  sed -e "s|__AGENT__|$agent|" -e "s|__URL__|$url|" -e "s|__OUTDIR__|$out|" "$ROOT/config/fuzzingclient.json.tmpl" >"$cfg/fuzzingclient.json"
+  (cd "$cfg" && HOME="$cfg" timeout 7250 "$BUNDLE/wstest" -m fuzzingclient -s "$cfg/fuzzingclient.json") || rc=$?
   rm -rf "$cfg"
   return "$rc"
 }
@@ -290,6 +297,7 @@ selftest() {
 
 case "$mode" in
   --selftest) selftest ;;
+  --instrument) autobahn_image || exit $?; printf '%s\n' "$AUTOBAHN" ;;
   --control)
     echo "$mode: pinned Autobahn|Testsuite vs Autobahn's own testee server (known-good third-party peer)." >&2
     autobahn_image || exit $?
@@ -323,7 +331,7 @@ case "$mode" in
   --subject) native_matrix subject ;;
   --mutant) native_matrix mutant ;;
   *)
-    echo "usage: run.sh [--selftest|--control|--negative-control|--subject|--mutant]" >&2
+    echo "usage: run.sh [--selftest|--instrument|--control|--negative-control|--subject|--mutant]" >&2
     exit 2
     ;;
 esac
