@@ -14,4 +14,4 @@ leg's peer with Autobahn's own case set (`cases ["*"]`, no exclusion), and the t
 negative-control legs. `run.sh --instrument` prints the instrument id the legs use, or exits 3 when the bundle is
 missing or incomplete. The negative control's relay is busybox at the digest busbar-release's CI pins, from the
 job's docker (the relay only, never the instrument). Reports are judged by `testing/ws-conformance/bin/judge.sh`
-(jq; NON-STRICT counts as a failure). A missing instrument fails the suite; it never skips.
+(jq; Autobahn's own NON-STRICT grade is listed by case, never a pass and never a failure). A missing instrument fails the suite; it never skips.

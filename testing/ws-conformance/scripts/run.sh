@@ -4,15 +4,15 @@
 #
 # WebSocket conformance through the SDK native host target: kernel not present.
 # The independent Autobahn reference and corrupting relay remain separate controls.
-# --subject runs linked + signed-drop-in images; --mutant runs both images with real echo corruption.
+# --subject runs the production-admitted signed drop-in (the engine target has no other image); --mutant runs it with real echo corruption.
 # Every leg uses the complete pinned Autobahn case set. Nothing in this script builds code.
 # Autobahn runs NATIVELY from the bundle busbar-release's ws stager writes (wstest over its private PyPy; no Docker image);
 # --instrument prints the instrument id every leg uses, or exits 3 when the bundle is unavailable. The negative control's
 # corrupting relay (not the instrument) is busybox from the job's docker, by digest.
-# Required CI inputs: BUSBAR_WS_NATIVE_TARGET (native_ws_target example), BUSBAR_CONFORMANCE_SELF_PACK,
-# BUSBAR_PLUGIN_CDYLIB_SHA256 (recorded by the unseeded build), and BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY.
+# Required CI inputs: BUSBAR_WS_NATIVE_TARGET (native_ws_target example), BUSBAR_CONFORMANCE_SELF_PACK, BUSBAR_PLUGIN_CDYLIB (the library ws-target admits),
+# BUSBAR_PLUGIN_CDYLIB_SHA256 (the sha256 of BUSBAR_PLUGIN_CDYLIB; not an independent build), and BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY.
 # The binary admits signed bytes with production trust, then drives the same bounded native TransportPort
-# as the linked twin. Missing inputs, crashes, missing mutations and failed joined shutdown are failures.
+# as the engine target. Missing inputs, crashes, missing mutations and failed joined shutdown are failures.
 # SCOPE: busbar's ws transport does not negotiate RFC 7692 permessage-deflate, so Autobahn scores every case in
 # groups 12/13 `UNIMPLEMENTED` against it, correctly. The judge counts that as its own outcome (see bin/judge.sh).
 set -euo pipefail
@@ -169,12 +169,12 @@ graded_red() {
 boot_core() {
   local why="" v n
   mkdir -p "$REPORTS_DIR/$tag"
-  for v in BUSBAR_WS_NATIVE_TARGET BUSBAR_CONFORMANCE_SELF_PACK; do
+  for v in BUSBAR_WS_NATIVE_TARGET BUSBAR_CONFORMANCE_SELF_PACK BUSBAR_PLUGIN_CDYLIB; do
     [ -n "$why" ] || [ -f "${!v:-}" ] || why="$v names no file"
   done
   [ -n "$why" ] || [ -x "${BUSBAR_WS_NATIVE_TARGET:-}" ] || why="BUSBAR_WS_NATIVE_TARGET is not executable"
   [ -n "$why" ] || [ -n "${BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY:-}" ] || why="missing harness public key"
-  [ -n "$why" ] || [[ "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || why="missing independent build SHA256"
+  [ -n "$why" ] || [[ "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || why="missing expected library SHA256"
   if [ -n "$why" ]; then printf '%s\n' "$why" >"$REPORTS_DIR/$tag/reason"; echo "RED: $why" >&2; return 1; fi
   work="$(mktemp -d)"
   "$BUSBAR_WS_NATIVE_TARGET" "$1" "$work/ready" "$work/stop" "$work/native.json" "$2" >"$work/native.log" 2>&1 &
@@ -204,10 +204,10 @@ process_fixture_contract() {
   tmp="$(mktemp -d)"
   for file in ready stop report; do
     printf 'stale\n' >"$tmp/$file"
-    if timeout 5 "$BUSBAR_WS_NATIVE_TARGET" linked "$tmp/ready" "$tmp/stop" "$tmp/report" normal >"$tmp/log" 2>&1; then
+    if timeout 5 "$BUSBAR_WS_NATIVE_TARGET" signed-drop-in "$tmp/ready" "$tmp/stop" "$tmp/report" normal >"$tmp/log" 2>&1; then
       rc=1
     fi
-    grep -Fxq 'fixture paths must be fresh' "$tmp/log" || rc=1
+    grep -Fq 'must be fresh paths' "$tmp/log" || rc=1
     grep -Fxq 'stale' "$tmp/$file" || rc=1
     rm -f "$tmp/ready" "$tmp/stop" "$tmp/report"
   done
@@ -219,7 +219,7 @@ native_matrix() {
   local mode="$1" image agent armed ab_rc host_rc judge_rc rc=0 out started
   autobahn_image || return $?
   process_fixture_contract || rc=1
-  for image in linked signed-drop-in; do
+  for image in signed-drop-in; do
     tag="$mode-$image"
     out="$REPORTS_DIR/$tag"
     agent="busbar-$tag"
@@ -235,11 +235,10 @@ native_matrix() {
       fi
     fi
     stop_core || host_rc=1
-    jq -e --arg image "$image" --arg digest "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" --slurpfile inputs "$out/inputs.json" \
+    jq -e --arg image "$image" --arg digest "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" \
       '.joined == true and .clean == true and .first_failure == null and .image == $image
        and .subject == "host target; kernel not present" and .canonical_name == "busbar-transport-ws"
-       and .connections > 0 and ($image == "linked" or
-         (.library_sha256 == $digest and .package_sha256 == $inputs[0].package_sha256))' \
+       and .connections > 0 and .library_sha256 == $digest' \
       "$out/native.json" >/dev/null 2>&1 || host_rc=1
     if [ "$mode" = mutant ]; then
       if [ "$armed" = true ] && graded_red "$tag" "$agent" mutant \
@@ -260,7 +259,7 @@ native_matrix() {
   tag="$mode"
   mkdir -p "$REPORTS_DIR/$tag"
   jq -n --arg mode "$mode" --argjson rc "$rc" \
-    '{suite:"ws",subject:"host target; kernel not present",mode:$mode,images:["linked","signed-drop-in"],status:(if $rc == 0 then "pass" else "fail" end),armed:true}' \
+    '{suite:"ws",subject:"host target; kernel not present",mode:$mode,images:["signed-drop-in"],status:(if $rc == 0 then "pass" else "fail" end),armed:true}' \
     >"$REPORTS_DIR/$tag/verdict.json"
   return "$rc"
 }

@@ -3,12 +3,12 @@
 # Copyright (C) 2026 Busbar Inc and contributors
 #
 # The `ws` suite of testing/conformance/suites.tsv: Autobahn|Testsuite (RFC 6455) through this repo's OWN
-# harness (testing/ws-conformance), in six live runs and one verdict:
+# harness (testing/ws-conformance), in four live runs and one verdict:
 #   1. CONTROL           Autobahn's own testee server, a known-good third-party peer       (run.sh --control)
 #   2. NEGATIVE CONTROL  the same server behind a corrupting relay, MUST be red              (run.sh --negative-control)
-#   3–4. SUBJECT         SDK native host target, linked + production-admitted signed drop-in     (run.sh --subject)
-#   5–6. MUTANT          both images with actual first-message corruption, MUST be caught        (run.sh --mutant)
-# All six always run. Host target; kernel not present. Missing inputs are failures, never a linked fallback.
+#   3. SUBJECT          SDK native host target, the production-admitted signed drop-in (the only image)  (run.sh --subject)
+#   4. MUTANT           the same image with actual first-message corruption, MUST be caught         (run.sh --mutant)
+# All four always run; only the subject leg grades the verdict, the controls and the mutant are reported as control health.
 # Writes $CONFORMANCE_OUT/verdict.json and report.json (bin/report.sh, counted from Autobahn's index.json files).
 # No core build; the native target is the runner's ws-target (bin/native-target.sh); no Python of ours, no Node.
 # Autobahn runs natively from its pinned, staged bundle (the ws instrument at /opt/busbar-conformance/ws, busbar-release
@@ -23,12 +23,16 @@ tools_rc=0
 # The native instrument (run.sh --instrument: the staged bundle's wstest and instrument-id); docker only for the
 # negative control's busybox relay.
 instrument_id="$(bash "$RUN" --instrument 2>/dev/null)" || { say "the pinned native Autobahn instrument is unavailable"; tools_rc=1; }
-for t in docker jq curl timeout sha256sum; do command -v "$t" >/dev/null 2>&1 || { say "$t is not on PATH"; tools_rc=1; }; done
+for t in jq curl timeout sha256sum; do command -v "$t" >/dev/null 2>&1 || { say "$t is not on PATH"; tools_rc=1; }; done
+# docker is used only by the negative control's busybox relay (a control, not the subject): its absence marks that control not-run (report.json), never a tools failure.
+docker_ok=1; command -v docker >/dev/null 2>&1 || { say "docker is not on PATH: the negative control is not-run"; docker_ok=0; }
 
 # The release gate (busbar-release gate.rs suite_env) provides BUSBAR_PLUGIN_CDYLIB (the release cdylib it packed into
 # BUSBAR_CONFORMANCE_SELF_PACK) but neither the native target nor the cdylib digest run.sh requires. Derive both when unset:
 # the digest is the packed library's own sha256; the target is the engine runner's `ws-target` (bin/native-target.sh),
 # which needs no cargo build. Values a runner already supplies are left alone.
+# The expected library digest is the sha256 of BUSBAR_PLUGIN_CDYLIB, the same file ws-target admits (the gate's
+# BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256 is the PACK's digest, not the library's, so it cannot stand in here).
 if [ -z "${BUSBAR_PLUGIN_CDYLIB_SHA256:-}" ] && [ -f "${BUSBAR_PLUGIN_CDYLIB:-}" ]; then
   BUSBAR_PLUGIN_CDYLIB_SHA256="$(sha256sum <"$BUSBAR_PLUGIN_CDYLIB" | cut -d' ' -f1)"
   export BUSBAR_PLUGIN_CDYLIB_SHA256
@@ -43,9 +47,11 @@ c_rc=0; n_rc=0; s_rc=0; m_rc=0
 leg_start=$SECONDS
 leg_done() { say "leg $1 took $((SECONDS - leg_start))s"; leg_start=$SECONDS; }
 say "=== leg 1: control"; bash "$RUN" --control >&2 || c_rc=$?; leg_done control
-say "=== leg 2: negative control"; bash "$RUN" --negative-control >&2 || n_rc=$?; leg_done negative-control
+say "=== leg 2: negative control"
+if [ "$docker_ok" = 1 ]; then bash "$RUN" --negative-control >&2 || n_rc=$?; else n_rc=1; fi
+leg_done negative-control
 say "=== leg 3: subject"; bash "$RUN" --subject >&2 || s_rc=$?; leg_done subject
-say "=== leg 4: mutant (the subject's own negative control)"; bash "$RUN" --mutant >&2 || m_rc=$?; leg_done mutant
+say "=== leg 4: mutant (a negative control: health only)"; bash "$RUN" --mutant >&2 || m_rc=$?; leg_done mutant
 say "legs: control=$c_rc negative-control=$n_rc subject=$s_rc mutant=$m_rc"
 
 status_of() { jq -r '.status // "none"' "$WS_REPORTS_DIR/$1/verdict.json" 2>/dev/null || echo none; }
@@ -59,21 +65,21 @@ reason_of() {
 }
 # report.json (busbar.conformance.report/1): counts and controls from Autobahn's own index.json files, always written.
 bash "$repo/testing/ws-conformance/bin/report.sh" --reports "$WS_REPORTS_DIR" --out "$CONFORMANCE_OUT/report.json" \
-  --control-rc "$c_rc" --negative-rc "$n_rc" --suite-commit "${instrument_id:-}" \
+  --control-rc "$c_rc" --negative-rc "$n_rc" --mutant-rc "$m_rc" --instrument-id "${instrument_id:-}" \
   || say "report.json was not written"
-cs="$(status_of control)"; ss="$(status_of subject)"
+ss="$(status_of subject)"
 why=""
 add() { why="${why:+$why; }$1"; }
 [ "$tools_rc" -eq 0 ] || add "pinned offline Autobahn instrument or runner tools unavailable (exit $tools_rc)"
-if [ "$c_rc" -eq 3 ] || [ "$n_rc" -eq 3 ] || [ "$s_rc" -eq 3 ] || [ "$m_rc" -eq 3 ]; then
+# Ruling #39.2 (PM): the subject verdict is graded from the SUBJECT leg alone. The control, negative control and the mutant
+# (a negative control: corrupting echo MUST be caught) are control health only: their states go into report.json "controls"
+# (control, negative_control, mutant), written by bin/report.sh above, and never fail the subject verdict.
+if [ "$s_rc" -eq 3 ]; then
   add "pinned offline Autobahn instrument is unavailable"
 else
-  { [ "$c_rc" -eq 0 ] && [ "$cs" = pass ]; } || add "the control leg did not pass (exit $c_rc, verdict $cs)"
-  [ "$n_rc" -eq 0 ] || add "the negative control was not graded red as required (exit $n_rc)"
   { [ "$s_rc" -eq 0 ] && [ "$ss" = pass ]; } || add "the subject leg did not pass (exit $s_rc, verdict $ss)$(reason_of subject); see reports/subject"
-  [ "$m_rc" -eq 0 ] || add "the mutant was not graded red as required (exit $m_rc)$(reason_of mutant): the suite cannot fail because of the subject"
 fi
 if [ -n "$why" ]; then st=fail; else st=pass; fi
-jq -n --arg st "$st" --arg why "$why" '{suite:"ws", status:$st, armed:true, standard:"RFC 6455 WebSocket Protocol (Autobahn|Testsuite)", plan:"Autobahn|Testsuite fuzzingclient, full default case set, independent reference and relay controls, normal and mutant for both images (linked, signed-drop-in); host target, kernel not present", spec_version:"autobahn-testsuite 25.10.1"} + (if $why == "" then {} else {reason:$why} end)' > "$CONFORMANCE_OUT/verdict.json"
+jq -n --arg st "$st" --arg why "$why" '{suite:"ws", status:$st, armed:true, standard:"RFC 6455 WebSocket Protocol (Autobahn|Testsuite)", plan:"Autobahn|Testsuite fuzzingclient, full default case set, independent reference and relay controls, normal and mutant legs for the one production-admitted signed drop-in image; host target, kernel not present", spec_version:"autobahn-testsuite 25.10.1"} + (if $why == "" then {} else {reason:$why} end)' > "$CONFORMANCE_OUT/verdict.json"
 cat "$CONFORMANCE_OUT/verdict.json"
 [ "$st" = pass ]

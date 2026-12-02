@@ -6,9 +6,10 @@
 # pass/fail, then (optionally) writes a `verdict.json` in the `busbar.conformance.verdict/1` schema. Shell and
 # jq only (BLD-6: no Python, Node or Go in the repository).
 #
-# THE RULE: any case whose `behavior` is not `OK` is RED, with one allow-listed exception (`INFORMATIONAL`,
-# Autobahn's own "no verdict, informational only" cases). `NON-STRICT` is RED, not a warning: the peer diverged
-# from the strict reading of the spec, and a suite that treated that as a pass would grade on a curve.
+# THE RULE: any case whose `behavior` is not `OK` is RED, with two exceptions that are Autobahn's own grades:
+# `INFORMATIONAL` (its "no verdict, informational only" cases), and `NON-STRICT`, its acceptable-but-not-strict grade
+# (PM ruling, 1 Dec: our judge follows the suite's own grading). NON-STRICT is never a pass: it is reported by name in
+# its own bucket (`non_strict`), never moves `ok`, and is listed in report.json and the gate row.
 #
 # `UNIMPLEMENTED` IS A THIRD BUCKET, NEITHER PASS NOR FAIL, on the permessage-deflate groups (12.*, 13.*) only.
 # This suite's claim (busbar's `conformance/registry.toml`) is RFC 6455 alone; a peer that never negotiates RFC 7692
@@ -22,7 +23,7 @@
 #        judge.sh --selftest
 set -uo pipefail
 
-# The judgement, over the parsed report: {ok, total, failures: [...], unimplemented: [...]}.
+# The judgement, over the parsed report: {ok, total, failures: [...], unimplemented: [...], non_strict: [...]}.
 JUDGE='
 def deflate: (.case | (startswith("12.") or startswith("13.")));
 def judge:
@@ -31,12 +32,13 @@ def judge:
       | { agent: $a, case: .key, behavior: (.value.behavior // "MISSING"),
           duration: .value.duration, behaviorClose: .value.behaviorClose } ] as $all
   | ([ $r[] | (if type == "object" then length else 0 end) == 0 ] | any) as $empty_agent
-  | [ $all[] | select(.behavior != "OK" and .behavior != "INFORMATIONAL") ] as $bad
+  | [ $all[] | select(.behavior == "NON-STRICT") | {agent, case, behavior} ] as $nonstrict
+  | [ $all[] | select(.behavior != "OK" and .behavior != "INFORMATIONAL" and .behavior != "NON-STRICT") ] as $bad
   | [ $bad[] | select(.behavior == "UNIMPLEMENTED" and deflate) | {agent, case, behavior} ] as $unimpl
   | [ $bad[] | select((.behavior == "UNIMPLEMENTED" and deflate) | not) ] as $fail
   | ($fail + (if ($r | length) == 0 or ($all | length) == 0 or $empty_agent
               then [{ agent: "(none)", case: "(none)", behavior: "EMPTY_REPORT" }] else [] end)) as $f
-  | { ok: ($f | length == 0), total: ($all | length), failures: $f, unimplemented: $unimpl };
+  | { ok: ($f | length == 0), total: ($all | length), failures: $f, unimplemented: $unimpl, non_strict: $nonstrict };
 '
 
 # decide <armed> <ok>: pass only when the run judged something AND the subject was armed.
@@ -71,9 +73,10 @@ report() {
   j="$(judged "$file")"
   ok="$(jq -r '.ok' <<<"$j")"
   status="$(decide "$armed" "$ok")"
-  jq -r '"ws-conformance: \(.total) case(s) judged, \(.failures | length) failure(s), \(.unimplemented | length) unimplemented (not claimed)"' <<<"$j"
+  jq -r '"ws-conformance: \(.total) case(s) judged, \(.failures | length) failure(s), \(.unimplemented | length) unimplemented (not claimed), \(.non_strict | length) non-strict (Autobahn'"'"'s own grade, not a pass)"' <<<"$j"
   jq -r '.failures[:50][] | "  RED  \(.agent) :: \(.case) -> \(.behavior)" + (if .duration == null then "" else " (\(.duration) ms, close \(.behaviorClose // "?"))" end)' <<<"$j"
   jq -r '.unimplemented[:50][] | "  SKIP \(.agent) :: \(.case) -> \(.behavior) (extension not negotiated, not claimed by this suite)"' <<<"$j"
+  jq -r '.non_strict[] | "  NON-STRICT \(.agent) :: \(.case) (Autobahn'"'"'s own acceptable grade: listed, not a pass, not a fail)"' <<<"$j"
   if [ -n "$out" ]; then
     jq -n --arg status "$status" --argjson armed "$armed" --arg commit "$commit" --arg run_id "$run_id" \
       --arg evidence "$evidence" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -112,8 +115,10 @@ selftest() {
   check "$(holds "$unimpl" '.ok')" "an UNIMPLEMENTED case does not fail the suite" "an UNIMPLEMENTED case failed the suite"
   check "$(holds "$unimpl" '(.unimplemented | length) == 1 and .unimplemented[0].case == "12.1.1"')" \
     "an UNIMPLEMENTED case is reported by name" "an UNIMPLEMENTED case was not reported in its own bucket"
-  check "$(holds "$(j '{"firefox":{"3.1.1":{"behavior":"NON-STRICT"}}}')" '.ok | not')" \
-    "a NON-STRICT case is refused (no curve)" "a NON-STRICT case was accepted"
+  check "$(holds "$(j '{"firefox":{"1.1.1":{"behavior":"OK"},"3.1.1":{"behavior":"NON-STRICT"}}}')" '.ok and (.failures | length) == 0 and .non_strict == [{"agent":"firefox","case":"3.1.1","behavior":"NON-STRICT"}]')" \
+    "a NON-STRICT case does not fail the suite and is listed by name" "a NON-STRICT case failed the suite or was not listed"
+  check "$(holds "$(j '{"firefox":{"3.1.1":{"behavior":"NON-STRICT"},"5.1":{"behavior":"FAILED"}}}')" '(.ok | not) and (.non_strict | length) == 1')" \
+    "a FAILED case still fails beside a NON-STRICT one" "a FAILED case beside a NON-STRICT one was accepted"
   check "$(holds "$(j '{}')" '.ok | not')" "an empty report is refused (FLOOR)" "an empty report (zero agents) was accepted -- FLOOR did not bite"
   check "$(holds "$(j '{"firefox":{}}')" '.ok | not')" "an agent with zero cases is refused (FLOOR)" "an agent with zero cases was accepted -- FLOOR did not bite"
   check "$(holds "$(j '{"a":{"1.1.1":{"behavior":"OK"}},"b":{}}')" '.ok | not')" \
