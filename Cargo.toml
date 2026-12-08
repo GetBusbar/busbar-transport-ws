@@ -42,6 +42,11 @@ license = "Apache-2.0"
 publish = false
 repository = "https://github.com/GetBusbar/busbar-transport-ws"
 
+# Unsafe lock (LR-168, LR-187): no package in this workspace may contain `unsafe`. Members take it with
+# `[lints] workspace = true`; the cdylib's one `unsafe` token is inside the SDK's own `export!` macro.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
