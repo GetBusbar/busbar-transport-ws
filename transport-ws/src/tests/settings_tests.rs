@@ -38,6 +38,11 @@ fn unknown_keys_null_zero_and_non_integers_are_refused_with_the_plugins_number()
         br#"{"limits.request_body_max_bytes": 1, "limits.request_body_max_bytes": 9}"#,
         b"[]",
         b"{",
+        b"null",
+        b"true",
+        b"123",
+        b"\"x\"",
+        b"{} 1",
     ] {
         let fail = load(bad).unwrap_err();
         assert_eq!(
