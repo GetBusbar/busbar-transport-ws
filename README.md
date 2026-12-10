@@ -36,30 +36,38 @@ selected subprotocol to be one the head offered. The host connector supplies soc
 plugin frames the bytes.
 
 The Autobahn suite (`testing/conformance/ws.sh`, harness in `testing/ws-conformance`) runs Autobahn|Testsuite
-from its pinned, cached image against the SDK native host target at `.busbar-ref`. **Kernel is not present.**
+natively from the staged offline bundle at `/opt/busbar-conformance/ws` against the SDK native host target at
+`.busbar-ref`. **Kernel is not present.**
 The independent control and negative control grade Autobahn's testee server, bare and behind a corrupting relay.
-The full case set then runs against both this plugin's linked image and its production-admitted signed cdylib,
-and against a mutant of each image. A mutant must record actual corruption and be caught by the judge.
+The full case set then runs against this plugin's production-admitted signed cdylib (`signed-drop-in`)
+and against a mutant of it. A mutant must record actual corruption and be caught by the judge.
 Every target must finish with its connection threads joined; missing inputs or failed shutdown fail the suite.
 
-CI builds the logic crate's `native_ws_target` example separately without `test-seeded` and exports its path as
-`BUSBAR_WS_NATIVE_TARGET`. The runner also requires `BUSBAR_CONFORMANCE_SELF_PACK`, the job's public trust root
-`BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`, and `BUSBAR_PLUGIN_CDYLIB_SHA256` recorded by the separate unseeded library
-build. It never builds code or derives the expected library digest from the package under test. Reports retain
+The native target wrapper `testing/ws-conformance/bin/native-target.sh` invokes `busbar-plugin-conformance ws-target`
+on `BUSBAR_PLUGIN_CDYLIB` (required). The runner also requires `BUSBAR_CONFORMANCE_SELF_PACK` and the job's public
+trust root `BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY`; `testing/conformance/ws.sh` defaults `BUSBAR_WS_NATIVE_TARGET` to
+`native-target.sh` and computes `BUSBAR_PLUGIN_CDYLIB_SHA256` with `sha256sum` from `BUSBAR_PLUGIN_CDYLIB` when
+unset. It never builds code. Reports retain
 source pins, instrument identity, exact fixture/package/library hashes, all exits and joined-shutdown evidence.
 This host-target result does not establish assembled-product listener behavior.
 
 ## Build
 
 ```bash
-cargo build --release -p busbar-transport-ws-plugin
+cargo build --release -p busbar-transport-ws-plugin --features dropped-in
 ```
+
+(`--features dropped-in` exports the `busbar_plugin` symbol required for the droppable cdylib artifact.)
 
 ## Tests
 
 ```bash
-cargo test --workspace --locked
+cargo test -p busbar-transport-ws --locked
 ```
+
+Running the full workspace suite (`cargo test --workspace --locked`) also runs
+`transport-ws-plugin/tests/load_into_core.rs`, which requires `BUSBAR_BIN`, `BUSBAR_PLUGIN_PACK_BIN`,
+`BUSBAR_PLUGIN_CDYLIB_SHA256`, and a built cdylib (via `BUSBAR_PLUGIN_CDYLIB` or in the Cargo profile directory).
 
 ## License
 

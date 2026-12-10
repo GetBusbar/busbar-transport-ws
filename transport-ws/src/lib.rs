@@ -70,7 +70,7 @@ impl Transport for Ws {
         .sides(Sides::SERVER | Sides::CLIENT)
         .schema(SETTINGS_SCHEMA)
         .errors(ERRORS)
-        .protocol("websocket");
+        .protocol(UPGRADE_WORD);
         for (name, port, flags) in SCHEMES {
             d.scheme(name, port, flags);
         }

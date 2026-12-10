@@ -240,8 +240,8 @@ fn an_answer_is_read_once_its_head_is_whole() {
     let answer = read_response_head(wire, 27).unwrap().expect("whole");
     assert_eq!(answer.status, 101);
     assert_eq!(&wire[answer.head_len..], b"\x81\x00");
-    check_switch(&answer, ACCEPT.as_bytes(), &[]).expect("a good 101");
-    assert!(check_switch(&answer, b"other", &[]).is_err());
+    check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).expect("a good 101");
+    assert!(check_switch(&answer, b"other", &[] as &[&str]).is_err());
 }
 
 #[test]
@@ -250,7 +250,7 @@ fn a_101_that_names_an_extension_nobody_offered_is_refused() {
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n"
     );
     let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
-    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).is_err());
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_hav
     let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &["sub-a".to_owned()]).is_ok());
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &["other".to_owned()]).is_err());
-    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).is_err());
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn a_101_that_is_not_a_websocket_upgrade_or_repeats_its_accept_is_refused() {
     ] {
         let wire = format!("HTTP/1.1 101 x\r\n{lines}\r\n");
         let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
-        assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err(), "{lines:?}");
+        assert!(check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).is_err(), "{lines:?}");
     }
     let wire = format!(
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: a\r\nsec-websocket-protocol: b\r\n\r\n"
