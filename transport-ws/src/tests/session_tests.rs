@@ -1303,7 +1303,7 @@ fn an_idle_dial_takes_nothing_of_the_bytes_that_reach_it() {
     let mut s = Session::dialled(0);
     let input = server_frame(1, b"early");
     let taken = s.ingest(&Example, &input).unwrap();
-    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+    assert_eq!(taken, 0);
 }
 
 #[test]
@@ -1319,7 +1319,7 @@ fn a_finished_session_takes_nothing_of_the_bytes_that_reach_it() {
     .unwrap();
     let input = b"late bytes";
     let taken = s.ingest(&Example, input).unwrap();
-    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+    assert_eq!(taken, 0);
 }
 
 #[test]
@@ -1347,7 +1347,7 @@ fn bytes_behind_a_close_frame_are_not_taken() {
     // The inbound frames are over: nothing more is taken.
     let later = frame(true, 1, b"later");
     let taken = s.ingest(&Example, &later).unwrap();
-    assert!(taken < later.len(), "taken {taken} of {}", later.len());
+    assert_eq!(taken, 0);
 }
 
 #[test]
@@ -1360,5 +1360,534 @@ fn bytes_behind_a_protocol_failure_are_not_taken() {
     assert!(taken < input.len(), "taken {taken} of {}", input.len());
     let later = frame(true, 1, b"later");
     let taken = s.ingest(&Example, &later).unwrap();
-    assert!(taken < later.len(), "taken {taken} of {}", later.len());
+    assert_eq!(taken, 0);
+}
+
+#[test]
+fn an_empty_leading_text_fragment_keeps_its_text_kind_and_unfinished_end_fails() {
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b""]).unwrap();
+    s.emit(&Example, E_BODY, MSG_FIN, &[b"hi"]).unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(1, b"hi"));
+
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b""]).unwrap();
+    s.emit(&Example, E_END, 0, &[]).unwrap();
+    assert_eq!(
+        s.take().last(),
+        Some(&Item::WireEnd {
+            how: parts::END_FAILED,
+            arg: 0
+        })
+    );
+}
+
+#[test]
+fn emit_body_after_peer_close_returns_ok_while_close_is_queued() {
+    let mut s = accepted(0);
+    let body = [0xaa; 64];
+    s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&body])
+        .unwrap();
+    s.ingest(&Example, &frame(true, 8, &1000u16.to_be_bytes()))
+        .unwrap();
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"late"])
+        .unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::Close { abort: false }));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, Item::Payload(p) if p.as_slice() == b"late")));
+}
+
+#[test]
+fn ingest_backpressure_ahead_of_close_and_trailing_bytes_takes_whole_input() {
+    let mut s = accepted(0);
+    let mut input = marked(1);
+    input.extend(marked(2));
+    input.extend(frame(true, 8, &1000u16.to_be_bytes()));
+    input.extend(frame(true, 1, b"trailing"));
+    let taken = s.ingest(&Example, &input).unwrap();
+    assert_eq!(taken, input.len());
+
+    let extra = frame(true, 1, b"extra");
+    let taken_extra = s.ingest(&Example, &extra).unwrap();
+    assert_eq!(taken_extra, extra.len());
+
+    s.take();
+    s.timer(&Example).unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::End));
+    assert!(items.contains(&Item::Close { abort: false }));
+    assert!(!items.iter().any(|i| {
+        matches!(i, Item::Body { bytes, .. } if bytes.as_ref() == b"trailing" || bytes.as_ref() == b"extra")
+    }));
+}
+
+#[test]
+fn non_minimal_extended_lengths_and_msb_set_fail_with_1002() {
+    let mut s = accepted(0);
+    let mut non_minimal_16 = Vec::new();
+    non_minimal_16.extend_from_slice(&[0x81, 0x80 | 126]);
+    non_minimal_16.extend_from_slice(&5u16.to_be_bytes());
+    non_minimal_16.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    non_minimal_16.extend_from_slice(&[
+        b'h' ^ 0x37,
+        b'e' ^ 0xfa,
+        b'l' ^ 0x21,
+        b'l' ^ 0x3d,
+        b'o' ^ 0x37,
+    ]);
+    s.ingest(&Example, &non_minimal_16).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1002));
+    assert!(items.contains(&Item::Reset(1002)));
+    assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
+
+    let mut s = accepted(0);
+    let mut non_minimal_64 = Vec::new();
+    non_minimal_64.extend_from_slice(&[0x82, 0x80 | 127]);
+    non_minimal_64.extend_from_slice(&126u64.to_be_bytes());
+    non_minimal_64.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    non_minimal_64.extend(std::iter::repeat_n(0x37u8, 126));
+    s.ingest(&Example, &non_minimal_64).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1002));
+    assert!(items.contains(&Item::Reset(1002)));
+    assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
+
+    let mut s = accepted(usize::MAX);
+    let mut msb_set = Vec::new();
+    msb_set.extend_from_slice(&[0x82, 0x80 | 127]);
+    msb_set.extend_from_slice(&(1u64 << 63).to_be_bytes());
+    msb_set.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    s.ingest(&Example, &msb_set).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1002));
+    assert!(items.contains(&Item::Reset(1002)));
+}
+
+#[test]
+fn small_message_limit_allows_control_frames_up_to_125_bytes() {
+    let mut s = accepted(1);
+    let ping_payload = [b'p'; 125];
+    s.ingest(&Example, &frame(true, 9, &ping_payload)).unwrap();
+    assert_eq!(s.take(), [Item::Write(server_frame(10, &ping_payload))]);
+
+    s.ingest(&Example, &frame(true, 8, &1000u16.to_be_bytes()))
+        .unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1000));
+    assert!(items.contains(&Item::End));
+
+    let mut s = accepted(1);
+    s.ingest(&Example, &frame(true, 2, b"ab")).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1009));
+    assert!(items.contains(&Item::Reset(1009)));
+}
+
+#[test]
+fn combined_head_and_invalid_body_leaves_idle_session_unchanged() {
+    let mut s = Session::dialled(0);
+    let fail = s
+        .emit(
+            &Example,
+            E_HEAD | E_BODY,
+            MSG_TEXT | MSG_FIN,
+            &[&dial_head(), b"\xff"],
+        )
+        .unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID);
+    assert!(matches!(s.state, State::Idle), "state stays Idle on error");
+    assert!(s.take().is_empty(), "no Item::Opened or request queued");
+    assert_eq!(s.given, 0, "given stays 0");
+
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    assert_eq!(s.take().first(), Some(&Item::Opened));
+}
+
+#[test]
+fn bytes_behind_a_capacity_failure_are_not_taken() {
+    // 1009 Capacity failure caught by tungstenite (scan.off is false) leaves trailing bytes untaken.
+    let mut s = accepted(4);
+    let too_big = frame(true, 2, &[1, 2, 3, 4, 5]);
+    let mut input = too_big.clone();
+    input.extend(frame(true, 1, &[b't'; READ_CHUNK]));
+    let taken = s.ingest(&Example, &input).unwrap();
+    assert!(taken < input.len(), "taken {taken} of {}", input.len());
+    let items = s.take();
+    assert!(items.contains(&Item::Reset(1009)));
+    assert_eq!(s.ingest(&Example, b"later").unwrap(), 0);
+}
+
+#[test]
+fn flush_writes_wake_first_when_over_fits_and_repumps_when_drained() {
+    use busbar_plugin_sdk::records::{Fixed, Records};
+    use busbar_plugin_sdk::transport as abi;
+
+    // Many small records exceed FITS: wake_at goes first, then partial items, then timer/flush drains.
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(true, 2, b"").repeat(200))
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let mut out = Fixed::new(&mut buf);
+    s.flush_with(|| 42, &mut out);
+    let mut recs = Records::new(out.as_bytes());
+    let first = recs.next().expect("wake_at").unwrap();
+    assert_eq!(first.tag, abi::tag::WAKE_AT);
+    assert_eq!(first.pod::<abi::WakeAt>().unwrap().mono_ns, 42);
+    assert!(!s.queue.items.is_empty());
+
+    // Drain everything via flush_with into Reply.
+    let mut rest = Reply::new();
+    s.flush_with(|| 43, &mut rest);
+    assert!(s.queue.items.is_empty());
+
+    // High-water re-pump inside flush_with when Reply drains the queue while s.more is true.
+    let mut s = accepted(0);
+    s.ingest(&Example, &[marked(1), marked(2), marked(3)].concat())
+        .unwrap();
+    assert!(s.more);
+    let mut big_out = Reply::new();
+    s.flush_with(|| 77, &mut big_out);
+    assert!(!s.more);
+    assert!(s.queue.items.is_empty());
+    let bodies: Vec<u8> = Records::new(big_out.as_bytes())
+        .map(|r| r.unwrap())
+        .filter(|r| r.tag == abi::tag::STREAM_BODY)
+        .filter_map(|r| {
+            let (body, payload) = r.pod_tail::<abi::StreamBody>().unwrap();
+            (body.flags & MSG_FIN != 0)
+                .then(|| payload.last().copied())
+                .flatten()
+        })
+        .collect();
+    assert_eq!(bodies, [1, 2, 3]);
+}
+
+#[test]
+fn flush_writes_wake_after_items_when_under_fits_and_returns_when_wake_does_not_fit() {
+    use busbar_plugin_sdk::records::{Fixed, Records};
+    use busbar_plugin_sdk::transport as abi;
+
+    // Too small even for wake_at when wake == true -> returns immediately with empty out.
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(true, 2, b"").repeat(200))
+        .unwrap();
+    let mut tiny = [0u8; 8];
+    let mut out = Fixed::new(&mut tiny);
+    s.flush_with(|| 9, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(s.queue.items.len(), 200);
+
+    // Under FITS (<= 3 KiB) but buffer fills on the second item -> backed_up && !wake puts wake_at last.
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(true, 2, &[b'a'; 100])).unwrap();
+    s.ingest(&Example, &frame(true, 2, &[b'b'; 100])).unwrap();
+    let mut buf = [0u8; 180];
+    let mut out = Fixed::new(&mut buf);
+    s.flush_with(|| 99, &mut out);
+    let tags: Vec<u16> = Records::new(out.as_bytes())
+        .map(|r| r.unwrap().tag)
+        .collect();
+    assert_eq!(tags, [abi::tag::STREAM_BODY, abi::tag::WAKE_AT]);
+    assert_eq!(s.queue.items.len(), 1);
+}
+
+#[test]
+fn answered_state_handles_multi_ingest_chunked_close_delimited_bodiless_and_truncated_eof() {
+    // 1. Multi-ingest Content-Length with trailing bytes.
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.ingest(
+        &Example,
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 10\r\n\r\nhello",
+    )
+    .unwrap();
+    let second = b"worldextra";
+    let taken = s.ingest(&Example, second).unwrap();
+    assert_eq!(taken, 5);
+    let items = s.take();
+    assert!(items.contains(&Item::Body {
+        flags: 0,
+        bytes: Bytes::from_static(b"hello")
+    }));
+    assert!(items.contains(&Item::Body {
+        flags: 0,
+        bytes: Bytes::from_static(b"world")
+    }));
+    assert!(items.contains(&Item::End));
+    assert!(items.contains(&Item::Close { abort: false }));
+
+    // 2. Multi-ingest Transfer-Encoding: chunked with trailing bytes.
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.ingest(
+        &Example,
+        b"HTTP/1.1 502 Bad Gateway\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhel",
+    )
+    .unwrap();
+    let chunk_tail = b"lo\r\n0\r\n\r\nextra";
+    let taken = s.ingest(&Example, chunk_tail).unwrap();
+    assert_eq!(taken, chunk_tail.len() - b"extra".len());
+    let items = s.take();
+    assert!(items.contains(&Item::Body {
+        flags: 0,
+        bytes: Bytes::from_static(b"hel")
+    }));
+    assert!(items.contains(&Item::Body {
+        flags: 0,
+        bytes: Bytes::from_static(b"lo")
+    }));
+    assert!(items.contains(&Item::End));
+
+    // 3. Close-delimited body ending cleanly on EOF.
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.ingest(&Example, b"HTTP/1.1 500 Err\r\n\r\nabc").unwrap();
+    s.ingest(&Example, b"def").unwrap();
+    s.ingest(&Example, b"").unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::End));
+    assert!(items.contains(&Item::Close { abort: false }));
+
+    // 4. Bodiless 204 and 304 ignore Content-Length and leave trailing bytes untaken.
+    for status in ["204 No Content", "304 Not Modified"] {
+        let mut s = Session::dialled(0);
+        s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+        s.take();
+        let head_bytes = format!("HTTP/1.1 {status}\r\ncontent-length: 5\r\n\r\n");
+        let mut wire = head_bytes.as_bytes().to_vec();
+        wire.extend_from_slice(b"extra");
+        let taken = s.ingest(&Example, &wire).unwrap();
+        assert_eq!(taken, head_bytes.len());
+        let items = s.take();
+        assert!(matches!(&items[0], Item::Head { end: true, .. }));
+        assert!(items.contains(&Item::End));
+    }
+
+    // 5. Truncated Content-Length and truncated chunked body fail with 1002 + abort.
+    for resp in [
+        &b"HTTP/1.1 403 x\r\ncontent-length: 10\r\n\r\nhi"[..],
+        b"HTTP/1.1 500 x\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhi",
+    ] {
+        let mut s = Session::dialled(0);
+        s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+        s.take();
+        s.ingest(&Example, resp).unwrap();
+        s.ingest(&Example, b"").unwrap();
+        let items = s.take();
+        assert!(items.contains(&Item::Reset(1002)));
+        assert!(items.contains(&Item::Close { abort: true }));
+    }
+
+    // 6. High-water backpressure in State::Answered pauses until timer().
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    let mut huge = format!(
+        "HTTP/1.1 500 Err\r\ncontent-length: {}\r\n\r\n",
+        HIGH_WATER + 1024
+    )
+    .into_bytes();
+    huge.resize(huge.len() + HIGH_WATER + 1024, b'z');
+    s.ingest(&Example, &huge).unwrap();
+    assert!(s.more);
+    s.take();
+    s.timer(&Example).unwrap();
+    assert!(!s.more);
+    let items = s.take();
+    assert!(items.contains(&Item::End));
+}
+
+#[test]
+fn text_scan_handles_split_headers_fail_fast_utf8_and_protocol_breaks() {
+    // 1. Byte-by-byte split 2/4/6/10/14-byte headers.
+    for payload_len in [0usize, 126, 65_536] {
+        for masked in [false, true] {
+            let mut scan = if masked {
+                TextScan::masked()
+            } else {
+                TextScan::default()
+            };
+            let mut hdr = Vec::new();
+            hdr.push(0x82);
+            let m = if masked { 0x80 } else { 0x00 };
+            if payload_len < 126 {
+                hdr.push(m | payload_len as u8);
+            } else if payload_len <= 0xffff {
+                hdr.push(m | 126);
+                hdr.extend_from_slice(&(payload_len as u16).to_be_bytes());
+            } else {
+                hdr.push(m | 127);
+                hdr.extend_from_slice(&(payload_len as u64).to_be_bytes());
+            }
+            if masked {
+                hdr.extend_from_slice(&[1, 2, 3, 4]);
+            }
+            for byte in hdr {
+                scan.feed(&[byte]);
+                assert!(!scan.bad && !scan.protocol_error);
+                assert_eq!(scan.unjudged(), 0);
+            }
+        }
+    }
+
+    // 2. Partial FIN=1 invalid UTF-8 fails fast mid-frame (Autobahn 6.4.3/6.4.4).
+    let mut scan = TextScan::default();
+    scan.feed(&[0x81, 10, b'o', b'k', 0xff, b'a']);
+    assert!(scan.bad);
+    assert_eq!(scan.unjudged(), 0);
+
+    let mut scan = TextScan::default();
+    scan.feed(&[0x01, 4, b'o', b'k', 0xff, b'a', 0x80, 1, b'z']);
+    assert!(scan.bad);
+    assert_eq!(scan.unjudged(), 3);
+
+    // 3. Empty FIN=1 continuation after incomplete UTF-8 fails.
+    let mut scan = TextScan::default();
+    scan.feed(&[0x01, 2, 0xe2, 0x82]);
+    assert!(!scan.bad);
+    scan.feed(&[0x80, 0]);
+    assert!(scan.bad);
+
+    // 4. Protocol-break header conditions set unjudged on trailing bytes.
+    for hdr in [
+        &[0xc1, 0x80, 1, 2, 3, 4][..],               // RSV1
+        &[0x83, 0x80, 1, 2, 3, 4][..],               // reserved data opcode 3
+        &[0x8b, 0x80, 1, 2, 3, 4][..],               // reserved control opcode 11
+        &[0x80, 0x80, 1, 2, 3, 4][..],               // unexpected continuation
+        &[0x09, 0x80, 1, 2, 3, 4][..],               // fragmented ping
+        &[0x89, 0x80 | 126, 0, 126, 1, 2, 3, 4][..], // >125B ping
+        &[0x81, 0x00][..],                           // unmasked client frame
+    ] {
+        let mut scan = TextScan::masked();
+        let mut wire = hdr.to_vec();
+        wire.extend_from_slice(b"tail");
+        scan.feed(&wire);
+        assert_eq!(scan.unjudged(), 4, "hdr {hdr:?}");
+    }
+
+    // Data frame inside an active fragmented message.
+    let mut scan = TextScan::default();
+    scan.feed(&[0x01, 1, b'a', 0x81, 0, b'x']);
+    assert_eq!(scan.unjudged(), 1);
+
+    // 5. Split 2-byte close code (1005 disallowed) across feeds.
+    let mut scan = TextScan::masked();
+    let close = frame(true, 8, &1005u16.to_be_bytes());
+    let (a, b) = close.split_at(close.len() - 1);
+    scan.feed(a);
+    assert!(!scan.bad_close);
+    scan.feed(b);
+    assert!(scan.bad_close);
+
+    // 6. 1-byte Close frame and invalid-UTF-8 Close reason in Session.
+    let mut s = accepted(0);
+    s.ingest(&Example, &frame(true, 8, &[0x03])).unwrap();
+    assert!(s.take().contains(&Item::Reset(1002)));
+
+    let mut s = accepted(0);
+    let mut bad_reason = 1000u16.to_be_bytes().to_vec();
+    bad_reason.extend_from_slice(b"\xff");
+    s.ingest(&Example, &frame(true, 8, &bad_reason)).unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::Reset(1007)) || items.contains(&Item::Reset(1002)));
+}
+
+#[test]
+fn close_code_of_reset_emit_errors_queue_write_cut_compaction_and_split_100() {
+    // 1. close_code_of_reset mapping.
+    assert_eq!(close_code_of_reset(1001), CloseCode::Away);
+    for disallowed in [999, 1005, 1006, 5000, u32::MAX] {
+        assert_eq!(close_code_of_reset(disallowed), CloseCode::Error);
+    }
+
+    // 2. Invalid emit transitions & empty outbound messages.
+    let mut s = accepted(0);
+    assert_eq!(
+        s.emit(&Example, 0x1000, 0, &[]).unwrap_err().code(),
+        refused::R_INVALID
+    );
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b""])
+        .unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(1, b""));
+    s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[b""])
+        .unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(2, b""));
+
+    let mut s = Session::dialled(0);
+    assert_eq!(
+        s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"x"])
+            .unwrap_err()
+            .code(),
+        refused::R_INVALID
+    );
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    assert_eq!(
+        s.emit(&Example, E_HEAD, 0, &[&dial_head()])
+            .unwrap_err()
+            .code(),
+        refused::R_INVALID
+    );
+    // Non-deferred E_REFUSE before 101 ends failed without a close frame.
+    s.emit(&Example, E_REFUSE, 403, &[b"no"]).unwrap();
+    assert_eq!(
+        s.take(),
+        [Item::WireEnd {
+            how: parts::END_FAILED,
+            arg: 0
+        }]
+    );
+
+    // 3. Queue::write chunking > PIECE (32 KiB).
+    let mut q = Queue::default();
+    q.write(vec![b'w'; PIECE + 5]);
+    assert_eq!(q.items.len(), 2);
+    assert_eq!(q.items[0], Item::Write(vec![b'w'; PIECE]));
+    assert_eq!(q.items[1], Item::Write([b'w'; 5].to_vec()));
+
+    // 4. cut() truncating multi-byte UTF-8 near REASON_MAX (123).
+    let mut reason = vec![b'a'; REASON_MAX - 2];
+    reason.extend_from_slice("\u{20ac}".as_bytes());
+    let truncated = cut(&reason);
+    assert_eq!(truncated.len(), REASON_MAX - 2);
+    assert!(truncated.bytes().all(|b| b == b'a'));
+
+    // 5. Multi-pause open.unread compaction across multiple timer/flush cycles.
+    let mut s = accepted(0);
+    let mut big_in = Vec::new();
+    for m in 1..=7 {
+        big_in.extend(marked(m));
+    }
+    s.ingest(&Example, &big_in).unwrap();
+    assert_eq!(marks(&s.take()), [1, 2]);
+    s.timer(&Example).unwrap();
+    assert_eq!(marks(&s.take()), [3, 4]);
+    s.timer(&Example).unwrap();
+    assert_eq!(marks(&s.take()), [5, 6]);
+    s.timer(&Example).unwrap();
+    assert_eq!(marks(&s.take()), [7]);
+    s.timer(&Example).unwrap();
+    assert!(s.take().is_empty());
+
+    // 6. 100 Continue arriving in an earlier ingest than 101.
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.ingest(&Example, b"HTTP/1.1 100 Continue\r\n\r\n")
+        .unwrap();
+    assert!(s.take().is_empty());
+    let mut rest = answer_101();
+    rest.extend_from_slice(&server_frame(1, b"ok"));
+    s.ingest(&Example, &rest).unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::Body {
+        flags: MSG_TEXT | MSG_FIN,
+        bytes: Bytes::from_static(b"ok")
+    }));
 }

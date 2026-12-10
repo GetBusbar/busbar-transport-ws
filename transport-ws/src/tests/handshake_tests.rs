@@ -240,8 +240,8 @@ fn an_answer_is_read_once_its_head_is_whole() {
     let answer = read_response_head(wire, 27).unwrap().expect("whole");
     assert_eq!(answer.status, 101);
     assert_eq!(&wire[answer.head_len..], b"\x81\x00");
-    check_switch(&answer, ACCEPT.as_bytes(), &[]).expect("a good 101");
-    assert!(check_switch(&answer, b"other", &[]).is_err());
+    check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).expect("a good 101");
+    assert!(check_switch(&answer, b"other", &[] as &[&str]).is_err());
 }
 
 #[test]
@@ -250,7 +250,7 @@ fn a_101_that_names_an_extension_nobody_offered_is_refused() {
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n"
     );
     let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
-    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).is_err());
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn a_dial_asking_for_an_extension_is_refused_and_a_selected_subprotocol_must_hav
     let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &["sub-a".to_owned()]).is_ok());
     assert!(check_switch(&answer, ACCEPT.as_bytes(), &["other".to_owned()]).is_err());
-    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err());
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).is_err());
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn a_101_that_is_not_a_websocket_upgrade_or_repeats_its_accept_is_refused() {
     ] {
         let wire = format!("HTTP/1.1 101 x\r\n{lines}\r\n");
         let answer = read_response_head(wire.as_bytes(), 0).unwrap().unwrap();
-        assert!(check_switch(&answer, ACCEPT.as_bytes(), &[]).is_err(), "{lines:?}");
+        assert!(check_switch(&answer, ACCEPT.as_bytes(), &[] as &[&str]).is_err(), "{lines:?}");
     }
     let wire = format!(
         "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: a\r\nsec-websocket-protocol: b\r\n\r\n"
@@ -614,4 +614,188 @@ fn the_http1_reader_and_writers_are_the_sdks() {
         !source.contains("fn read_answer"),
         "handshake.rs keeps its own HTTP/1.1 answer reader; use busbar_plugin_sdk::http1"
     );
+}
+
+#[test]
+fn dial_request_blocks_framing_hop_by_hop_and_conflicting_host_headers() {
+    use busbar_plugin_sdk::fail::refused;
+    for name in [
+        "content-length",
+        "transfer-encoding",
+        "keep-alive",
+        "te",
+        "trailer",
+        "proxy-connection",
+    ] {
+        let head = dial_head(&[(name, "1")]);
+        match request_flat(&head, KEY) {
+            Ok((wire, _)) => {
+                let text = String::from_utf8(wire).unwrap().to_ascii_lowercase();
+                assert!(
+                    !text.contains(&format!("\r\n{name}:")),
+                    "{name} leaked onto dialled wire: {text}"
+                );
+            }
+            Err(fail) => assert_eq!(fail.code(), refused::R_INVALID),
+        }
+
+        let mut r = Reply::new();
+        r.put_text(tag::H_METHOD, "GET").unwrap();
+        r.put_text(tag::H_PATH, "/ws").unwrap();
+        r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+        r.put(tag::H_SEALED_PAIR, &sealed(name.as_bytes(), 4))
+            .unwrap();
+        let fail = request(r.as_bytes(), KEY.as_bytes()).unwrap_err();
+        assert_eq!(fail.code(), refused::R_INVALID, "sealed {name}");
+    }
+
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    r.put(tag::H_SEALED_PAIR, &sealed(b"Host", 8)).unwrap();
+    assert_eq!(
+        request(r.as_bytes(), KEY.as_bytes()).unwrap_err().code(),
+        refused::R_INVALID
+    );
+
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_pair(tag::PAIR, "Host", b"one.test").unwrap();
+    r.put_pair(tag::PAIR, "host", b"two.test").unwrap();
+    assert_eq!(
+        request_flat(r.as_bytes(), KEY).unwrap_err().code(),
+        refused::R_INVALID
+    );
+}
+
+#[test]
+fn read_upgrade_rejects_missing_or_malformed_authority_method_status_and_response_lines() {
+    // Missing H_METHOD.
+    let mut r = Reply::new();
+    r.put_text(tag::H_AUTHORITY, "svc.test").unwrap();
+    for (name, value) in good() {
+        r.put_pair(tag::PAIR, name, value.as_bytes()).unwrap();
+    }
+    r.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    assert!(matches!(
+        read_upgrade(r.as_bytes()),
+        Err(Refuse::Invalid(_))
+    ));
+
+    // Missing H_STATUS still checks upgrade, or missing H_AUTHORITY / empty / whitespace / control-byte authority.
+    for bad_auth in [None, Some(""), Some("svc test"), Some("svc\x01test")] {
+        let mut r = Reply::new();
+        r.put_text(tag::H_METHOD, "GET").unwrap();
+        if let Some(auth) = bad_auth {
+            r.put_text(tag::H_AUTHORITY, auth).unwrap();
+        }
+        for (name, value) in good() {
+            r.put_pair(tag::PAIR, name, value.as_bytes()).unwrap();
+        }
+        r.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .unwrap();
+        assert!(
+            matches!(read_upgrade(r.as_bytes()), Err(Refuse::Invalid(_))),
+            "authority {bad_auth:?}"
+        );
+    }
+
+    // Malformed response lines supplied after H_STATUS(101).
+    for (name, value) in [("bad name", "1"), ("x-ok", "val\x01")] {
+        assert!(
+            matches!(
+                read_upgrade(&head(&good(), &[(name, value)])),
+                Err(Refuse::Invalid(_))
+            ),
+            "respond {name:?}={value:?}"
+        );
+    }
+}
+
+#[test]
+fn request_validation_and_sealed_query_edge_cases() {
+    use busbar_plugin_sdk::fail::refused;
+
+    // SealedQuery after SealedPair is refused.
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    r.put(tag::H_SEALED_PAIR, &sealed(b"x-secret", 4)).unwrap();
+    r.put(tag::H_SEALED_QUERY, &sealed(b"tok", 4)).unwrap();
+    assert_eq!(
+        request(r.as_bytes(), KEY.as_bytes()).unwrap_err().code(),
+        refused::R_INVALID
+    );
+
+    // Invalid target bytes in SealedQuery names.
+    for bad_q in [&b"a b"[..], b"a\rb", b"a\x7fb"] {
+        let mut r = Reply::new();
+        r.put_text(tag::H_METHOD, "GET").unwrap();
+        r.put_text(tag::H_PATH, "/ws").unwrap();
+        r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+        r.put(tag::H_SEALED_QUERY, &sealed(bad_q, 4)).unwrap();
+        assert_eq!(
+            request(r.as_bytes(), KEY.as_bytes()).unwrap_err().code(),
+            refused::R_INVALID
+        );
+    }
+
+    // Multiple SealedQuery entries on a path without '?' start with '?' then '&'.
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    r.put(tag::H_SEALED_QUERY, &sealed(b"k1", 3)).unwrap();
+    r.put(tag::H_SEALED_QUERY, &sealed(b"k2", 5)).unwrap();
+    let (segs, _) = request(r.as_bytes(), KEY.as_bytes()).unwrap();
+    assert_eq!(segs[0], Seg::Bytes(b"GET /ws?k1=".to_vec()));
+    assert_eq!(segs[1], Seg::Sealed { slot: 0, len: 3 });
+    assert_eq!(segs[2], Seg::Bytes(b"&k2=".to_vec()));
+    assert_eq!(segs[3], Seg::Sealed { slot: 1, len: 5 });
+
+    // Non-UTF-8, non-token, or HANDSHAKE_NAMES in SealedPair are refused.
+    for bad_name in [&b"\xff"[..], b"bad name", b"Upgrade", b"sec-websocket-key"] {
+        let mut r = Reply::new();
+        r.put_text(tag::H_METHOD, "GET").unwrap();
+        r.put_text(tag::H_PATH, "/ws").unwrap();
+        r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+        r.put(tag::H_SEALED_PAIR, &sealed(bad_name, 4)).unwrap();
+        assert_eq!(
+            request(r.as_bytes(), KEY.as_bytes()).unwrap_err().code(),
+            refused::R_INVALID,
+            "sealed {bad_name:?}"
+        );
+    }
+
+    // Non-token header name in Pair is refused.
+    assert!(request_flat(&dial_head(&[("bad name", "1")]), KEY).is_err());
+
+    // Missing both Authority (or empty Authority) and any Host Pair is refused.
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_text(tag::H_AUTHORITY, "").unwrap();
+    assert!(request_flat(r.as_bytes(), KEY).is_err());
+
+    // Non-UTF-8 subprotocol bytes in offered header are preserved exactly without lossy replacement.
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    r.put_pair(tag::PAIR, "sec-websocket-protocol", b"chat-\x80")
+        .unwrap();
+    let (_, offered) = request(r.as_bytes(), KEY.as_bytes()).unwrap();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0], b"chat-\x80");
+    let mut wire = format!(
+        "HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\nsec-websocket-protocol: "
+    )
+    .into_bytes();
+    wire.extend_from_slice(b"chat-\x80\r\n\r\n");
+    let answer = read_response_head(&wire, 0).unwrap().unwrap();
+    assert!(check_switch(&answer, ACCEPT.as_bytes(), &offered).is_ok());
 }

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::ERROR_SETTINGS_REFUSED;
 
 /// The message ceiling a settings document that names none gets: 32 MiB, as 1.5.5's transport body limit.
-pub(crate) const DEFAULT_MAX: u64 = 33_554_432;
+const DEFAULT_MAX: u64 = 33_554_432;
 
 /// The settings document: the one key, nothing else. Only an object is a settings document: `null`, unknown keys,
 /// a repeated key and every other JSON shape are refused. Read by hand, not derived: a derived struct also takes a
@@ -69,9 +69,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<usize, Fail> {
         json::parse(bytes).map_err(|e| refuse(e.to_string()))?
     };
     if bag.max == 0 {
-        return Err(refuse(
-            "limits.request_body_max_bytes must be at least 1".to_owned(),
-        ));
+        return Err(refuse(format!("{KEY} must be at least 1")));
     }
     Ok(usize::try_from(bag.max).unwrap_or(usize::MAX))
 }
