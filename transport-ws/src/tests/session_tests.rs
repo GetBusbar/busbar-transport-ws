@@ -1362,3 +1362,146 @@ fn bytes_behind_a_protocol_failure_are_not_taken() {
     let taken = s.ingest(&Example, &later).unwrap();
     assert!(taken < later.len(), "taken {taken} of {}", later.len());
 }
+
+#[test]
+fn an_empty_leading_text_fragment_keeps_its_text_kind_and_unfinished_end_fails() {
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b""]).unwrap();
+    s.emit(&Example, E_BODY, MSG_FIN, &[b"hi"]).unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(1, b"hi"));
+
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b""]).unwrap();
+    s.emit(&Example, E_END, 0, &[]).unwrap();
+    assert_eq!(
+        s.take().last(),
+        Some(&Item::WireEnd {
+            how: parts::END_FAILED,
+            arg: 0
+        })
+    );
+}
+
+#[test]
+fn emit_body_after_peer_close_returns_ok_while_close_is_queued() {
+    let mut s = accepted(0);
+    let body = [0xaa; 64];
+    s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&body])
+        .unwrap();
+    s.ingest(&Example, &frame(true, 8, &1000u16.to_be_bytes()))
+        .unwrap();
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"late"])
+        .unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::Close { abort: false }));
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, Item::Payload(p) if p.as_slice() == b"late")));
+}
+
+#[test]
+fn ingest_backpressure_ahead_of_close_and_trailing_bytes_takes_whole_input() {
+    let mut s = accepted(0);
+    let mut input = marked(1);
+    input.extend(marked(2));
+    input.extend(frame(true, 8, &1000u16.to_be_bytes()));
+    input.extend(frame(true, 1, b"trailing"));
+    let taken = s.ingest(&Example, &input).unwrap();
+    assert_eq!(taken, input.len());
+
+    let extra = frame(true, 1, b"extra");
+    let taken_extra = s.ingest(&Example, &extra).unwrap();
+    assert_eq!(taken_extra, extra.len());
+
+    s.take();
+    s.timer(&Example).unwrap();
+    let items = s.take();
+    assert!(items.contains(&Item::End));
+    assert!(items.contains(&Item::Close { abort: false }));
+    assert!(!items.iter().any(|i| {
+        matches!(i, Item::Body { bytes, .. } if bytes.as_ref() == b"trailing" || bytes.as_ref() == b"extra")
+    }));
+}
+
+#[test]
+fn non_minimal_extended_lengths_and_msb_set_fail_with_1002() {
+    let mut s = accepted(0);
+    let mut non_minimal_16 = Vec::new();
+    non_minimal_16.extend_from_slice(&[0x81, 0x80 | 126]);
+    non_minimal_16.extend_from_slice(&5u16.to_be_bytes());
+    non_minimal_16.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    non_minimal_16.extend_from_slice(&[
+        b'h' ^ 0x37,
+        b'e' ^ 0xfa,
+        b'l' ^ 0x21,
+        b'l' ^ 0x3d,
+        b'o' ^ 0x37,
+    ]);
+    s.ingest(&Example, &non_minimal_16).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1002));
+    assert!(items.contains(&Item::Reset(1002)));
+    assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
+
+    let mut s = accepted(0);
+    let mut non_minimal_64 = Vec::new();
+    non_minimal_64.extend_from_slice(&[0x82, 0x80 | 127]);
+    non_minimal_64.extend_from_slice(&126u64.to_be_bytes());
+    non_minimal_64.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    non_minimal_64.extend(std::iter::repeat_n(0x37u8, 126));
+    s.ingest(&Example, &non_minimal_64).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1002));
+    assert!(items.contains(&Item::Reset(1002)));
+    assert!(!items.iter().any(|i| matches!(i, Item::Body { .. })));
+
+    let mut s = accepted(usize::MAX);
+    let mut msb_set = Vec::new();
+    msb_set.extend_from_slice(&[0x82, 0x80 | 127]);
+    msb_set.extend_from_slice(&(1u64 << 63).to_be_bytes());
+    msb_set.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    s.ingest(&Example, &msb_set).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1002));
+    assert!(items.contains(&Item::Reset(1002)));
+}
+
+#[test]
+fn small_message_limit_allows_control_frames_up_to_125_bytes() {
+    let mut s = accepted(1);
+    let ping_payload = [b'p'; 125];
+    s.ingest(&Example, &frame(true, 9, &ping_payload)).unwrap();
+    assert_eq!(s.take(), [Item::Write(server_frame(10, &ping_payload))]);
+
+    s.ingest(&Example, &frame(true, 8, &1000u16.to_be_bytes()))
+        .unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1000));
+    assert!(items.contains(&Item::End));
+
+    let mut s = accepted(1);
+    s.ingest(&Example, &frame(true, 2, b"ab")).unwrap();
+    let items = s.take();
+    assert_eq!(close_code(&items), Some(1009));
+    assert!(items.contains(&Item::Reset(1009)));
+}
+
+#[test]
+fn combined_head_and_invalid_body_leaves_idle_session_unchanged() {
+    let mut s = Session::dialled(0);
+    let fail = s
+        .emit(
+            &Example,
+            E_HEAD | E_BODY,
+            MSG_TEXT | MSG_FIN,
+            &[&dial_head(), b"\xff"],
+        )
+        .unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID);
+    assert!(matches!(s.state, State::Idle), "state stays Idle on error");
+    assert!(s.take().is_empty(), "no Item::Opened or request queued");
+    assert_eq!(s.given, 0, "given stays 0");
+
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    assert_eq!(s.take().first(), Some(&Item::Opened));
+}

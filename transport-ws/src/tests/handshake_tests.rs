@@ -615,3 +615,57 @@ fn the_http1_reader_and_writers_are_the_sdks() {
         "handshake.rs keeps its own HTTP/1.1 answer reader; use busbar_plugin_sdk::http1"
     );
 }
+
+#[test]
+fn dial_request_blocks_framing_hop_by_hop_and_conflicting_host_headers() {
+    use busbar_plugin_sdk::fail::refused;
+    for name in [
+        "content-length",
+        "transfer-encoding",
+        "keep-alive",
+        "te",
+        "trailer",
+        "proxy-connection",
+    ] {
+        let head = dial_head(&[(name, "1")]);
+        match request_flat(&head, KEY) {
+            Ok((wire, _)) => {
+                let text = String::from_utf8(wire).unwrap().to_ascii_lowercase();
+                assert!(
+                    !text.contains(&format!("\r\n{name}:")),
+                    "{name} leaked onto dialled wire: {text}"
+                );
+            }
+            Err(fail) => assert_eq!(fail.code(), refused::R_INVALID),
+        }
+
+        let mut r = Reply::new();
+        r.put_text(tag::H_METHOD, "GET").unwrap();
+        r.put_text(tag::H_PATH, "/ws").unwrap();
+        r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+        r.put(tag::H_SEALED_PAIR, &sealed(name.as_bytes(), 4))
+            .unwrap();
+        let fail = request(r.as_bytes(), KEY.as_bytes()).unwrap_err();
+        assert_eq!(fail.code(), refused::R_INVALID, "sealed {name}");
+    }
+
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_text(tag::H_AUTHORITY, "api.test").unwrap();
+    r.put(tag::H_SEALED_PAIR, &sealed(b"Host", 8)).unwrap();
+    assert_eq!(
+        request(r.as_bytes(), KEY.as_bytes()).unwrap_err().code(),
+        refused::R_INVALID
+    );
+
+    let mut r = Reply::new();
+    r.put_text(tag::H_METHOD, "GET").unwrap();
+    r.put_text(tag::H_PATH, "/ws").unwrap();
+    r.put_pair(tag::PAIR, "Host", b"one.test").unwrap();
+    r.put_pair(tag::PAIR, "host", b"two.test").unwrap();
+    assert_eq!(
+        request_flat(r.as_bytes(), KEY).unwrap_err().code(),
+        refused::R_INVALID
+    );
+}
