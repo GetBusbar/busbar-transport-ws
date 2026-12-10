@@ -1891,3 +1891,90 @@ fn close_code_of_reset_emit_errors_queue_write_cut_compaction_and_split_100() {
         bytes: Bytes::from_static(b"ok")
     }));
 }
+
+/// `Queue::frame` moves the owned staged buffer directly into `Item::Staged` without re-copying,
+/// drains control then `<= PIECE` payload records with exact weight accounting and wiping of
+/// consumed bytes, and keeps multi-record wake detection intact.
+#[test]
+fn queue_frame_drains_staged_buffer_without_copying_and_wipes_consumed_chunks() {
+    use busbar_plugin_sdk::records::Fixed;
+
+    let mut wire = Vec::with_capacity(4 + PIECE + 5);
+    wire.extend_from_slice(&[0x82, 126, 0x80, 0x05]);
+    wire.resize(4 + PIECE + 5, b'p');
+    let ptr = wire.as_ptr();
+
+    let mut q = Queue::default();
+    q.frame(wire, PIECE + 5);
+    assert_eq!(q.items.len(), 1, "staged buffer queued in place");
+    assert!(q.has_multiple_records());
+    assert_eq!(q.bytes, (4 + PIECE + 5) + 3 * RECORD_OVERHEAD);
+    match &q.items[0] {
+        Item::Staged {
+            bytes,
+            cursor,
+            payload_at,
+            ended,
+        } => {
+            assert_eq!(bytes.as_ptr(), ptr, "zero-copy ownership of staged buffer");
+            assert_eq!(*cursor, 0);
+            assert_eq!(*payload_at, 4);
+            assert!(!*ended);
+        }
+        other => panic!("expected Item::Staged, got {other:?}"),
+    }
+
+    // Flush the 4-byte control header alone into a tight buffer.
+    let mut buf = [0u8; 32];
+    let mut out = Fixed::new(&mut buf);
+    q.flush_into(&mut out);
+    assert_wire_part(
+        out.as_bytes(),
+        STREAM,
+        parts::WIRE_CONTROL,
+        &[0x82, 126, 0x80, 0x05],
+    );
+    assert_eq!(q.items.len(), 1);
+    assert_eq!(q.bytes, (PIECE + 5) + 2 * RECORD_OVERHEAD);
+    match &q.items[0] {
+        Item::Staged { bytes, cursor, .. } => {
+            assert_eq!(*cursor, 4);
+            assert!(
+                bytes[..4].iter().all(|&b| b == 0),
+                "consumed control bytes must be wiped immediately"
+            );
+        }
+        other => panic!("expected Item::Staged, got {other:?}"),
+    }
+
+    // Flush the first PIECE payload chunk into a buffer that cannot hold both payload chunks.
+    let mut big_buf = vec![0u8; PIECE + 40];
+    let mut out = Fixed::new(&mut big_buf);
+    q.flush_into(&mut out);
+    assert_wire_part(
+        out.as_bytes(),
+        STREAM,
+        parts::WIRE_PAYLOAD,
+        &vec![b'p'; PIECE],
+    );
+    assert_eq!(q.items.len(), 1);
+    assert_eq!(q.bytes, 5 + RECORD_OVERHEAD);
+    match &q.items[0] {
+        Item::Staged { bytes, cursor, .. } => {
+            assert_eq!(*cursor, 4 + PIECE);
+            assert!(
+                bytes[..4 + PIECE].iter().all(|&b| b == 0),
+                "consumed payload chunk must be wiped immediately"
+            );
+        }
+        other => panic!("expected Item::Staged, got {other:?}"),
+    }
+
+    // Flush the trailing 5 payload bytes and verify the queue drains completely.
+    let mut tail_buf = [0u8; 40];
+    let mut out = Fixed::new(&mut tail_buf);
+    q.flush_into(&mut out);
+    assert_wire_part(out.as_bytes(), STREAM, parts::WIRE_PAYLOAD, &[b'p'; 5]);
+    assert!(q.items.is_empty());
+    assert_eq!(q.bytes, 0);
+}

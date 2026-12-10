@@ -87,6 +87,16 @@ enum Item {
     /// Bytes written after the stream's output ended (a reply to a late ping): the connection's own,
     /// stream 0, control.
     Conn(Vec<u8>),
+    /// Owned staged frame buffer drained in `<= PIECE` chunks without re-copying:
+    /// `bytes[cursor..payload_at]` is control (`WIRE_CONTROL`) and `bytes[payload_at..]` is
+    /// payload (`WIRE_PAYLOAD`), or stream 0 `WIRE_CONTROL` when `ended` is true. Consumed bytes
+    /// are wiped as `cursor` advances, and any remaining bytes are wiped on drop.
+    Staged {
+        bytes: Vec<u8>,
+        cursor: usize,
+        payload_at: usize,
+        ended: bool,
+    },
     /// The place of sealed value `slot` (`len` bytes) in the upgrade request: the engine writes it.
     Sealed { slot: u32, len: u32 },
     /// The stream's one end mark.
@@ -106,15 +116,74 @@ enum Item {
 }
 
 impl Item {
-    /// The answer bytes this item's record may take: its bytes plus [`RECORD_OVERHEAD`].
-    fn weight(&self) -> usize {
-        RECORD_OVERHEAD
-            + match self {
-                Item::Write(bytes) | Item::Payload(bytes) | Item::Conn(bytes) => bytes.len(),
-                Item::Head { records, .. } => records.len(),
-                Item::Body { bytes, .. } => bytes.len(),
-                _ => 0,
+    /// How many wire records this item will emit from its current cursor.
+    fn record_count(&self) -> usize {
+        match self {
+            Item::Staged {
+                bytes,
+                cursor,
+                payload_at,
+                ..
+            } => {
+                let ctrl = payload_at.saturating_sub(*cursor);
+                let pay = bytes.len().saturating_sub((*cursor).max(*payload_at));
+                ctrl.div_ceil(PIECE) + pay.div_ceil(PIECE)
             }
+            _ => 1,
+        }
+    }
+
+    /// The answer bytes this item's record(s) may take: its remaining bytes plus [`RECORD_OVERHEAD`]
+    /// per record it will emit.
+    fn weight(&self) -> usize {
+        match self {
+            Item::Staged { bytes, cursor, .. } => {
+                bytes.len().saturating_sub(*cursor) + self.record_count() * RECORD_OVERHEAD
+            }
+            Item::Write(bytes) | Item::Payload(bytes) | Item::Conn(bytes) => {
+                RECORD_OVERHEAD + bytes.len()
+            }
+            Item::Head { records, .. } => RECORD_OVERHEAD + records.len(),
+            Item::Body { bytes, .. } => RECORD_OVERHEAD + bytes.len(),
+            _ => RECORD_OVERHEAD,
+        }
+    }
+
+    /// Write one record from this item. Returns `Ok(true)` when the item is completely drained,
+    /// `Ok(false)` when further chunks remain in this item, or `Err(Full)` with nothing written.
+    fn flush_step(&mut self, out: &mut impl Sink) -> Result<bool, Full> {
+        match self {
+            Item::Staged {
+                bytes,
+                cursor,
+                payload_at,
+                ended,
+            } => {
+                if *cursor >= bytes.len() {
+                    return Ok(true);
+                }
+                let (end, stream, class) = if *cursor < *payload_at {
+                    let end = (*cursor + PIECE).min(*payload_at);
+                    let stream = if *ended { 0 } else { STREAM };
+                    (end, stream, parts::WIRE_CONTROL)
+                } else {
+                    let end = (*cursor + PIECE).min(bytes.len());
+                    if *ended {
+                        (end, 0, parts::WIRE_CONTROL)
+                    } else {
+                        (end, STREAM, parts::WIRE_PAYLOAD)
+                    }
+                };
+                out.part(stream, class, &bytes[*cursor..end])?;
+                wipe_bytes(&mut bytes[*cursor..end]);
+                *cursor = end;
+                Ok(*cursor >= bytes.len())
+            }
+            other => {
+                other.put(out)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Write this item as its record, or `Full` with nothing written.
@@ -123,6 +192,7 @@ impl Item {
             Item::Write(bytes) => out.part(STREAM, parts::WIRE_CONTROL, bytes),
             Item::Payload(bytes) => out.part(STREAM, parts::WIRE_PAYLOAD, bytes),
             Item::Conn(bytes) => out.part(0, parts::WIRE_CONTROL, bytes),
+            Item::Staged { .. } => unreachable!("Item::Staged is flushed via flush_step"),
             Item::Sealed { slot, len } => out.sealed(STREAM, *slot, 0, *len),
             Item::WireEnd { how, arg } => out.end(STREAM, *how, *arg),
             Item::Head { end, records } => out.head(STREAM, *end, records),
@@ -143,8 +213,15 @@ impl Drop for Item {
     /// Bytes for the far end are zeroed however the item goes (written, abandoned at a close, or dropped with
     /// its session): a dialled head can carry credentials.
     fn drop(&mut self) {
-        if let Item::Write(bytes) | Item::Payload(bytes) | Item::Conn(bytes) = self {
-            wipe(bytes);
+        match self {
+            Item::Write(bytes) | Item::Payload(bytes) | Item::Conn(bytes) => wipe(bytes),
+            Item::Staged { bytes, cursor, .. } => {
+                if *cursor < bytes.len() {
+                    wipe_bytes(&mut bytes[*cursor..]);
+                }
+                bytes.clear();
+            }
+            _ => {}
         }
     }
 }
@@ -194,21 +271,34 @@ impl Queue {
         self.items.push_back(item);
     }
 
-    /// Drop the front item: written, or abandoned.
-    fn pop(&mut self) {
-        if let Some(item) = self.items.pop_front() {
-            self.bytes -= item.weight();
+    /// Leave the first record that does not fit, and everything after it, for the next answer.
+    fn flush_into(&mut self, out: &mut impl Sink) {
+        while let Some(front) = self.items.front_mut() {
+            let before = front.weight();
+            match front.flush_step(out) {
+                Ok(true) => {
+                    self.bytes -= before;
+                    self.items.pop_front();
+                }
+                Ok(false) => {
+                    let after = front.weight();
+                    self.bytes -= before - after;
+                }
+                Err(Full) => break,
+            }
         }
         if self.items.is_empty() && self.items.capacity() > QUEUE_ITEMS_SHRINK_CAP {
             self.items.shrink_to(QUEUE_ITEMS_SHRINK_CAP);
         }
     }
 
-    /// Leave the first record that does not fit, and everything after it, for the next answer.
-    fn flush_into(&mut self, out: &mut impl Sink) {
-        while self.items.front().is_some_and(|item| item.put(out).is_ok()) {
-            self.pop();
-        }
+    /// Whether the queue holds more than one record to emit.
+    fn has_multiple_records(&self) -> bool {
+        self.items.len() > 1
+            || self
+                .items
+                .front()
+                .is_some_and(|item| item.record_count() > 1)
     }
 
     /// Queue `wire` for the far end as WRITE records no larger than [`PIECE`]: moved as it is when it is one
@@ -222,17 +312,23 @@ impl Queue {
         }
     }
 
-    /// Queue the control bytes and payload of a message as separate wire parts.
-    fn frame(&mut self, mut wire: Vec<u8>, payload_len: usize) {
+    /// Queue the control bytes and payload of a message as separate wire parts without copying the
+    /// staged buffer.
+    fn frame(&mut self, wire: Vec<u8>, payload_len: usize) {
         if payload_len == 0 {
             self.write(wire);
             return;
         }
+        if wire.is_empty() {
+            return;
+        }
         let payload_at = wire.len() - payload_len;
-        let (control, payload) = wire.split_at(payload_at);
-        self.copy_parts(control, false);
-        self.copy_parts(payload, true);
-        wipe(&mut wire);
+        self.push(Item::Staged {
+            bytes: wire,
+            cursor: 0,
+            payload_at,
+            ended: self.ended,
+        });
     }
 
     fn copy_parts(&mut self, bytes: &[u8], payload: bool) {
@@ -1387,9 +1483,12 @@ impl Session {
             .position(|item| matches!(item, Item::Opened | Item::Sealed { .. }))
             .unwrap_or(self.queue.items.len());
         self.queue.items.truncate(unsent);
-        self.queue
-            .items
-            .retain(|item| matches!(item, Item::Write(_) | Item::Payload(_) | Item::Conn(_)));
+        self.queue.items.retain(|item| {
+            matches!(
+                item,
+                Item::Write(_) | Item::Payload(_) | Item::Conn(_) | Item::Staged { .. }
+            )
+        });
         self.queue.bytes = self.queue.items.iter().map(Item::weight).sum();
         self.close_frame(code, Utf8Bytes::default());
         if !matches!(self.state, State::Open(_)) {
@@ -1417,7 +1516,7 @@ impl Session {
     fn flush_with(&mut self, mut now_ns: impl FnMut() -> u64, out: &mut impl Sink) {
         // A queue that may not fit one answer asks for its wake first: the record is small, and a flush that
         // filled the buffer could not write it afterwards.
-        let wake = self.more || (self.queue.items.len() > 1 && self.queue.bytes > FITS);
+        let wake = self.more || (self.queue.has_multiple_records() && self.queue.bytes > FITS);
         if wake && out.wake_at(now_ns()).is_err() {
             return;
         }
@@ -1457,7 +1556,36 @@ impl Session {
     #[cfg(test)]
     fn take(&mut self) -> Vec<Item> {
         self.queue.bytes = 0;
-        self.queue.items.drain(..).collect()
+        let mut out = Vec::new();
+        for item in self.queue.items.drain(..) {
+            match item {
+                Item::Staged {
+                    ref bytes,
+                    cursor,
+                    payload_at,
+                    ended,
+                } => {
+                    let ctrl_start = cursor.min(payload_at);
+                    for chunk in bytes[ctrl_start..payload_at].chunks(PIECE) {
+                        out.push(if ended {
+                            Item::Conn(chunk.to_vec())
+                        } else {
+                            Item::Write(chunk.to_vec())
+                        });
+                    }
+                    let pay_start = cursor.max(payload_at);
+                    for chunk in bytes[pay_start..].chunks(PIECE) {
+                        out.push(if ended {
+                            Item::Conn(chunk.to_vec())
+                        } else {
+                            Item::Payload(chunk.to_vec())
+                        });
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
     }
 }
 
