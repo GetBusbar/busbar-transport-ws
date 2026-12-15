@@ -175,3 +175,45 @@ fn a_negative_control_the_suite_did_not_catch_is_not_red() {
     assert_eq!(jq(&r, ".controls.negative_control"), "not-red");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn explicit_close_failures_count_as_failed_while_failed_by_client_and_deflate_stay_non_failing() {
+    let dir = std::env::temp_dir().join(format!(
+        "ws-autobahn-report-close-outcomes-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    for (leg, file) in [
+        ("control", "control.json"),
+        ("negative-control", "negative-control.json"),
+    ] {
+        let d = dir.join("reports").join(leg);
+        fs::create_dir_all(&d).expect("leg dir");
+        fs::copy(fixture(file), d.join("index.json")).expect("fixture");
+    }
+    let subject = dir.join("reports").join("subject-signed-drop-in");
+    fs::create_dir_all(&subject).expect("subject dir");
+    fs::write(
+        subject.join("index.json"),
+        r#"{
+  "busbar": {
+    "1.1.1": {"behavior": "OK", "behaviorClose": "OK"},
+    "1.1.2": {"behavior": "OK", "behaviorClose": "FAILED BY CLIENT"},
+    "7.1.1": {"behavior": "OK", "behaviorClose": "FAILED"},
+    "7.1.2": {"behavior": "INFORMATIONAL", "behaviorClose": "UNCLEAN"},
+    "7.1.3": {"behavior": "NON-STRICT", "behaviorClose": "WRONG CODE"},
+    "12.1.1": {"behavior": "UNIMPLEMENTED", "behaviorClose": "UNIMPLEMENTED"},
+    "12.1.2": {"behavior": "UNIMPLEMENTED", "behaviorClose": "FAILED"}
+  }
+}"#,
+    )
+    .expect("subject index");
+    let r = run_report(&dir, "0", "0");
+    // 1.1.1 and 1.1.2 pass; 12.1.1 stays skipped; 7.1.1/7.1.2/7.1.3/12.1.2 fail via behaviorClose.
+    assert_eq!(jq(&r, ".passed"), "2");
+    assert_eq!(jq(&r, ".failed"), "4");
+    assert_eq!(jq(&r, ".skipped"), "1");
+    assert_eq!(jq(&r, ".non_strict | length"), "0");
+    assert_eq!(jq(&r, ".total"), "6");
+    let _ = fs::remove_dir_all(&dir);
+}
