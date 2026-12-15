@@ -129,6 +129,22 @@ fn a_committed_extension_selection_is_refused_before_the_101() {
 }
 
 #[test]
+fn an_upgrade_with_an_extension_offer_is_answered_without_extensions() {
+    let mut lines = good();
+    lines.push(("Sec-WebSocket-Extensions", "permessage-deflate"));
+    let mut s = Session::accept(&Example, Head::of(&head(&lines, &[])), b"", 0).unwrap();
+    let items = s.take();
+    let [Item::Write(wire)] = items.as_slice() else {
+        panic!("one write: {items:?}")
+    };
+    let response = busbar_plugin_sdk::http1::read_response_head(wire, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status, 101);
+    handshake::check_switch(&response, ACCEPT.as_bytes(), &[] as &[&str]).unwrap();
+}
+
+#[test]
 fn bytes_that_rode_in_with_the_head_are_the_first_message() {
     let mut s = Session::accept(
         &Example,
@@ -417,6 +433,25 @@ fn an_ordinary_refusal_after_a_fragment_was_discarded_ends_failed() {
             Item::Write(server_frame(8, &1008u16.to_be_bytes())),
             Item::WireEnd {
                 how: parts::END_FAILED,
+                arg: 0,
+            },
+        ]
+    );
+}
+
+#[test]
+fn an_ordinary_refusal_after_all_body_bytes_were_sent_ends_flush() {
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"whole"])
+        .unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(1, b"whole"));
+    s.emit(&Example, E_REFUSE, 403, &[]).unwrap();
+    assert_eq!(
+        s.take(),
+        [
+            Item::Write(server_frame(8, &1008u16.to_be_bytes())),
+            Item::WireEnd {
+                how: parts::END_FLUSH,
                 arg: 0,
             },
         ]
