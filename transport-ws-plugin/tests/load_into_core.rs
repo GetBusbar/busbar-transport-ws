@@ -143,7 +143,7 @@ fn run_list(work: &Path, plugins: &Path, pin: Option<&str>) -> (bool, String) {
     std::fs::write(
         &config,
         format!(
-            "store: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: true\n{fetch}",
+            "config_version: 1\nstore: {{ module: memory }}\nplugins:\n  enabled: true\n  dir: {}\n  trust:\n    allow_untrusted: true\n{fetch}",
             plugins.display()
         ),
     )
