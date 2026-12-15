@@ -11,7 +11,10 @@
 #   <dir>/subject-signed-drop-in/index.json   the subject (the one admitted signed drop-in image)
 #   --control-rc / --negative-rc              the exit codes of run.sh --control / --negative-control
 #
-# THE MAPPING, one Autobahn `behavior` per case to exactly one bucket:
+# THE MAPPING, one Autobahn case (`behavior` + `behaviorClose`) to exactly one bucket:
+#   behaviorClose FAILED / UNCLEAN / WRONG CODE
+#                                           failed    explicit close failure takes precedence over primary grade
+#                                                     (preference-only `FAILED BY CLIENT` is not a failure)
 #   OK                                      passed
 #   INFORMATIONAL                           skipped   Autobahn's own "no verdict" outcome; neither pass nor fail
 #   UNIMPLEMENTED on 12.* / 13.*            skipped   permessage-deflate (RFC 7692): this transport negotiates no
@@ -59,8 +62,10 @@ done
 # bucket: the cases of an index as {case, behavior, bucket}; an unreadable index has none.
 BUCKETS='
 def deflate: (startswith("12.") or startswith("13."));
-def bucket($case; $b):
-  if $b == "OK" then "passed"
+def failed_close: (. == "FAILED" or . == "UNCLEAN" or . == "WRONG CODE");
+def bucket($case; $b; $close):
+  if ($close | failed_close) then "failed"
+  elif $b == "OK" then "passed"
   elif $b == "NON-STRICT" then "non_strict"
   elif $b == "INFORMATIONAL" then "skipped"
   elif $b == "UNIMPLEMENTED" and ($case | deflate) then "skipped"
@@ -69,7 +74,7 @@ def cases:
   if type == "object" then
     [ to_entries[] | .key as $agent | (.value | if type == "object" then to_entries[] else empty end)
       | { agent: $agent, case: .key, behavior: (.value.behavior // "MISSING"),
-          bucket: bucket(.key; (.value.behavior // "MISSING")) } ]
+          bucket: bucket(.key; (.value.behavior // "MISSING"); .value.behaviorClose) } ]
   else [] end;
 '
 

@@ -6,15 +6,14 @@
 # pass/fail, then (optionally) writes a `verdict.json` in the `busbar.conformance.verdict/1` schema. Shell and
 # jq only (BLD-6: no Python, Node or Go in the repository).
 #
-# THE RULE: any case whose `behavior` is not `OK` is RED, with two exceptions that are Autobahn's own grades:
-# `INFORMATIONAL` (its "no verdict, informational only" cases), and `NON-STRICT`, its acceptable-but-not-strict grade
-# (PM ruling, 1 Dec: our judge follows the suite's own grading). NON-STRICT is never a pass: it is reported by name in
-# its own bucket (`non_strict`), never moves `ok`, and is listed in report.json and the gate row.
+# A `behaviorClose` of `FAILED`, `UNCLEAN`, or `WRONG CODE` makes the case RED regardless of its `behavior`.
+# Otherwise the judge follows Autobahn's primary grade (PM ruling, 1 Dec). `OK` passes, `INFORMATIONAL` carries
+# no verdict, and `NON-STRICT` is listed by name in its own bucket (`non_strict`). Other grades fail except
+# `UNIMPLEMENTED` on the permessage-deflate groups (12.*, 13.*).
 #
-# `UNIMPLEMENTED` IS A THIRD BUCKET, NEITHER PASS NOR FAIL, on the permessage-deflate groups (12.*, 13.*) only.
 # This suite's claim (busbar's `conformance/registry.toml`) is RFC 6455 alone; a peer that never negotiates RFC 7692
-# is correctly scored `UNIMPLEMENTED` there. Those cases are judged, reported by name, and never move `ok`.
-# `UNIMPLEMENTED` on any other case is a failure.
+# is correctly scored `UNIMPLEMENTED` there. Those cases are skipped and reported by name when the close grade
+# does not fail the case.
 #
 # FLOOR: an empty report (no agents, or any agent with zero cases) is RED. An unreadable report is RED.
 #
@@ -26,16 +25,18 @@ set -uo pipefail
 # The judgement, over the parsed report: {ok, total, failures: [...], unimplemented: [...], non_strict: [...]}.
 JUDGE='
 def deflate: (.case | (startswith("12.") or startswith("13.")));
+def failed_close: (.behaviorClose == "FAILED" or .behaviorClose == "UNCLEAN" or .behaviorClose == "WRONG CODE");
+def unimplemented: (.behavior == "UNIMPLEMENTED" and deflate and (failed_close | not));
 def judge:
   (if type == "object" then . else {} end) as $r
   | [ $r | to_entries[] | .key as $a | (.value | if type == "object" then to_entries[] else empty end)
       | { agent: $a, case: .key, behavior: (.value.behavior // "MISSING"),
           duration: .value.duration, behaviorClose: .value.behaviorClose } ] as $all
   | ([ $r[] | (if type == "object" then length else 0 end) == 0 ] | any) as $empty_agent
-  | [ $all[] | select(.behavior == "NON-STRICT") | {agent, case, behavior} ] as $nonstrict
-  | [ $all[] | select(.behavior != "OK" and .behavior != "INFORMATIONAL" and .behavior != "NON-STRICT") ] as $bad
-  | [ $bad[] | select(.behavior == "UNIMPLEMENTED" and deflate) | {agent, case, behavior} ] as $unimpl
-  | [ $bad[] | select((.behavior == "UNIMPLEMENTED" and deflate) | not) ] as $fail
+  | [ $all[] | select(.behavior == "NON-STRICT" and (failed_close | not)) | {agent, case, behavior} ] as $nonstrict
+  | [ $all[] | select(failed_close or (.behavior != "OK" and .behavior != "INFORMATIONAL" and .behavior != "NON-STRICT")) ] as $bad
+  | [ $bad[] | select(unimplemented) | {agent, case, behavior} ] as $unimpl
+  | [ $bad[] | select(unimplemented | not) ] as $fail
   | ($fail + (if ($r | length) == 0 or ($all | length) == 0 or $empty_agent
               then [{ agent: "(none)", case: "(none)", behavior: "EMPTY_REPORT" }] else [] end)) as $f
   | { ok: ($f | length == 0), total: ($all | length), failures: $f, unimplemented: $unimpl, non_strict: $nonstrict };
@@ -50,7 +51,7 @@ judged() {
     jq -c "$JUDGE judge" "$1"
   else
     echo "could not read/parse $1 as a report" >&2
-    echo '{"ok":false,"total":0,"failures":[{"agent":"(none)","case":"(none)","behavior":"UNREADABLE_REPORT"}],"unimplemented":[]}'
+    echo '{"ok":false,"total":0,"failures":[{"agent":"(none)","case":"(none)","behavior":"UNREADABLE_REPORT"}],"unimplemented":[],"non_strict":[]}'
   fi
 }
 
@@ -74,7 +75,10 @@ report() {
   ok="$(jq -r '.ok' <<<"$j")"
   status="$(decide "$armed" "$ok")"
   jq -r '"ws-conformance: \(.total) case(s) judged, \(.failures | length) failure(s), \(.unimplemented | length) unimplemented (not claimed), \(.non_strict | length) non-strict (Autobahn'"'"'s own grade, not a pass)"' <<<"$j"
-  jq -r '.failures[:50][] | "  RED  \(.agent) :: \(.case) -> \(.behavior)" + (if .duration == null then "" else " (\(.duration) ms, close \(.behaviorClose // "?"))" end)' <<<"$j"
+  jq -r '.failures[:50][] | "  RED  \(.agent) :: \(.case) -> \(.behavior)"
+    + (if .duration != null then " (\(.duration) ms, close \(.behaviorClose // "?"))"
+       elif .behaviorClose != null then " (close \(.behaviorClose))"
+       else "" end)' <<<"$j"
   jq -r '.unimplemented[:50][] | "  SKIP \(.agent) :: \(.case) -> \(.behavior) (extension not negotiated, not claimed by this suite)"' <<<"$j"
   jq -r '.non_strict[] | "  NON-STRICT \(.agent) :: \(.case) (Autobahn'"'"'s own acceptable grade: listed, not a pass, not a fail)"' <<<"$j"
   if [ -n "$out" ]; then
@@ -89,8 +93,8 @@ report() {
   [ "$status" = pass ]
 }
 
-# caught <file> <agent>: a recorded echo/UTF-8/message-size case of <agent> FAILED (an unrelated failure, or an
-# unreadable report, does not prove that a negative leg caught its planted defect).
+# caught <file> <agent>: the planted defect must earn a primary FAILED grade on an echo/UTF-8/message-size case
+# of <agent>. A failed close alone is insufficient evidence.
 caught() {
   local j
   j="$(judged "$1")"
@@ -106,12 +110,30 @@ selftest() {
   }
   j() { jq -c "$JUDGE judge" <<<"$1"; }
   holds() { jq -e "$2" <<<"$1" >/dev/null 2>&1; echo $?; }
-  local good bad unimpl
-  good="$(j '{"firefox":{"1.1.1":{"behavior":"OK"},"1.1.2":{"behavior":"INFORMATIONAL"}}}')"
-  check "$(holds "$good" '.ok')" "an all-OK report is accepted" "an all-OK report was refused"
+  local good bad unimpl close_report close_bad
+  good="$(j '{"firefox":{
+    "1.1.1":{"behavior":"OK"},
+    "1.1.2":{"behavior":"OK","behaviorClose":null},
+    "1.1.3":{"behavior":"OK","behaviorClose":"OK"},
+    "1.1.4":{"behavior":"INFORMATIONAL","behaviorClose":"INFORMATIONAL"},
+    "1.1.5":{"behavior":"OK","behaviorClose":"FAILED BY CLIENT"}
+  }}')"
+  check "$(holds "$good" '.ok')" "missing, null, OK, INFORMATIONAL and FAILED BY CLIENT close grades are accepted" \
+    "a non-failing close grade failed the suite"
   bad="$(j '{"firefox":{"1.1.1":{"behavior":"OK"},"2.1.1":{"behavior":"FAILED"}}}')"
   check "$(holds "$bad" '.ok | not')" "a report containing FAILED is refused" "a report containing FAILED was accepted"
-  unimpl="$(j '{"busbar":{"1.1.1":{"behavior":"OK"},"12.1.1":{"behavior":"UNIMPLEMENTED"}}}')"
+  close_report='{"firefox":{
+    "1.1.1":{"behavior":"OK","behaviorClose":"FAILED"},
+    "6.1.1":{"behavior":"INFORMATIONAL","behaviorClose":"UNCLEAN","duration":5},
+    "9.1.1":{"behavior":"NON-STRICT","behaviorClose":"WRONG CODE"},
+    "13.1.1":{"behavior":"UNIMPLEMENTED","behaviorClose":"FAILED"}
+  }}'
+  close_bad="$(j "$close_report")"
+  check "$(holds "$close_bad" '(.ok | not) and (.failures | map([.case, .behaviorClose])) ==
+    [["1.1.1","FAILED"],["6.1.1","UNCLEAN"],["9.1.1","WRONG CODE"],["13.1.1","FAILED"]]
+    and .non_strict == [] and .unimplemented == []')" \
+    "explicit close failures take precedence over the primary grade" "a close failure was missed or assigned to two buckets"
+  unimpl="$(j '{"busbar":{"1.1.1":{"behavior":"OK"},"12.1.1":{"behavior":"UNIMPLEMENTED","behaviorClose":"UNIMPLEMENTED"}}}')"
   check "$(holds "$unimpl" '.ok')" "an UNIMPLEMENTED case does not fail the suite" "an UNIMPLEMENTED case failed the suite"
   check "$(holds "$unimpl" '(.unimplemented | length) == 1 and .unimplemented[0].case == "12.1.1"')" \
     "an UNIMPLEMENTED case is reported by name" "an UNIMPLEMENTED case was not reported in its own bucket"
@@ -137,10 +159,18 @@ selftest() {
   t="$(mktemp -d)"
   printf '%s' '{"broken":{"1.1.2":{"behavior":"FAILED"}}}' >"$t/caught.json"
   printf '%s' '{"broken":{"2.1.1":{"behavior":"FAILED"}},"other":{"1.1.2":{"behavior":"FAILED"}}}' >"$t/missed.json"
+  printf '%s' "$close_report" >"$t/close-bad.json"
   caught "$t/caught.json" broken; rc=$?
   check "$rc" "a FAILED echo case of the broken peer counts as caught" "a FAILED echo case of the broken peer was not counted as caught"
   caught "$t/missed.json" broken; [ $? -ne 0 ]
   check $? "an unrelated or other agent's failure is not counted as caught" "an unrelated or other agent's failure was counted as caught"
+  caught "$t/close-bad.json" firefox; [ $? -ne 0 ]
+  check $? "a close-only failure does not satisfy the negative control" "a close-only failure satisfied the negative control"
+  local summary
+  summary="$(report --report "$t/close-bad.json" --armed true)"; rc=$?
+  [ "$rc" -eq 1 ] && [[ "$summary" == *"RED  firefox :: 1.1.1 -> OK (close FAILED)"* \
+    && "$summary" == *"RED  firefox :: 6.1.1 -> INFORMATIONAL (5 ms, close UNCLEAN)"* ]]
+  check $? "an armed report fails and displays close grades with or without a duration" "the report passed or hid a close failure"
   printf 'not json' >"$t/unreadable.json"
   report --report "$t/unreadable.json" --armed true >/dev/null 2>&1; [ $? -ne 0 ]
   check $? "an unreadable report is refused" "an unreadable report was accepted"
