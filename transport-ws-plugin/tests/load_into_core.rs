@@ -116,13 +116,49 @@ fn pack(plugins: &Path) -> PathBuf {
     out
 }
 
+/// The SHA-256 of `bytes`, lowercase hex, via the system `sha256sum` or `shasum -a 256`.
+fn sha256_bytes(bytes: &[u8]) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+    let spawn = |prog: &str, args: &[&str]| {
+        Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let mut child = match spawn("sha256sum", &[]) {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            spawn("shasum", &["-a", "256"]).expect("run shasum -a 256")
+        }
+        Err(e) => panic!("run sha256sum: {e}"),
+    };
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(bytes)
+        .expect("write bytes to sha256 tool");
+    let output = child.wait_with_output().expect("wait for sha256 tool");
+    assert!(
+        output.status.success(),
+        "sha256 tool failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let hex = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .expect("sha256 hex digest")
+        .to_ascii_lowercase();
+    assert_eq!(hex.len(), 64, "sha256 digest must be 64 hex chars: {hex}");
+    hex
+}
+
 /// The SHA-256 of a file, lowercase hex: what an operator writes as a `plugins.fetch` archive pin.
 fn file_sha256(path: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(std::fs::read(path).expect("read the archive"))
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    sha256_bytes(&std::fs::read(path).expect("read the archive"))
 }
 
 /// `busbar --list-plugins` over a minimal config whose plugins directory is `plugins`: whether the
@@ -233,7 +269,6 @@ fn core_refuses_a_tampered_archive() {
 /// The SHA-256 of the library inside the packed archive, read by the system `tar` (the member that
 /// is this plugin's library file).
 fn packed_library_sha256(archive: &Path) -> String {
-    use sha2::{Digest, Sha256};
     let listing = Command::new("tar")
         .arg("-tzf")
         .arg(archive)
@@ -257,10 +292,7 @@ fn packed_library_sha256(archive: &Path) -> String {
         .output()
         .expect("run tar -xzOf");
     assert!(bytes.status.success(), "extract {member} from the archive");
-    Sha256::digest(&bytes.stdout)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    sha256_bytes(&bytes.stdout)
 }
 
 /// The library core admits is the one that was built for the suite: the packed archive's library

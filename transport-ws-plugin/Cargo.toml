@@ -27,7 +27,6 @@ busbar-transport-ws = { path = "../transport-ws" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-sha2 = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 # THE TEST SEED (`test-seeded`): a fixed handshake key and an all-zero mask on a DIALLED end's frames, so the
