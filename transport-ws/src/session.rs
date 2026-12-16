@@ -478,10 +478,10 @@ impl MaskSource for Masks {
     }
 }
 
-/// The test harness's seed (`test-seeded`; never in a shipped build, where the handshake key and every
-/// frame's mask stay random as RFC 6455 section 5.3 requires): a dial's key is fixed and a dialled end's frames
-/// carry the all-zero mask, so the bytes a scripted dial writes are the same every run.
-#[cfg(feature = "test-seeded")]
+/// The test harness's seed (`test-seeded`; never on in a shipped build, where the handshake key and every
+/// frame's mask stay random as RFC 6455 section 5.3 requires): a seeded dial's key is fixed and its frames
+/// carry the all-zero mask, so the bytes a scripted dial writes are the same every run. A session is seeded
+/// only when `Session::dialled` is built with the feature (or a unit test asks for it).
 mod seeded {
     /// The handshake key a seeded dial sends (RFC 6455 section 1.3's own example).
     pub(super) const KEY: &[u8; crate::handshake::KEY_TEXT_LEN] = b"dGhlIHNhbXBsZSBub25jZQ==";
@@ -626,6 +626,9 @@ struct Dial {
     message: Vec<u8>,
     text: bool,
     in_message: bool,
+    /// The close frame an END, REFUSE or RESET asked for before the 101: the output has ended, so later
+    /// messages are dropped, and the frame goes out as soon as the 101 opens the machine.
+    closed: Option<(CloseCode, Utf8Bytes)>,
 }
 
 impl Drop for Dial {
@@ -680,6 +683,9 @@ pub struct Session {
     more: bool,
     /// The masks a dialled end's frames carry; `None` on an accepted end, whose frames go unmasked.
     masks: Option<Masks>,
+    /// A dialled session under the test seed (`seeded`): its key is fixed and its masks are all zero. Set
+    /// only by a `test-seeded` build's `Session::dialled` (or a unit test); `false` in every shipped build.
+    seeded: bool,
     /// Bytes of the current `ingest` call's input the session will never frame (they follow a close frame or a
     /// failure, or reach a session that reads nothing): not taken. Reset by each `ingest`.
     unframed: usize,
@@ -701,7 +707,6 @@ pub(crate) trait Crypto {
     /// The 16 random bytes of a fresh handshake key.
     fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail>;
     /// Fill `buf` with random bytes (a client frame's masks, RFC 6455 section 5.3).
-    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail>;
 }
 
@@ -716,7 +721,6 @@ impl<H: HostExt> Crypto for H {
     fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail> {
         Ok(self.random::<KEY_BYTES>()?)
     }
-    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail> {
         Ok(self.random_into(buf)?)
     }
@@ -742,6 +746,7 @@ impl Session {
             close_deferred: false,
             more: false,
             masks,
+            seeded: false,
             unframed: 0,
         }
     }
@@ -768,12 +773,21 @@ impl Session {
 
     /// The session of a dialled conn: nothing goes out until `emit(E_HEAD)`.
     pub(crate) fn dialled(max: usize) -> Session {
-        Session::new(State::Idle, max, Some(Masks::default()))
+        Session::dialled_with(max, cfg!(feature = "test-seeded"))
+    }
+
+    /// A dialled session with the test seed on or off. Shipped builds reach it only through
+    /// [`Session::dialled`] (seed off); unit tests drive both the seeded and the host-drawn paths whatever
+    /// features the workspace unifies onto them.
+    fn dialled_with(max: usize, seeded: bool) -> Session {
+        let mut session = Session::new(State::Idle, max, Some(Masks::default()));
+        session.seeded = seeded;
+        session
     }
 
     /// Top the dialled end's mask stock up from the host when it runs low: every call that can write a frame
     /// holds the host, so the machine never reaches for a generator of its own. An accepted end sends unmasked
-    /// frames and draws nothing. The test seed (`test-seeded`) stocks the all-zero mask instead, so a scripted
+    /// frames and draws nothing. A seeded session (`test-seeded`) stocks the all-zero mask instead, so a scripted
     /// dial writes the same bytes every run.
     fn stock(&mut self, h: &impl Crypto) -> Result<(), Fail> {
         let Some(masks) = &self.masks else {
@@ -789,16 +803,12 @@ impl Session {
         stock.at = 0;
         stock.bytes.resize(MASK_STOCK, 0);
         let fresh = &mut stock.bytes[remaining..];
-        #[cfg(not(feature = "test-seeded"))]
-        if let Err(fail) = h.mask_bytes(fresh) {
+        if self.seeded {
+            fresh.fill(0);
+        } else if let Err(fail) = h.mask_bytes(fresh) {
             wipe_bytes(fresh);
             stock.bytes.truncate(remaining);
             return Err(fail);
-        }
-        #[cfg(feature = "test-seeded")]
-        {
-            let _ = h;
-            fresh.fill(0);
         }
         Ok(())
     }
@@ -1088,8 +1098,14 @@ impl Session {
         self.unframed = open.scan.unjudged();
         open.ended = dial.ended;
         self.state = State::Open(open);
-        for (text, bytes) in dial.held.drain(..) {
-            self.send_message(text, bytes)?;
+        if let Some((code, reason)) = dial.closed.take() {
+            // The output ended before the 101 (nothing it held survived that): the close frame it asked for is
+            // this side's first frame.
+            self.close_frame(code, reason);
+        } else {
+            for (text, bytes) in dial.held.drain(..) {
+                self.send_message(text, bytes)?;
+            }
         }
         self.pump(rest);
         Ok(())
@@ -1242,10 +1258,13 @@ impl Session {
                 self.open_request(h, head, body.map(|bytes| (arg, bytes)))?;
             }
             if let Some(bytes) = body {
-                let count_given = !matches!(
-                    &self.state,
-                    State::Open(open) if open.over || open.closing
-                ) && !matches!(&self.state, State::Answered(_) | State::Done);
+                // A message after the output ended (or the inbound frames did) is dropped, not given.
+                let count_given = match &self.state {
+                    State::Open(open) => !(open.over || open.closing),
+                    State::Dialling(dial) => dial.closed.is_none(),
+                    State::Idle => true,
+                    State::Answered(_) | State::Done => false,
+                };
                 self.body(arg, bytes)?;
                 if count_given {
                     self.given = self.given.saturating_add(bytes.len() as u64);
@@ -1344,13 +1363,11 @@ impl Session {
             ));
         }
         let random = h.key_bytes()?;
-        #[cfg(feature = "test-seeded")]
-        let key = {
-            let _ = random;
+        let key = if self.seeded {
             *seeded::KEY
+        } else {
+            handshake::key_text(&random)
         };
-        #[cfg(not(feature = "test-seeded"))]
-        let key = handshake::key_text(&random);
         // The accept is worked out before the request is built: a host that cannot hash leaves no request, which
         // can carry credentials, behind.
         let digest = h.sha1(&handshake::accept_input(&key))?;
@@ -1381,6 +1398,7 @@ impl Session {
             message: Vec::new(),
             text: false,
             in_message: false,
+            closed: None,
         });
         Ok(())
     }
@@ -1391,7 +1409,14 @@ impl Session {
         let fin = flags & msg::FIN != 0;
         let text = flags & msg::TEXT != 0;
         let (message, kind, in_message) = match &mut self.state {
-            State::Dialling(dial) => (&mut dial.message, &mut dial.text, &mut dial.in_message),
+            State::Dialling(dial) => {
+                if dial.closed.is_some() {
+                    wipe_drop(&mut dial.message);
+                    dial.in_message = false;
+                    return Ok(());
+                }
+                (&mut dial.message, &mut dial.text, &mut dial.in_message)
+            }
             State::Open(open) => {
                 if open.over || open.closing {
                     wipe_drop(&mut open.message);
@@ -1454,8 +1479,14 @@ impl Session {
     /// not fail.
     fn close_frame(&mut self, code: CloseCode, reason: Utf8Bytes) {
         let State::Open(open) = &mut self.state else {
-            // A dial whose 101 has not come: what it holds must not go out once the output has ended.
+            // A dial whose 101 has not come: what it holds must not go out once the output has ended, and the
+            // close frame asked for (the first one) waits for the 101 that opens the machine.
             self.drop_unsent();
+            if let State::Dialling(dial) = &mut self.state {
+                if dial.closed.is_none() {
+                    dial.closed = Some((code, reason));
+                }
+            }
             return;
         };
         if open.failed.is_some() {

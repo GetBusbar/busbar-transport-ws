@@ -42,7 +42,6 @@ impl Crypto for Example {
             .unwrap())
     }
     /// A counting pattern, so a test can read which host bytes a frame carries.
-    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, buf: &mut [u8]) -> Result<(), Fail> {
         for (at, byte) in buf.iter_mut().enumerate() {
             *byte = 0xa0 + (at % 16) as u8;
@@ -613,16 +612,12 @@ fn a_dial_the_carrier_ends_before_the_answer_fails() {
 
 /// The host's crypto with a mask draw that fails or must never happen.
 struct HostMasks {
-    #[cfg(not(feature = "test-seeded"))]
     failure: Option<Fail>,
 }
 
 impl HostMasks {
     fn no_masks() -> Self {
-        Self {
-            #[cfg(not(feature = "test-seeded"))]
-            failure: None,
-        }
+        Self { failure: None }
     }
 }
 
@@ -633,7 +628,6 @@ impl Crypto for HostMasks {
     fn key_bytes(&self) -> Result<[u8; KEY_BYTES], Fail> {
         Example.key_bytes()
     }
-    #[cfg(not(feature = "test-seeded"))]
     fn mask_bytes(&self, _: &mut [u8]) -> Result<(), Fail> {
         match &self.failure {
             Some(fail) => Err(fail.clone()),
@@ -655,9 +649,9 @@ fn read_masked(wire: &[u8]) -> ([u8; 4], Vec<u8>) {
     (key, payload)
 }
 
-#[test]
-fn a_dialled_frames_masks_are_the_hosts_bytes_one_fresh_mask_per_frame() {
-    let mut s = Session::dialled(0);
+/// The masks of the two one-message frames a dial (`seeded` or not) writes once its 101 is read.
+fn two_dialled_masks(seeded: bool) -> ([u8; 4], [u8; 4]) {
+    let mut s = Session::dialled_with(0, seeded);
     s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
     s.take();
     s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"one"])
@@ -671,23 +665,43 @@ fn a_dialled_frames_masks_are_the_hosts_bytes_one_fresh_mask_per_frame() {
     assert_eq!(payload, b"one");
     let (second, payload) = read_masked(&wire[6 + 3..]);
     assert_eq!(payload, b"two");
-    #[cfg(not(feature = "test-seeded"))]
-    {
-        // The stock is the host's pattern, taken four bytes a frame in order.
-        assert_eq!(first, [0xa0, 0xa1, 0xa2, 0xa3]);
-        assert_eq!(second, [0xa4, 0xa5, 0xa6, 0xa7]);
-    }
-    #[cfg(feature = "test-seeded")]
-    {
-        // The test seed: the all-zero mask, so a scripted dial writes the same bytes every run.
-        assert_eq!((first, second), ([0; 4], [0; 4]));
-    }
+    (first, second)
 }
 
-#[cfg(not(feature = "test-seeded"))]
+#[test]
+fn a_dialled_frames_masks_are_the_hosts_bytes_one_fresh_mask_per_frame() {
+    // The shipped path, whatever features the workspace unifies onto this test build: the stock is the host's
+    // pattern, taken four bytes a frame in order.
+    let (first, second) = two_dialled_masks(false);
+    assert_eq!(first, [0xa0, 0xa1, 0xa2, 0xa3]);
+    assert_eq!(second, [0xa4, 0xa5, 0xa6, 0xa7]);
+}
+
+#[test]
+fn a_seeded_dials_frames_carry_the_all_zero_mask() {
+    // The test seed: the all-zero mask, so a scripted dial writes the same bytes every run.
+    assert_eq!(two_dialled_masks(true), ([0; 4], [0; 4]));
+}
+
+#[test]
+fn a_seeded_dial_draws_no_masks_and_sends_the_fixed_key() {
+    let host = HostMasks::no_masks();
+    let mut s = Session::dialled_with(0, true);
+    s.emit(&host, E_HEAD, 0, &[&dial_head()]).unwrap();
+    let wire = wire_of(&s.take());
+    let text = String::from_utf8(wire).unwrap();
+    let key = std::str::from_utf8(seeded::KEY).unwrap();
+    assert!(text.contains(&format!("sec-websocket-key: {key}\r\n")));
+}
+
+#[test]
+fn only_a_test_seeded_build_dials_seeded() {
+    assert_eq!(Session::dialled(0).seeded, cfg!(feature = "test-seeded"));
+}
+
 #[test]
 fn a_host_that_cannot_draw_masks_fails_the_dial_never_a_predictable_mask() {
-    let mut s = Session::dialled(0);
+    let mut s = Session::dialled_with(0, false);
     let broken = HostMasks {
         failure: Some(Fail::failed_because(failed::F_UNAVAILABLE, "no entropy")),
     };
@@ -1204,12 +1218,75 @@ fn a_terminal_before_the_101_drops_what_the_dial_holds() {
         items.iter().any(|i| matches!(i, Item::Head { .. })),
         "{items:?}"
     );
+    // The held message never goes out: the reset's close frame is the only thing written.
+    assert_eq!(dialled_close(&items), (1001, Vec::new()));
+}
+
+/// The one thing a dial writes after its 101 when its output ended before it: a masked close frame (stream 0,
+/// behind the end mark), read as its code and reason.
+fn dialled_close(items: &[Item]) -> (u16, Vec<u8>) {
+    let writes: Vec<&Vec<u8>> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Conn(w) => Some(w),
+            Item::Write(_) | Item::Payload(_) | Item::Staged { .. } => {
+                panic!("nothing of the stream's is written after its end: {items:?}")
+            }
+            _ => None,
+        })
+        .collect();
+    let [wire] = writes.as_slice() else {
+        panic!("one close frame: {items:?}")
+    };
+    assert_eq!(wire[0], 0x88, "a close frame: {items:?}");
+    let (_, payload) = read_masked(wire);
+    (
+        u16::from_be_bytes([payload[0], payload[1]]),
+        payload[2..].to_vec(),
+    )
+}
+
+#[test]
+fn a_refusal_before_the_101_sends_its_close_frame_once_the_101_opens_the_conn() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.emit(&Example, E_REFUSE, 403, &[b"denied"]).unwrap();
+    assert_eq!(
+        s.take(),
+        [Item::WireEnd {
+            how: parts::END_FAILED,
+            arg: 0
+        }]
+    );
+    // A message after the output ended is dropped, as an open conn that is closing drops it.
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"late"])
+        .unwrap();
+    assert_eq!(s.given, 0, "a dropped message is not given");
+    s.ingest(&Example, &answer_101()).unwrap();
+    let items = s.take();
     assert!(
-        !items
-            .iter()
-            .any(|i| matches!(i, Item::Conn(_) | Item::Write(_) | Item::Payload(_))),
+        matches!(items.first(), Some(Item::Head { end: false, .. })),
         "{items:?}"
     );
+    // RFC 6455 section 7.4.1 via the README's mapping: a 4xx refusal closes 1008, with its text.
+    assert_eq!(dialled_close(&items), (1008, b"denied".to_vec()));
+    // The close frame went out: the session is closing, so a later message is dropped too.
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"later"])
+        .unwrap();
+    assert!(s.take().is_empty());
+}
+
+#[test]
+fn an_end_before_the_101_sends_close_1000_and_nothing_it_held() {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"held"])
+        .unwrap();
+    s.emit(&Example, E_END, 0, &[]).unwrap();
+    s.ingest(&Example, &answer_101()).unwrap();
+    assert_eq!(dialled_close(&s.take()), (1000, Vec::new()));
 }
 
 #[test]

@@ -236,7 +236,6 @@ pub(crate) fn response(accept: &[u8], respond: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// A fresh handshake key: the base64 of 16 bytes the host drew.
-#[cfg(not(feature = "test-seeded"))]
 pub(crate) fn key_text(random: &[u8; KEY_BYTES]) -> [u8; KEY_TEXT_LEN] {
     let mut key = [0; KEY_TEXT_LEN];
     key.copy_from_slice(base64_encode(random).as_bytes());
