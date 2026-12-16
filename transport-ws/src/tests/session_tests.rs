@@ -118,6 +118,33 @@ fn a_bad_upgrade_is_refused_before_any_write() {
 }
 
 #[test]
+fn a_committed_extension_selection_is_refused_before_the_101() {
+    let mut lines = good();
+    lines.push(("sec-websocket-extensions", "permessage-deflate"));
+    for name in ["sec-websocket-extensions", "Sec-WebSocket-Extensions"] {
+        let bytes = head(&lines, &[(name, "permessage-deflate")]);
+        let fail = Session::accept(&Example, Head::of(&bytes), b"", 0).unwrap_err();
+        assert_eq!(fail.code(), refused::R_INVALID, "selected header {name}");
+    }
+}
+
+#[test]
+fn an_upgrade_with_an_extension_offer_is_answered_without_extensions() {
+    let mut lines = good();
+    lines.push(("Sec-WebSocket-Extensions", "permessage-deflate"));
+    let mut s = Session::accept(&Example, Head::of(&head(&lines, &[])), b"", 0).unwrap();
+    let items = s.take();
+    let [Item::Write(wire)] = items.as_slice() else {
+        panic!("one write: {items:?}")
+    };
+    let response = busbar_plugin_sdk::http1::read_response_head(wire, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status, 101);
+    handshake::check_switch(&response, ACCEPT.as_bytes(), &[] as &[&str]).unwrap();
+}
+
+#[test]
 fn bytes_that_rode_in_with_the_head_are_the_first_message() {
     let mut s = Session::accept(
         &Example,
@@ -370,6 +397,65 @@ fn a_refusal_after_the_101_is_a_close_frame_with_the_status_mapped_and_the_text_
     };
     assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 1011);
     assert_eq!(wire.len(), 2 + 2 + 123, "the reason is cut to 123 bytes");
+}
+
+#[test]
+fn an_ordinary_refusal_with_an_unfinished_body_ends_failed() {
+    for fragment in [b"half".as_slice(), b""] {
+        let mut s = accepted(0);
+        s.emit(&Example, E_BODY, MSG_TEXT, &[fragment]).unwrap();
+        s.emit(&Example, E_REFUSE, 403, &[]).unwrap();
+        assert_eq!(
+            s.take(),
+            [
+                Item::Write(server_frame(8, &1008u16.to_be_bytes())),
+                Item::WireEnd {
+                    how: parts::END_FAILED,
+                    arg: 0,
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn an_ordinary_refusal_after_a_fragment_was_discarded_ends_failed() {
+    let mut s = accepted(4);
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b"half"]).unwrap();
+    let fail = s
+        .emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"!"])
+        .unwrap_err();
+    assert_eq!(fail.code(), failed::F_LIMIT);
+    s.emit(&Example, E_REFUSE, 403, &[]).unwrap();
+    assert_eq!(
+        s.take(),
+        [
+            Item::Write(server_frame(8, &1008u16.to_be_bytes())),
+            Item::WireEnd {
+                how: parts::END_FAILED,
+                arg: 0,
+            },
+        ]
+    );
+}
+
+#[test]
+fn an_ordinary_refusal_after_all_body_bytes_were_sent_ends_flush() {
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"whole"])
+        .unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(1, b"whole"));
+    s.emit(&Example, E_REFUSE, 403, &[]).unwrap();
+    assert_eq!(
+        s.take(),
+        [
+            Item::Write(server_frame(8, &1008u16.to_be_bytes())),
+            Item::WireEnd {
+                how: parts::END_FLUSH,
+                arg: 0,
+            },
+        ]
+    );
 }
 
 #[test]

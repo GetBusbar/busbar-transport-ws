@@ -128,6 +128,7 @@ fn is_framing_or_hop_by_hop(name: &str) -> bool {
 
 /// Read and judge an accepted upgrade's `head` (`ConnInfo::head`, IF §8.7): H_METHOD, H_PATH, H_AUTHORITY,
 /// the request's PAIR*, then H_STATUS(101) and the response lines core supplied (RESPOND PAIR*).
+/// Request extension offers are declined. A committed response cannot select an extension.
 pub(crate) fn read_upgrade(head: Head<'_>) -> Result<Upgrade<'_>, Refuse> {
     const BAD: Refuse = Refuse::Invalid("the head is not well-formed records");
     let mut method = None;
@@ -154,6 +155,9 @@ pub(crate) fn read_upgrade(head: Head<'_>) -> Result<Upgrade<'_>, Refuse> {
             Name::Pair => {
                 let (name, value) = rec.value.pair().map_err(|_| BAD)?;
                 if committed {
+                    if name.eq_ignore_ascii_case(EXTENSIONS) {
+                        return Err(Refuse::Invalid("the 101 selects an unsupported extension"));
+                    }
                     if owned_by_the_101(name) {
                         continue;
                     }

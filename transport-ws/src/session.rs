@@ -1205,10 +1205,10 @@ impl Session {
     /// or RESET, REFUSE (one blob: the text) or CLOSE alone. `arg`: BODY's message flags when BODY is
     /// present, else the lone piece's argument.
     ///
-    /// An ordinary terminal writes its close frame ahead of the end mark. With E_DEFER_CLOSE the mark
-    /// follows the framed output and core chooses the close frame later. Only a complete END may then
-    /// claim END_FLUSH. A reset, refusal, unfinished fragment or unopened upgrade ends failed. A stall reset
-    /// (piece::RESET_STALLED, whose code has bit 31 set) is never deferred.
+    /// An ordinary terminal writes its close frame ahead of the end mark. END and ordinary REFUSE can
+    /// claim END_FLUSH only when all given payload is framed and no fragment is pending. With E_DEFER_CLOSE
+    /// the mark follows the framed output and core chooses the close frame later. A reset or deferred refusal
+    /// ends failed. A stall reset (piece::RESET_STALLED, whose code has bit 31 set) is never deferred.
     pub(crate) fn emit(
         &mut self,
         h: &impl Crypto,
@@ -1234,7 +1234,6 @@ impl Session {
         // ordinary reset that closes 1013 at once, never a deferred one.
         let defer = arg & parts::E_DEFER_CLOSE != 0
             && !(pieces == piece::RESET && arg == piece::RESET_STALLED);
-        let open = |state: &State| matches!(state, State::Open(_));
         if pieces & piece::TOGETHER != 0 && pieces & !piece::TOGETHER == 0 {
             let mut blobs = blobs.iter().copied();
             let head = (pieces & piece::HEAD != 0).then(|| blobs.next().unwrap_or_default());
@@ -1253,15 +1252,7 @@ impl Session {
                 }
             }
             if pieces & piece::END != 0 {
-                let whole = match &self.state {
-                    State::Open(open) => !open.in_message && self.payload_out == self.given,
-                    _ => false,
-                };
-                let how = if whole {
-                    parts::END_FLUSH
-                } else {
-                    parts::END_FAILED
-                };
+                let how = self.output_end();
                 if defer {
                     self.defer_close(how);
                 } else {
@@ -1279,16 +1270,12 @@ impl Session {
             }
             // The neutral status is the low 16 bits; the flags above it state nothing a close frame carries.
             piece::REFUSE => {
-                let refused = open(&self.state);
+                let how = self.output_end();
                 self.close_frame(
                     close_code_of_status(arg & 0xFFFF),
                     cut(blobs.first().copied().unwrap_or_default()),
                 );
-                self.queue.end(if refused {
-                    parts::END_FLUSH
-                } else {
-                    parts::END_FAILED
-                });
+                self.queue.end(how);
             }
             piece::CLOSE => self.farewell(close_code_for(arg)),
             _ => {
@@ -1299,6 +1286,17 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// The end mark for END or ordinary REFUSE, checked before closing can discard unframed payload.
+    fn output_end(&self) -> u32 {
+        if matches!(&self.state, State::Open(open) if !open.in_message)
+            && self.payload_out == self.given
+        {
+            parts::END_FLUSH
+        } else {
+            parts::END_FAILED
+        }
     }
 
     fn defer_close(&mut self, how: u32) {
