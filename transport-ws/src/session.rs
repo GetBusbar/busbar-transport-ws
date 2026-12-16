@@ -1542,7 +1542,7 @@ impl Session {
         self.flush_with(|| h.mono_ns(), out);
     }
 
-    fn flush_with(&mut self, mut now_ns: impl FnMut() -> u64, out: &mut impl Sink) {
+    pub(crate) fn flush_with(&mut self, mut now_ns: impl FnMut() -> u64, out: &mut impl Sink) {
         // A queue that may not fit one answer asks for its wake first: the record is small, and a flush that
         // filled the buffer could not write it afterwards.
         let wake = self.more || (self.queue.has_multiple_records() && self.queue.bytes > FITS);

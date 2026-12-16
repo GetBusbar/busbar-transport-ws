@@ -22,6 +22,7 @@ mod session;
 mod settings;
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::HostExt as _;
 use busbar_plugin_sdk::typed::transport::{
     scheme, Conn, Declare, Emit, Methods, Role, Sides, Sink, Transport, Wire,
 };
@@ -117,13 +118,8 @@ impl Transport for Ws {
         rx: &[u8],
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        // Row 18: the session states what it consumed, first. `Session::ingest` writes nothing to `out`; bytes it
-        // will never frame are not taken, and core closes on the residue. An error owes no TAKEN.
         let h = cx.services();
-        let taken = s.ingest(h, rx)?;
-        parts::taken(out, taken)?;
-        s.flush(h, out);
-        Ok(())
+        ingest_into(h, || h.mono_ns(), s, rx, out)
     }
 
     /// A piece from core. A deferred terminal ends the stream's output here and leaves the connection's
@@ -167,6 +163,21 @@ impl Transport for Ws {
             _ => Err(Fail::refused(refused::R_UNSUPPORTED)),
         }
     }
+}
+
+/// Row 18: the session states what it consumed, first. `Session::ingest` writes nothing to `out`; bytes it
+/// will never frame are not taken, and core closes on the residue. An error owes no TAKEN.
+pub(crate) fn ingest_into(
+    h: &impl session::Crypto,
+    now_ns: impl FnMut() -> u64,
+    s: &mut Session,
+    rx: &[u8],
+    out: &mut impl Sink,
+) -> Result<(), Fail> {
+    let taken = s.ingest(h, rx)?;
+    parts::taken(out, taken)?;
+    s.flush_with(now_ns, out);
+    Ok(())
 }
 
 busbar_plugin_sdk::typed_plugin!(Transport, Ws, former_names: "ws");
