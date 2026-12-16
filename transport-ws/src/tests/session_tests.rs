@@ -283,8 +283,7 @@ fn a_message_core_sends_goes_out_as_one_frame() {
     let mut s = accepted(0);
     s.emit(&Example, E_BODY, MSG_TEXT, &[b"he"]).unwrap();
     assert!(s.take().is_empty(), "held until its last fragment");
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"llo"])
-        .unwrap();
+    say(&mut s, b"llo");
     // A message is its frame header (control) then its payload (payload): together, the frame.
     assert_eq!(wire_of(&s.take()), server_frame(1, b"hello"));
     s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&[1, 2]])
@@ -441,8 +440,7 @@ fn an_ordinary_refusal_after_a_fragment_was_discarded_ends_failed() {
 #[test]
 fn an_ordinary_refusal_after_all_body_bytes_were_sent_ends_flush() {
     let mut s = accepted(0);
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"whole"])
-        .unwrap();
+    say(&mut s, b"whole");
     assert_eq!(wire_of(&s.take()), server_frame(1, b"whole"));
     s.emit(&Example, E_REFUSE, 403, &[]).unwrap();
     assert_eq!(
@@ -497,6 +495,20 @@ fn answer_101() -> Vec<u8> {
     .into_bytes()
 }
 
+/// A dial whose head has gone out and whose queue is drained: the 101 is still owed.
+fn dialled_open() -> Session {
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    s
+}
+
+/// One whole text message from core.
+fn say(s: &mut Session, text: &[u8]) {
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[text])
+        .unwrap();
+}
+
 #[test]
 fn a_dial_writes_its_request_and_opens_stream_one() {
     let mut s = Session::dialled(0);
@@ -517,9 +529,7 @@ fn a_dial_writes_its_request_and_opens_stream_one() {
 
 #[test]
 fn a_dials_101_opens_the_session_and_what_follows_is_frames() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     // An informational answer comes first; the 101 terminator straddles two reads.
     let mut wire = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
     wire.extend_from_slice(&answer_101());
@@ -542,11 +552,8 @@ fn a_dials_101_opens_the_session_and_what_follows_is_frames() {
 
 #[test]
 fn messages_written_before_the_101_go_out_after_it() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"early"])
-        .unwrap();
+    let mut s = dialled_open();
+    say(&mut s, b"early");
     assert!(s.take().is_empty(), "held");
     s.ingest(&Example, &answer_101()).unwrap();
     let items = s.take();
@@ -559,9 +566,7 @@ fn messages_written_before_the_101_go_out_after_it() {
 
 #[test]
 fn a_101_with_the_wrong_accept_fails_the_exchange() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     let bad = String::from_utf8(answer_101())
         .unwrap()
         .replace(ACCEPT, "AAAAAAAAAAAAAAAAAAAAAAAAAAA=");
@@ -571,9 +576,7 @@ fn a_101_with_the_wrong_accept_fails_the_exchange() {
 
 #[test]
 fn a_refused_upgrade_hands_up_its_head_and_body() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(
         &Example,
         b"HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\nretry-after: 7\r\n\r\nnope",
@@ -603,9 +606,7 @@ fn a_refused_upgrade_hands_up_its_head_and_body() {
 
 #[test]
 fn a_dial_the_carrier_ends_before_the_answer_fails() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(&Example, b"HTTP/1.1 101 ").unwrap();
     assert!(s.ingest(&Example, b"").is_err());
 }
@@ -654,10 +655,8 @@ fn two_dialled_masks(seeded: bool) -> ([u8; 4], [u8; 4]) {
     let mut s = Session::dialled_with(0, seeded);
     s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
     s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"one"])
-        .unwrap();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"two"])
-        .unwrap();
+    say(&mut s, b"one");
+    say(&mut s, b"two");
     s.ingest(&Example, &answer_101()).unwrap();
     // Each frame is its header (control) then its masked payload (payload): the wire is both, in order.
     let wire = wire_of(&s.take());
@@ -837,8 +836,7 @@ fn a_dial_with_sealed_values_states_their_places_and_writes_no_byte_of_them() {
 fn a_message_is_header_then_payload_and_the_end_mark_follows_the_close_at_the_engines_end() {
     let mut s = accepted(0);
     s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"hello"])
-        .unwrap();
+    say(&mut s, b"hello");
     let items = s.take();
     assert_eq!(
         items,
@@ -928,8 +926,7 @@ fn deferred_terminals_flush_framed_output_before_core_chooses_the_close() {
     ] {
         for (reason, code) in [(CR_DRAIN, 1012u16), (CR_REVOKED, 1008u16)] {
             let mut s = accepted(0);
-            s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"final"])
-                .unwrap();
+            say(&mut s, b"final");
             let blobs: &[&[u8]] = if terminal == E_REFUSE {
                 &[b"refused"]
             } else {
@@ -1013,11 +1010,8 @@ fn a_deferred_end_cannot_acknowledge_an_unframed_fragment() {
 
 #[test]
 fn a_late_101_cannot_release_messages_after_a_deferred_end() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"held"])
-        .unwrap();
+    let mut s = dialled_open();
+    say(&mut s, b"held");
     s.emit(&Example, E_END, parts::E_DEFER_CLOSE, &[]).unwrap();
     assert_eq!(
         s.take(),
@@ -1037,8 +1031,7 @@ fn a_late_101_cannot_release_messages_after_a_deferred_end() {
 fn a_stall_reset_is_never_read_as_a_deferred_terminal() {
     // RESET_STALLED (0xFFFF_0001) has bit 31 set; it must not be taken for E_DEFER_CLOSE.
     let mut s = accepted(0);
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"final"])
-        .unwrap();
+    say(&mut s, b"final");
     s.take();
     s.emit(&Example, piece::RESET, RESET_STALLED, &[]).unwrap();
     let items = s.take();
@@ -1137,9 +1130,7 @@ fn a_ping_burst_that_outruns_the_mask_stock_pauses_reading_instead_of_failing() 
 
 #[test]
 fn a_text_message_held_before_the_101_is_judged_when_it_is_held() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     let fail = s
         .emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"\xff"])
         .unwrap_err();
@@ -1171,9 +1162,7 @@ fn core_closing_a_dial_whose_request_is_still_queued_writes_no_opened_or_sealed_
 
 #[test]
 fn a_refused_upgrade_in_a_coding_this_transport_cannot_read_still_hands_up_its_head() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(
         &Example,
         b"HTTP/1.1 403 Forbidden\r\ntransfer-encoding: gzip, chunked\r\n\r\n",
@@ -1189,14 +1178,11 @@ fn a_refused_upgrade_in_a_coding_this_transport_cannot_read_still_hands_up_its_h
 
 #[test]
 fn a_fragment_written_before_the_101_is_continued_after_it() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.emit(&Example, E_BODY, MSG_TEXT, &[b"abc"]).unwrap();
     s.ingest(&Example, &answer_101()).unwrap();
     s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"def"])
-        .unwrap();
+    say(&mut s, b"def");
     let wire = wire_of(&s.take());
     let (_, payload) = read_masked(&wire);
     assert_eq!(wire[0], 0x81, "one whole text frame");
@@ -1206,11 +1192,8 @@ fn a_fragment_written_before_the_101_is_continued_after_it() {
 
 #[test]
 fn a_terminal_before_the_101_drops_what_the_dial_holds() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"held"])
-        .unwrap();
+    let mut s = dialled_open();
+    say(&mut s, b"held");
     s.emit(&Example, piece::RESET, 1001, &[]).unwrap();
     s.ingest(&Example, &answer_101()).unwrap();
     let items = s.take();
@@ -1248,9 +1231,7 @@ fn dialled_close(items: &[Item]) -> (u16, Vec<u8>) {
 
 #[test]
 fn a_refusal_before_the_101_sends_its_close_frame_once_the_101_opens_the_conn() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.emit(&Example, E_REFUSE, 403, &[b"denied"]).unwrap();
     assert_eq!(
         s.take(),
@@ -1260,8 +1241,7 @@ fn a_refusal_before_the_101_sends_its_close_frame_once_the_101_opens_the_conn() 
         }]
     );
     // A message after the output ended is dropped, as an open conn that is closing drops it.
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"late"])
-        .unwrap();
+    say(&mut s, b"late");
     assert_eq!(s.given, 0, "a dropped message is not given");
     s.ingest(&Example, &answer_101()).unwrap();
     let items = s.take();
@@ -1272,18 +1252,14 @@ fn a_refusal_before_the_101_sends_its_close_frame_once_the_101_opens_the_conn() 
     // RFC 6455 section 7.4.1 via the README's mapping: a 4xx refusal closes 1008, with its text.
     assert_eq!(dialled_close(&items), (1008, b"denied".to_vec()));
     // The close frame went out: the session is closing, so a later message is dropped too.
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"later"])
-        .unwrap();
+    say(&mut s, b"later");
     assert!(s.take().is_empty());
 }
 
 #[test]
 fn an_end_before_the_101_sends_close_1000_and_nothing_it_held() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"held"])
-        .unwrap();
+    let mut s = dialled_open();
+    say(&mut s, b"held");
     s.emit(&Example, E_END, 0, &[]).unwrap();
     s.ingest(&Example, &answer_101()).unwrap();
     assert_eq!(dialled_close(&s.take()), (1000, Vec::new()));
@@ -1365,9 +1341,7 @@ fn a_refusal_whose_status_is_not_4xx_or_5xx_is_refused_and_sends_nothing() {
 
 #[test]
 fn a_dial_holds_at_most_its_cap_of_messages_before_the_101() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     for _ in 0..MAX_HELD_MESSAGES {
         s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[b"m"])
             .unwrap();
@@ -1472,9 +1446,7 @@ fn an_idle_dial_takes_nothing_of_the_bytes_that_reach_it() {
 #[test]
 fn a_finished_session_takes_nothing_of_the_bytes_that_reach_it() {
     // A refused upgrade whose body is whole ends the session (Done): later bytes are never read.
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(
         &Example,
         b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
@@ -1487,9 +1459,7 @@ fn a_finished_session_takes_nothing_of_the_bytes_that_reach_it() {
 
 #[test]
 fn bytes_behind_a_completed_non_101_answer_are_not_taken() {
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     let answer = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\n\r\nnope";
     let mut input = answer.to_vec();
     input.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
@@ -1553,8 +1523,7 @@ fn emit_body_after_peer_close_returns_ok_while_close_is_queued() {
         .unwrap();
     s.ingest(&Example, &frame(true, 8, &1000u16.to_be_bytes()))
         .unwrap();
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"late"])
-        .unwrap();
+    say(&mut s, b"late");
     let items = s.take();
     assert!(items.contains(&Item::Close { abort: false }));
     assert!(!items
@@ -1760,9 +1729,7 @@ fn flush_writes_wake_after_items_when_under_fits_and_returns_when_wake_does_not_
 #[test]
 fn answered_state_handles_multi_ingest_chunked_close_delimited_bodiless_and_truncated_eof() {
     // 1. Multi-ingest Content-Length with trailing bytes.
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(
         &Example,
         b"HTTP/1.1 403 Forbidden\r\ncontent-length: 10\r\n\r\nhello",
@@ -1784,9 +1751,7 @@ fn answered_state_handles_multi_ingest_chunked_close_delimited_bodiless_and_trun
     assert!(items.contains(&Item::Close { abort: false }));
 
     // 2. Multi-ingest Transfer-Encoding: chunked with trailing bytes.
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(
         &Example,
         b"HTTP/1.1 502 Bad Gateway\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhel",
@@ -1807,9 +1772,7 @@ fn answered_state_handles_multi_ingest_chunked_close_delimited_bodiless_and_trun
     assert!(items.contains(&Item::End));
 
     // 3. Close-delimited body ending cleanly on EOF.
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(&Example, b"HTTP/1.1 500 Err\r\n\r\nabc").unwrap();
     s.ingest(&Example, b"def").unwrap();
     s.ingest(&Example, b"").unwrap();
@@ -1819,9 +1782,7 @@ fn answered_state_handles_multi_ingest_chunked_close_delimited_bodiless_and_trun
 
     // 4. Bodiless 204 and 304 ignore Content-Length and leave trailing bytes untaken.
     for status in ["204 No Content", "304 Not Modified"] {
-        let mut s = Session::dialled(0);
-        s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-        s.take();
+        let mut s = dialled_open();
         let head_bytes = format!("HTTP/1.1 {status}\r\ncontent-length: 5\r\n\r\n");
         let mut wire = head_bytes.as_bytes().to_vec();
         wire.extend_from_slice(b"extra");
@@ -1837,9 +1798,7 @@ fn answered_state_handles_multi_ingest_chunked_close_delimited_bodiless_and_trun
         &b"HTTP/1.1 403 x\r\ncontent-length: 10\r\n\r\nhi"[..],
         b"HTTP/1.1 500 x\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhi",
     ] {
-        let mut s = Session::dialled(0);
-        s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-        s.take();
+        let mut s = dialled_open();
         s.ingest(&Example, resp).unwrap();
         s.ingest(&Example, b"").unwrap();
         let items = s.take();
@@ -1848,9 +1807,7 @@ fn answered_state_handles_multi_ingest_chunked_close_delimited_bodiless_and_trun
     }
 
     // 6. High-water backpressure in State::Answered pauses until timer().
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     let mut huge = format!(
         "HTTP/1.1 500 Err\r\ncontent-length: {}\r\n\r\n",
         HIGH_WATER + 1024
@@ -1975,8 +1932,7 @@ fn close_code_of_reset_emit_errors_queue_write_cut_compaction_and_split_100() {
         s.emit(&Example, 0x1000, 0, &[]).unwrap_err().code(),
         refused::R_INVALID
     );
-    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b""])
-        .unwrap();
+    say(&mut s, b"");
     assert_eq!(wire_of(&s.take()), server_frame(1, b""));
     s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[b""])
         .unwrap();
@@ -2039,9 +1995,7 @@ fn close_code_of_reset_emit_errors_queue_write_cut_compaction_and_split_100() {
     assert!(s.take().is_empty());
 
     // 6. 100 Continue arriving in an earlier ingest than 101.
-    let mut s = Session::dialled(0);
-    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
-    s.take();
+    let mut s = dialled_open();
     s.ingest(&Example, b"HTTP/1.1 100 Continue\r\n\r\n")
         .unwrap();
     assert!(s.take().is_empty());
