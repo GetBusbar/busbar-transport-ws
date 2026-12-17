@@ -1587,13 +1587,14 @@ fn ingest_backpressure_ahead_of_close_and_trailing_bytes_takes_whole_input() {
     let mut input = marked(1);
     input.extend(marked(2));
     input.extend(frame(true, 8, &1000u16.to_be_bytes()));
-    input.extend(frame(true, 1, b"trailing"));
+    let trailing = frame(true, 1, b"trailing");
+    input.extend_from_slice(&trailing);
     let taken = s.ingest(&Example, &input).unwrap();
-    assert_eq!(taken, input.len());
+    assert_eq!(taken, input.len() - trailing.len());
 
     let extra = frame(true, 1, b"extra");
     let taken_extra = s.ingest(&Example, &extra).unwrap();
-    assert_eq!(taken_extra, extra.len());
+    assert_eq!(taken_extra, 0);
 
     s.take();
     s.timer(&Example).unwrap();
@@ -2144,4 +2145,126 @@ fn queue_frame_drains_staged_buffer_without_copying_and_wipes_consumed_chunks() 
     assert_wire_part(out.as_bytes(), STREAM, parts::WIRE_PAYLOAD, &[b'p'; 5]);
     assert!(q.items.is_empty());
     assert_eq!(q.bytes, 0);
+}
+
+#[test]
+fn paused_ingest_bounds_unread_preserves_unjudged_and_throttles_chunked_answered() {
+    // 1. Paused State::Open preserves scan.unjudged() for bytes behind a Close frame,
+    //    allows >HIGH_WATER valid frames under max=0 default ceiling, and fails closed past unread_cap.
+    let mut s = accepted(0);
+    let mut batch = [marked(1), marked(2), marked(3)].concat();
+    let after = frame(true, 1, b"after");
+    let close_and_trail = [frame(true, 8, &1000u16.to_be_bytes()), after.clone()].concat();
+    batch.extend_from_slice(&close_and_trail);
+    let taken = s.ingest(&Example, &batch).unwrap();
+    assert!(s.more);
+    assert_eq!(
+        taken,
+        batch.len() - after.len(),
+        "unjudged trailing bytes behind close frame must remain untaken even while paused"
+    );
+
+    let mut s_unlim = accepted(0);
+    let warmup = [marked(1), marked(2)].concat();
+    assert_eq!(s_unlim.ingest(&Example, &warmup).unwrap(), warmup.len());
+    assert!(s_unlim.more);
+    let valid_over_1m = frame(true, 2, &vec![b'x'; HIGH_WATER + 64 * 1024]);
+    assert_eq!(
+        s_unlim.ingest(&Example, &valid_over_1m).unwrap(),
+        valid_over_1m.len()
+    );
+    assert!(!s_unlim.take().contains(&Item::Reset(1008)));
+
+    let mut s_cap = accepted(HIGH_WATER);
+    assert_eq!(s_cap.ingest(&Example, &warmup).unwrap(), warmup.len());
+    assert!(s_cap.more);
+    let overflow = frame(true, 2, &vec![b'x'; HIGH_WATER + 64 * 1024]);
+    let over_taken = s_cap.ingest(&Example, &overflow).unwrap();
+    assert!(over_taken < overflow.len());
+    let items = s_cap.take();
+    assert!(items.contains(&Item::Reset(1008)));
+
+    // 2. Oversized single ingest past unread_cap fails closed instead of buffering unbounded unread.
+    let mut s = accepted(HIGH_WATER);
+    let mut big = [marked(1), marked(2), marked(3)].concat();
+    big.extend(frame(true, 2, &vec![b'x'; HIGH_WATER + 64 * 1024]));
+    let taken = s.ingest(&Example, &big).unwrap();
+    assert!(taken < big.len());
+    let items = s.take();
+    assert!(items.contains(&Item::Reset(1008)));
+
+    // 2b. Bad UTF-8 / protocol error in the same overflow ingest wins over Policy (1007 / 1002, not 1008)
+    //     and counts unjudged/unread bytes accurately without double-counting overlapping tails.
+    let mut s_bad = accepted(HIGH_WATER);
+    assert_eq!(s_bad.ingest(&Example, &warmup).unwrap(), warmup.len());
+    assert!(s_bad.more);
+    let mut bad_over = frame(true, 2, &vec![b'x'; HIGH_WATER + 64 * 1024]);
+    let bad_frag = frame(false, 1, &[0xff, b'a', b'b']);
+    bad_over.extend_from_slice(&bad_frag);
+    let bad_taken = s_bad.ingest(&Example, &bad_over).unwrap();
+    assert_eq!(bad_taken, 0);
+    assert!(s_bad.take().contains(&Item::Reset(1007)));
+
+    let mut s_proto = accepted(HIGH_WATER);
+    assert_eq!(s_proto.ingest(&Example, &warmup).unwrap(), warmup.len());
+    assert!(s_proto.more);
+    let mut proto_over = frame(true, 2, &vec![b'x'; HIGH_WATER + 64 * 1024]);
+    let mut non_minimal_16 = vec![0x81, 0x80 | 126];
+    non_minimal_16.extend_from_slice(&5u16.to_be_bytes());
+    non_minimal_16.extend_from_slice(&[0x37, 0xfa, 0x21, 0x3d]);
+    non_minimal_16.extend_from_slice(&[
+        b'h' ^ 0x37,
+        b'e' ^ 0xfa,
+        b'l' ^ 0x21,
+        b'l' ^ 0x3d,
+        b'o' ^ 0x37,
+    ]);
+    proto_over.extend_from_slice(&non_minimal_16);
+    assert_eq!(s_proto.ingest(&Example, &proto_over).unwrap(), 0);
+    assert!(s_proto.take().contains(&Item::Reset(1002)));
+
+    // 2c. Unframed overlap: Close + 200 KiB trailing in one unpaused ingest only drops the 200 KiB trailer.
+    let mut s_close_trail = accepted(0);
+    let pre = frame(true, 1, b"ok");
+    let close_f = frame(true, 8, &1000u16.to_be_bytes());
+    let big_trail = vec![b't'; 200 * 1024];
+    let mut combo = Vec::new();
+    combo.extend_from_slice(&pre);
+    combo.extend_from_slice(&close_f);
+    combo.extend_from_slice(&big_trail);
+    let combo_taken = s_close_trail.ingest(&Example, &combo).unwrap();
+    assert_eq!(combo_taken, pre.len() + close_f.len());
+
+    // 3. Paused State::Answered throttles chunked decoding at HIGH_WATER and caps buffered inbound growth.
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    let half = HIGH_WATER / 2 + 1024;
+    let chunk = format!("{half:x}\r\n{}\r\n", "z".repeat(half));
+    let mut chunked_wire = b"HTTP/1.1 500 Err\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    chunked_wire.extend_from_slice(chunk.as_bytes());
+    chunked_wire.extend_from_slice(chunk.as_bytes());
+    chunked_wire.extend_from_slice(b"0\r\n\r\n");
+    s.ingest(&Example, &chunked_wire).unwrap();
+    assert!(s.more, "chunked answered response must pause at HIGH_WATER");
+    s.take();
+    s.timer(&Example).unwrap();
+    assert!(!s.more);
+    assert!(s.take().contains(&Item::End));
+
+    let mut s = Session::dialled(0);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.take();
+    let mut first = format!(
+        "HTTP/1.1 500 Err\r\ncontent-length: {}\r\n\r\n",
+        HIGH_WATER + 1024
+    )
+    .into_bytes();
+    first.resize(first.len() + HIGH_WATER + 1024, b'z');
+    s.ingest(&Example, &first).unwrap();
+    assert!(s.more);
+    let extra = vec![b'y'; HIGH_WATER];
+    assert_eq!(s.ingest(&Example, &extra).unwrap(), 0);
+    let items = s.take();
+    assert!(items.contains(&Item::Reset(1008)));
 }
