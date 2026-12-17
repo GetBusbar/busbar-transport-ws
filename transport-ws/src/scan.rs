@@ -238,7 +238,13 @@ impl TextScan {
                 self.off = true;
             }
         }
-        self.unjudged = if self.bad || self.off { bytes.len() } else { 0 };
+        self.unjudged = if self.protocol_error {
+            start_len.saturating_sub(self.feed_limit)
+        } else if self.bad || self.off {
+            bytes.len()
+        } else {
+            0
+        };
     }
 
     /// How many bytes of the last `feed` lie past the point where the scan stopped: bytes the machine will never

@@ -835,6 +835,18 @@ impl Session {
                 self.answer()?;
             }
             State::Answered(answered) => {
+                let over = self.more
+                    && self.queue.bytes >= HIGH_WATER
+                    && !bytes.is_empty()
+                    && answered.inbound.len().saturating_add(bytes.len()) > HIGH_WATER;
+                if over {
+                    self.more = false;
+                    self.unframed = bytes.len();
+                    wipe_deque(&mut answered.inbound);
+                    self.state = State::Done;
+                    self.queue.finish(Some(CloseCode::Policy), true);
+                    return Ok(0);
+                }
                 answered.inbound.extend(bytes);
                 answered.ended |= bytes.is_empty();
                 self.answered_body();
@@ -848,6 +860,11 @@ impl Session {
     /// holds, until the queue is over its high-water mark: each is queued as fragments where the machine put it,
     /// what the machine owes the far end is queued behind them, and the end of the frames is settled.
     fn pump(&mut self, bytes: &[u8]) {
+        let unread_cap = if self.max == 0 {
+            64 << 20
+        } else {
+            self.max.max(HIGH_WATER).saturating_add(16)
+        };
         let State::Open(open) = &mut self.state else {
             return;
         };
@@ -940,17 +957,39 @@ impl Session {
         // What the machine owes the far end (a pong, the echo of a close) goes out now; a flush that finds the
         // connection gone has no one to tell.
         let _ = open.ws.flush(&mut wire);
+        let unjudged_after_feed = bytes.len() - feed.len();
+        let unjudged_in_feed = self.unframed.saturating_sub(unjudged_after_feed);
+        let tail_unframed =
+            unjudged_after_feed + unjudged_in_feed.max(wire.unread.len().min(feed.len()));
         if ended {
             // The machine read its last frame: what it left unread is never framed.
-            self.unframed = self.unframed.max(wire.unread.len());
-        } else {
-            // Any unconsumed suffix stays buffered in `open.unread` (or `open.ws`), so `ingest` took it all.
-            self.unframed = 0;
+            self.unframed = tail_unframed.min(bytes.len());
         }
+        // When `!ended` (paused at high-water), keep `self.unframed` from `open.scan.unjudged()` intact
+        // so trailing bytes behind a bad byte or close frame remain untaken.
         self.more &= !ended;
         let remaining = wire.unread.len();
         let consumed = unread_len - remaining;
-        if self.more && remaining > 0 {
+        if self.more && remaining > unread_cap {
+            // Unread backlog past the connection ceiling even after pausing: fail closed and drop,
+            // preserving any 1002/1007 verdict already diagnosed in the scan.
+            open.failed = Some(if open.scan.protocol_error {
+                CloseCode::Protocol
+            } else if open.scan.bad {
+                CloseCode::Invalid
+            } else {
+                CloseCode::Policy
+            });
+            ended = true;
+            self.more = false;
+            self.unframed = tail_unframed.min(bytes.len());
+            wipe(&mut held);
+            if held.capacity() > UNREAD_SHRINK_CAP {
+                held.shrink_to(UNREAD_SHRINK_CAP);
+            }
+            open.unread = held;
+            open.unread_pos = 0;
+        } else if self.more && remaining > 0 {
             if held_pos >= held.len() {
                 open.unread = wire.unread.to_vec();
                 open.unread_pos = 0;
@@ -1131,14 +1170,37 @@ impl Session {
             return;
         }
         let mut body = Vec::new();
+        let room = HIGH_WATER.saturating_sub(self.queue.bytes);
         // `Some(whole)` once the body ended: at its declared end, or short of it.
         let finished = if let Some(decoder) = a.chunked.as_mut() {
-            match decoder.feed(&mut a.inbound, &mut body) {
-                None if a.ended && a.inbound.is_empty() => Some(false),
-                fed => fed,
+            let mut chunk_buf = VecDeque::new();
+            let mut fed = None;
+            loop {
+                if !a.inbound.is_empty() && body.len() < room {
+                    let take = (room - body.len()).clamp(64, PIECE).min(a.inbound.len());
+                    chunk_buf.extend(a.inbound.drain(..take));
+                }
+                match decoder.feed(&mut chunk_buf, &mut body) {
+                    Some(whole) => {
+                        fed = Some(whole);
+                        break;
+                    }
+                    None if a.inbound.is_empty() => {
+                        if a.ended && chunk_buf.is_empty() {
+                            fed = Some(false);
+                        }
+                        break;
+                    }
+                    None if body.len() >= room => break,
+                    None => {}
+                }
             }
+            for b in chunk_buf.iter().rev().copied() {
+                a.inbound.push_front(b);
+            }
+            wipe_deque(&mut chunk_buf);
+            fed
         } else {
-            let room = HIGH_WATER.saturating_sub(self.queue.bytes);
             let avail = a.inbound.len();
             let take = a
                 .left
