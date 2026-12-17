@@ -1497,6 +1497,56 @@ fn bytes_behind_a_protocol_failure_are_not_taken() {
 }
 
 #[test]
+fn ws_ingest_adapter_emits_actual_taken_on_residue() {
+    let first_record_is_taken = |out: &Reply| {
+        busbar_plugin_sdk::records::Records::new(out.as_bytes())
+            .next()
+            .expect("at least one record")
+            .expect("well framed")
+            .tag
+            == 0x0121
+    };
+
+    // Accepted session: close frame followed by residue takes only the close frame, then 0.
+    let mut s = accepted(0);
+    let close = frame(true, 8, &[0x03, 0xe8]);
+    let mut input = close.clone();
+    input.extend(frame(true, 1, b"after"));
+    let mut out = Reply::new();
+    crate::ingest_into(&Example, || 1_000_000_000, &mut s, &input, &mut out).unwrap();
+    assert!(first_record_is_taken(&out));
+    assert_eq!(taken_of(&out), [(close.len() as u32, 0)]);
+    assert!(close.len() < input.len());
+
+    let mut out = Reply::new();
+    let later = frame(true, 1, b"later");
+    crate::ingest_into(&Example, || 1_000_000_000, &mut s, &later, &mut out).unwrap();
+    assert!(first_record_is_taken(&out));
+    assert_eq!(taken_of(&out), [(0, 0)]);
+
+    // Idle dial before emit(E_HEAD) consumes 0 bytes.
+    let mut idle = Session::dialled(0);
+    let early = server_frame(1, b"early");
+    let mut out = Reply::new();
+    crate::ingest_into(&Example, || 1_000_000_000, &mut idle, &early, &mut out).unwrap();
+    assert!(first_record_is_taken(&out));
+    assert_eq!(taken_of(&out), [(0, 0)]);
+
+    // Completed non-101 answer followed by pipelined bytes takes only the answer.
+    let mut dial = Session::dialled(0);
+    dial.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    dial.take();
+    let answer = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\n\r\nnope";
+    let mut rx = answer.to_vec();
+    rx.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
+    let mut out = Reply::new();
+    crate::ingest_into(&Example, || 1_000_000_000, &mut dial, &rx, &mut out).unwrap();
+    assert!(first_record_is_taken(&out));
+    assert_eq!(taken_of(&out), [(answer.len() as u32, 0)]);
+    assert!(answer.len() < rx.len());
+}
+
+#[test]
 fn an_empty_leading_text_fragment_keeps_its_text_kind_and_unfinished_end_fails() {
     let mut s = accepted(0);
     s.emit(&Example, E_BODY, MSG_TEXT, &[b""]).unwrap();
