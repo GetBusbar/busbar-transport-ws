@@ -22,7 +22,7 @@ The plugin is a framer. Busbar core owns the listener, the sockets and TLS, and 
   - exactly one valid `sec-websocket-key`
   - a host
 
-  It then answers `101` with its own `sec-websocket-accept`, computed with SHA-1 from the host. It also adds the response lines core supplies, such as `sec-websocket-protocol`.
+  It then answers `101` with its own `sec-websocket-accept`, computed with SHA-1 from the host. It also adds the response lines core supplies, such as `sec-websocket-protocol`. A selection must name exactly one subprotocol the client offered.
 - **Refusals:** a refusal before the `101` is the HTTP transport's status response. After the `101`, core's refusal becomes a close frame: a 4xx refusal becomes close code `1008`, and a 5xx refusal becomes `1011`.
 - **Client dial:** the plugin adds exactly four handshake lines to the head core signed:
   - `upgrade`
@@ -30,14 +30,9 @@ The plugin is a framer. Busbar core owns the listener, the sockets and TLS, and 
   - `sec-websocket-version`
   - a fresh `sec-websocket-key` from the host
 
-  It then checks the answer's accept value. If the answer selects a subprotocol, it must be one the head offered. The dial offers ALPN `http/1.1`. The accepted side advertises no ALPN.
+  It then checks the answer's accept value. If the answer selects a subprotocol, it must be one the head offered. Sealed subprotocol offers are refused because the plugin cannot check the selection. The dial offers ALPN `http/1.1`. The accepted side advertises no ALPN.
 - **Extensions:** the plugin negotiates no WebSocket extensions, including `permessage-deflate`. A dial whose head requests an extension is refused, and so is a `101` that selects one.
-- **Message ceiling:** a single limit bounds three things:
-  - a complete incoming message
-  - each individual incoming frame
-  - outgoing messages
-
-  An incoming frame is never larger than 1 GiB whatever the ceiling, so a larger message arrives in several frames.
+- **Message ceiling:** the configured limit applies to complete incoming and outgoing application messages, including all fragments. Each data frame is also limited to 1 GiB. The sender splits larger messages into continuation frames. Control frames have an independent 125-byte payload limit, even when the message ceiling is smaller.
 - **Randomness and digests:** the handshake key, the SHA-1 digest and the frame masks all come from the host. No crate in this plugin supplies them.
 - **Errors:** `7160` means the settings were refused: an unknown key, or a ceiling that is not an unsigned integer of at least 1. It comes back as a configuration refusal. See [`docs/diagnostics.json`](docs/diagnostics.json).
 - **Safety:** the plugin's code contains no `unsafe`. The only `unsafe` token in the image is inside the SDK's `export!` macro in the cdylib crate.
@@ -59,7 +54,7 @@ The plugin has one setting, the message ceiling. Core takes the top-level `limit
 
 | Setting (plugin settings key) | Type | Default | Description |
 |---|---|---|---|
-| `limits.request_body_max_bytes` | unsigned integer, ≥ 1 | `33554432` (32 MiB) | Optional. The largest incoming message and incoming frame, and the largest outgoing message. |
+| `limits.request_body_max_bytes` | unsigned integer, ≥ 1 | `33554432` (32 MiB) | Optional. Maximum application message size in either direction. Data frames are capped at 1 GiB. Control frames have a separate 125-byte limit. |
 
 The settings document is a JSON object with at most this one optional key. An empty document or `{}` uses the default. The plugin refuses the following with error `7160`:
 

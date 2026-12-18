@@ -113,6 +113,13 @@ fn is_handshake_name(name: &str) -> bool {
         .any(|own| name.eq_ignore_ascii_case(own))
 }
 
+fn protocols(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+    value
+        .split(|&b| b == b',')
+        .map(<[u8]>::trim_ascii)
+        .filter(|token| !token.is_empty())
+}
+
 fn is_framing_or_hop_by_hop(name: &str) -> bool {
     [
         CONTENT_LENGTH,
@@ -138,6 +145,8 @@ pub(crate) fn read_upgrade(head: Head<'_>) -> Result<Upgrade<'_>, Refuse> {
     let mut version: Option<&[u8]> = None;
     let mut versions = 0_usize;
     let (mut upgrade, mut connection) = (false, false);
+    let mut offered = Vec::new();
+    let mut selected = false;
     let mut committed = false;
     let mut respond = Vec::new();
     for rec in head.fields() {
@@ -166,7 +175,21 @@ pub(crate) fn read_upgrade(head: Head<'_>) -> Result<Upgrade<'_>, Refuse> {
                             "a response line core supplied is not well-formed",
                         ));
                     }
+                    if name.eq_ignore_ascii_case(SUBPROTOCOL) {
+                        let one = value.trim_ascii();
+                        if selected
+                            || !std::str::from_utf8(one).is_ok_and(is_token)
+                            || !offered.contains(&one)
+                        {
+                            return Err(Refuse::Invalid(
+                                "the 101 must select a single offered subprotocol",
+                            ));
+                        }
+                        selected = true;
+                    }
                     respond.push((name, value));
+                } else if name.eq_ignore_ascii_case(SUBPROTOCOL) {
+                    offered.extend(protocols(value));
                 } else if name.eq_ignore_ascii_case(UPGRADE) {
                     upgrade = upgrade || lists_token(value, crate::UPGRADE_WORD);
                 } else if name.eq_ignore_ascii_case(CONNECTION) {
@@ -285,6 +308,7 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<Vec<u8>>
                     || is_handshake_name(name)
                     || is_framing_or_hop_by_hop(name)
                     || name.eq_ignore_ascii_case(HOST)
+                    || name.eq_ignore_ascii_case(SUBPROTOCOL)
                 {
                     return Err(bad());
                 }
@@ -315,12 +339,7 @@ pub(crate) fn request(head: &[u8], key: &[u8]) -> Result<(Vec<Seg>, Vec<Vec<u8>>
                     hosts += 1;
                 }
                 if name.eq_ignore_ascii_case(SUBPROTOCOL) {
-                    for token in value.split(|&b| b == b',') {
-                        let token = token.trim_ascii();
-                        if !token.is_empty() {
-                            offered.push(token.to_vec());
-                        }
-                    }
+                    offered.extend(protocols(value).map(<[u8]>::to_vec));
                 }
                 pairs.push((name, value));
             }

@@ -58,10 +58,26 @@ fn without(name: &str) -> Vec<(&'static str, &'static str)> {
 
 #[test]
 fn a_good_upgrade_is_read_with_its_key_and_the_supplied_lines() {
-    let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
+    let mut lines = good();
+    lines.push(("Sec-WebSocket-Protocol", "one"));
+    lines.push(("sec-websocket-protocol", "two, chat\t"));
+    let bytes = head(&lines, &[("sec-websocket-protocol", "chat")]);
     let upgrade = read_upgrade(&bytes).expect("a good upgrade");
     assert_eq!(&upgrade.key[..], KEY.as_bytes());
     assert_eq!(upgrade.respond, [("sec-websocket-protocol", &b"chat"[..])]);
+}
+
+#[test]
+fn the_101_can_select_only_one_offered_protocol() {
+    let mut lines = good();
+    let chat = ("sec-websocket-protocol", "chat");
+    assert!(read_upgrade(&head(&lines, &[chat])).is_err());
+    lines.push(("sec-websocket-protocol", "chat, other, bad token"));
+    for value in ["Chat", "unknown", "chat, other", "", "bad token"] {
+        assert!(read_upgrade(&head(&lines, &[("Sec-WebSocket-Protocol", value)])).is_err());
+    }
+    assert!(read_upgrade(&head(&lines, &[chat, ("Sec-WebSocket-Protocol", "other")])).is_err());
+    assert!(read_upgrade(&head(&lines, &[])).is_ok());
 }
 
 #[test]
@@ -757,8 +773,14 @@ fn request_validation_and_sealed_query_edge_cases() {
     assert_eq!(segs[2], Seg::Bytes(b"&k2=".to_vec()));
     assert_eq!(segs[3], Seg::Sealed { slot: 1, len: 5 });
 
-    // Non-UTF-8, non-token, or HANDSHAKE_NAMES in SealedPair are refused.
-    for bad_name in [&b"\xff"[..], b"bad name", b"Upgrade", b"sec-websocket-key"] {
+    // Sealed offers cannot be checked against a selection in the 101.
+    for bad_name in [
+        &b"\xff"[..],
+        b"bad name",
+        b"Upgrade",
+        b"sec-websocket-key",
+        b"Sec-WebSocket-Protocol",
+    ] {
         let mut r = Reply::new();
         r.put_text(tag::H_METHOD, "GET").unwrap();
         r.put_text(tag::H_PATH, "/ws").unwrap();

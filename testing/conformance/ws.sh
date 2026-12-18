@@ -64,12 +64,25 @@ reason_of() {
   return 0
 }
 # report.json (busbar.conformance.report/1): counts and controls from Autobahn's own index.json files, always written.
+report_rc=0
 bash "$repo/testing/ws-conformance/bin/report.sh" --reports "$WS_REPORTS_DIR" --out "$CONFORMANCE_OUT/report.json" \
   --control-rc "$c_rc" --negative-rc "$n_rc" --mutant-rc "$m_rc" --instrument-id "${instrument_id:-}" \
-  || say "report.json was not written"
+  || report_rc=$?
 ss="$(status_of subject)"
 why=""
 add() { why="${why:+$why; }$1"; }
+if [ "$report_rc" -ne 0 ]; then
+  add "report.json generation failed (exit $report_rc)"
+elif ! jq -se --argjson rc "$s_rc" '
+  length == 1 and (.[0] |
+    .schema == "busbar.conformance.report/1" and .suite.name == "autobahn-testsuite"
+    and ([.total, .passed, .failed, .skipped] | all(type == "number" and . >= 0 and . == floor))
+    and (.non_strict | type == "array") and .total == .passed + .failed + (.non_strict | length)
+    and ($rc != 0 or (.total > 0 and .failed == 0))
+    and (.controls | [.control, .negative_control, .mutant] | all(type == "string" and length > 0)))' \
+    "$CONFORMANCE_OUT/report.json" >/dev/null; then
+  add "report.json is missing or invalid"
+fi
 [ "$tools_rc" -eq 0 ] || add "pinned offline Autobahn instrument or runner tools unavailable (exit $tools_rc)"
 # Ruling #39.2 (PM): the subject verdict is graded from the SUBJECT leg alone. The control, negative control and the mutant
 # (a negative control: corrupting echo MUST be caught) are control health only: their states go into report.json "controls"

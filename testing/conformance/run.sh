@@ -394,7 +394,27 @@ export CONF_HEAD="${MODERNCI_COMMIT:-$actual_head}"
 # busbar itself carries no .busbar-ref: its core suites judge this checkout, so the pin is HEAD.
 if [ -f .busbar-ref ]; then
   sdk_pin="$(awk '{print $1; exit}' .busbar-ref)"
-  [[ "$sdk_pin" =~ ^[0-9a-f]{40}$ ]] || { say ".busbar-ref field 1 is not a full sha: '$sdk_pin'"; exit 2; }
+  if ! [[ "$sdk_pin" =~ ^[0-9a-f]{40}$ ]]; then
+    # Resolve an SDK tag offline. Only the SDK's own locked source for this tag can supply the pin.
+    sdk_pin="$(python3 -I - "$sdk_pin" <<'PYTAG'
+import re, sys, tomllib, urllib.parse
+tag = sys.argv[1]
+with open("Cargo.toml", "rb") as stream:
+    sdk = tomllib.load(stream)["workspace"]["dependencies"]["busbar-plugin-sdk"]
+with open("Cargo.lock", "rb") as stream:
+    sources = [p.get("source", "") for p in tomllib.load(stream)["package"]
+               if p["name"] == "busbar-plugin-sdk"]
+if not tag or sdk.get("tag") != tag or len(sources) != 1:
+    raise SystemExit("expected one locked busbar-plugin-sdk matching the SDK tag")
+source, _, revision = sources[0].partition("#")
+url, _, query = source.partition("?")
+if (url != "git+" + sdk["git"] or urllib.parse.parse_qsl(query, keep_blank_values=True) != [("tag", tag)]
+        or not re.fullmatch("[0-9a-f]{40}", revision)):
+    raise SystemExit("locked busbar-plugin-sdk source does not match the SDK tag")
+print(revision)
+PYTAG
+)" || exit 2
+  fi
   pin="${BUSBAR_ADMISSION_CORE_REVISION:-}"
   [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || { say "BUSBAR_ADMISSION_CORE_REVISION must select the exact assembled host; .busbar-ref selects only its SDK"; exit 2; }
 else

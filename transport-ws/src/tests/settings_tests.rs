@@ -21,6 +21,14 @@ fn the_ceiling_is_read_as_an_unsigned_integer() {
         4096
     );
     assert_eq!(
+        load(br#"{"limits.request_body_max_bytes": 1048576.0}"#).unwrap(),
+        1_048_576
+    );
+    assert_eq!(
+        load(br#"{"limits.request_body_max_bytes": 1e6}"#).unwrap(),
+        1_000_000
+    );
+    assert_eq!(
         load(br#"{"limits.request_body_max_bytes": 18446744073709551615}"#).unwrap(),
         usize::try_from(u64::MAX).unwrap_or(usize::MAX)
     );
@@ -32,8 +40,11 @@ fn unknown_keys_null_zero_and_non_integers_are_refused_with_the_plugins_number()
         &br#"{"other": 1}"#[..],
         br#"{"limits.request_body_max_bytes": null}"#,
         br#"{"limits.request_body_max_bytes": 0}"#,
+        br#"{"limits.request_body_max_bytes": 0.0}"#,
         br#"{"limits.request_body_max_bytes": -1}"#,
+        br#"{"limits.request_body_max_bytes": -1.0}"#,
         br#"{"limits.request_body_max_bytes": 1.5}"#,
+        br#"{"limits.request_body_max_bytes": 1e20}"#,
         br#"{"limits.request_body_max_bytes": "9"}"#,
         br#"{"limits.request_body_max_bytes": 1, "limits.request_body_max_bytes": 9}"#,
         b"[]",

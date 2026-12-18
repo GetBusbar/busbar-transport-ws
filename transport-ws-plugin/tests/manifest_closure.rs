@@ -33,20 +33,32 @@ fn repo_name(url: &str) -> &str {
 #[test]
 fn no_manifest_depends_on_another_plugin_repository() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut manifests = vec![root.join("Cargo.toml")];
-    for entry in fs::read_dir(&root).expect("read the workspace root") {
-        let member = entry.expect("entry").path().join("Cargo.toml");
-        if member.is_file() {
-            manifests.push(member);
-        }
-    }
-    assert!(
-        manifests.len() >= 3,
-        "the workspace root and its members are read"
+    let workspace = fs::read_to_string(root.join("Cargo.toml")).expect("read workspace manifest");
+    // The workspace lists literal member paths. Fail on unsupported syntax rather than skipping it.
+    let members = workspace
+        .split_once("\n[workspace]")
+        .expect("workspace table")
+        .1
+        .split_once("\nmembers = [")
+        .expect("workspace members")
+        .1
+        .split_once(']')
+        .expect("end of member list")
+        .0
+        .trim()
+        .trim_end_matches(',');
+    let members: Vec<String> =
+        sonic_rs::from_str(&format!("[{members}]")).expect("literal workspace member paths");
+    assert!(!members.is_empty(), "expected workspace members");
+    let manifests = std::iter::once(root.join("Cargo.toml")).chain(
+        members
+            .iter()
+            .map(|path| root.join(path).join("Cargo.toml")),
     );
     let mut offending = Vec::new();
-    for manifest in &manifests {
-        let text = fs::read_to_string(manifest).expect("read a manifest");
+    for manifest in manifests {
+        let text = fs::read_to_string(&manifest)
+            .unwrap_or_else(|err| panic!("{}: {err}", manifest.display()));
         for url in git_urls(&text) {
             let name = repo_name(&url);
             if name.starts_with("busbar-") {
