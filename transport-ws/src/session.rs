@@ -22,7 +22,8 @@ use busbar_plugin_sdk::http1::{self, BadFraming, Dechunk, ResponseHead};
 use busbar_plugin_sdk::typed::transport::{close, msg, Head, HeadBuf, HeadWrite, Sink};
 use busbar_plugin_sdk::typed::Full;
 use tungstenite::error::ProtocolError;
-use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
+use tungstenite::protocol::frame::Frame;
 use tungstenite::protocol::{CloseFrame, MaskSource, Role, WebSocketConfig, WebSocketContext};
 use tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes};
 
@@ -431,7 +432,7 @@ impl Write for Wire<'_> {
 const MASK_STOCK: usize = 4096;
 
 /// The stock level in bytes under which the next call tops it up: 2048 bytes (512 frame masks at 4 bytes
-/// per mask); a call that sends more than this fails closed rather than draw from nothing.
+/// per mask). Long messages also replenish the stock between continuation frames.
 const MASK_LOW: usize = 2048;
 
 /// The mask bytes a read is started with at least: a pong (or the echo of a close) it may send, the flush
@@ -544,7 +545,8 @@ fn failure_code(e: &WsError) -> CloseCode {
 
 /// `text` cut to at most [`REASON_MAX`] bytes at a character boundary.
 fn cut(text: &[u8]) -> Utf8Bytes {
-    let text = String::from_utf8_lossy(text);
+    // A scalar starting before the cutoff may need three more bytes to decode.
+    let text = String::from_utf8_lossy(&text[..text.len().min(REASON_MAX + 3)]);
     text[..text.floor_char_boundary(REASON_MAX)].into()
 }
 
@@ -610,6 +612,30 @@ impl Drop for Open {
     }
 }
 
+/// A complete message. Validate text once, before staging or splitting it across frames.
+struct Outbound {
+    kind: Data,
+    bytes: Vec<u8>,
+}
+
+impl Outbound {
+    fn new(text: bool, bytes: Vec<u8>) -> Result<Self, Fail> {
+        let kind = if text { Data::Text } else { Data::Binary };
+        let message = Self { kind, bytes };
+        if text && std::str::from_utf8(&message.bytes).is_err() {
+            return Err(not_utf8());
+        }
+        Ok(message)
+    }
+}
+
+impl Drop for Outbound {
+    fn drop(&mut self) {
+        // A successful send takes the buffer. Wipe any rejected or abandoned message.
+        wipe(&mut self.bytes);
+    }
+}
+
 /// A dialled conn whose upgrade request went out and whose answer is not whole.
 struct Dial {
     /// The `sec-websocket-accept` the 101 must carry, and the subprotocols the request offered.
@@ -620,8 +646,8 @@ struct Dial {
     /// The first unchecked start position for the head's four-byte terminator.
     search_from: usize,
     ended: bool,
-    /// Whole messages written before the 101: (text, bytes), and their total payload bytes.
-    held: Vec<(bool, Vec<u8>)>,
+    /// Whole messages written before the 101, and their total payload bytes.
+    held: Vec<Outbound>,
     held_bytes: usize,
     message: Vec<u8>,
     text: bool,
@@ -636,9 +662,6 @@ impl Drop for Dial {
     fn drop(&mut self) {
         wipe(&mut self.seen);
         wipe(&mut self.message);
-        for (_, mut msg) in self.held.drain(..) {
-            wipe(&mut msg);
-        }
     }
 }
 
@@ -832,7 +855,7 @@ impl Session {
             State::Dialling(dial) => {
                 dial.seen.extend_from_slice(bytes);
                 dial.ended |= bytes.is_empty();
-                self.answer()?;
+                self.answer(h)?;
             }
             State::Answered(answered) => {
                 let over = self.more
@@ -1037,7 +1060,7 @@ impl Session {
 
     /// A dialled conn's answer: once its head is whole, either the 101 (open the session, release the held
     /// messages, read what follows as frames) or a refusal (hand the head and body up).
-    fn answer(&mut self) -> Result<(), Fail> {
+    fn answer(&mut self, h: &impl Crypto) -> Result<(), Fail> {
         let State::Dialling(dial) = &mut self.state else {
             return Ok(());
         };
@@ -1070,7 +1093,7 @@ impl Session {
             return Ok(());
         };
         if answer.status == SWITCHING_PROTOCOLS {
-            let switched = self.switch(&answer, &mut dial);
+            let switched = self.switch(h, &answer, &mut dial);
             wipe(&mut dial.seen);
             return switched;
         }
@@ -1118,7 +1141,12 @@ impl Session {
     }
 
     /// Adopt the upgraded client connection and borrow any frames that arrived behind the 101.
-    fn switch(&mut self, answer: &ResponseHead, dial: &mut Dial) -> Result<(), Fail> {
+    fn switch(
+        &mut self,
+        h: &impl Crypto,
+        answer: &ResponseHead,
+        dial: &mut Dial,
+    ) -> Result<(), Fail> {
         handshake::check_switch(answer, &dial.expected, &dial.offered).map_err(protocol)?;
         self.queue.push(Item::Head {
             end: false,
@@ -1142,8 +1170,8 @@ impl Session {
             // this side's first frame.
             self.close_frame(code, reason);
         } else {
-            for (text, bytes) in dial.held.drain(..) {
-                self.send_message(text, bytes)?;
+            for message in dial.held.drain(..) {
+                self.send_message(h, message, FRAME_MAX)?;
             }
         }
         self.pump(rest);
@@ -1234,35 +1262,46 @@ impl Session {
         }
     }
 
-    /// Send one whole message on the open machine.
-    fn send_message(&mut self, text: bool, mut bytes: Vec<u8>) -> Result<(), Fail> {
-        let payload_len = bytes.len();
+    /// Fragment only after validating the complete message. Each client frame needs a fresh mask.
+    fn send_message(
+        &mut self,
+        h: &impl Crypto,
+        mut message: Outbound,
+        frame_max: usize,
+    ) -> Result<(), Fail> {
+        debug_assert!(frame_max > 0);
+        let mut bytes = Bytes::from(std::mem::take(&mut message.bytes));
+        let mut kind = message.kind;
+        loop {
+            // Even an empty message has one final data frame. A UTF-8 scalar may span frames.
+            let payload_len = bytes.len().min(frame_max);
+            let payload = bytes.split_to(payload_len);
+            let fin = bytes.is_empty();
+            let frame = Frame::message(payload, OpCode::Data(kind), fin);
+            self.send_frame(frame)?;
+            if fin {
+                return Ok(());
+            }
+            self.stock(h)?;
+            kind = Data::Continue;
+        }
+    }
+
+    /// Flush each frame separately so its header and payload retain distinct wire accounting.
+    fn send_frame(&mut self, frame: Frame) -> Result<(), Fail> {
         let State::Open(open) = &mut self.state else {
-            wipe(&mut bytes);
             return Err(Fail::failed_because(
                 failed::F_UNAVAILABLE,
                 "ws: the connection is not open",
             ));
         };
-        let message = if text {
-            if std::str::from_utf8(&bytes).is_err() {
-                wipe(&mut bytes);
-                return Err(not_utf8());
-            }
-            Message::Text(Utf8Bytes::try_from(bytes).map_err(|_| not_utf8())?)
-        } else {
-            Message::Binary(bytes.into())
-        };
+        let payload_len = frame.payload().len();
         let mut out = Vec::new();
         let mut wire = Wire::writer(&mut out);
         let sent = open
             .ws
-            .write(&mut wire, message)
+            .write(&mut wire, Message::Frame(frame))
             .and_then(|()| open.ws.flush(&mut wire));
-        // The machine writes a message as one frame, last in `out` (a reply it owed, a pong, goes ahead of
-        // it): the frame's payload is its last `payload_len` bytes, one for each body byte the engine gave,
-        // masked or not; everything before them is control (RFC 6455 section 5.2: the header's length
-        // follows from the payload's and the mask bit, so nothing is searched for).
         if sent.is_ok() && out.len() >= payload_len + 2 {
             self.queue.frame(out, payload_len);
             self.payload_out = self.payload_out.saturating_add(payload_len as u64);
@@ -1316,10 +1355,10 @@ impl Session {
             let mut blobs = blobs.iter().copied();
             let head = (pieces & piece::HEAD != 0).then(|| blobs.next().unwrap_or_default());
             let body = (pieces & piece::BODY != 0).then(|| blobs.next().unwrap_or_default());
-            if let Some(head) = head {
+            // On an accepted connection the 101 already went out, so only the body matters.
+            if let Some(head) = head.filter(|_| self.masks.is_some()) {
                 self.open_request(h, head, body.map(|bytes| (arg, bytes)))?;
-            }
-            if let Some(bytes) = body {
+            } else if let Some(bytes) = body {
                 // A message after the output ended (or the inbound frames did) is dropped, not given.
                 let count_given = match &self.state {
                     State::Open(open) => !(open.over || open.closing),
@@ -1327,7 +1366,7 @@ impl Session {
                     State::Idle => true,
                     State::Answered(_) | State::Done => false,
                 };
-                self.body(arg, bytes)?;
+                self.body(h, arg, bytes)?;
                 if count_given {
                     self.given = self.given.saturating_add(bytes.len() as u64);
                 }
@@ -1395,9 +1434,6 @@ impl Session {
                 open.in_message = false;
             }
             State::Dialling(dial) => {
-                for (_, mut msg) in dial.held.drain(..) {
-                    wipe(&mut msg);
-                }
                 dial.held = Vec::new();
                 dial.held_bytes = 0;
                 wipe_drop(&mut dial.message);
@@ -1414,10 +1450,6 @@ impl Session {
         head: &[u8],
         initial_body: Option<(u32, &[u8])>,
     ) -> Result<(), Fail> {
-        if self.masks.is_none() {
-            // An accepted end: the 101 went out in `begin`; a head after it states nothing a websocket carries.
-            return Ok(());
-        }
         if !matches!(self.state, State::Idle) {
             return Err(Fail::refused_because(
                 refused::R_INVALID,
@@ -1435,20 +1467,6 @@ impl Session {
         let digest = h.sha1(&handshake::accept_input(&key))?;
         let expected = handshake::accept_value(&digest);
         let (request, offered) = handshake::request(head, &key)?;
-        if let Some((flags, bytes)) = initial_body {
-            validate_initial_body(self.max, flags, bytes)?;
-        }
-        // STREAM_OPENED first (rule L2), then the request in wire order: control parts around the place
-        // of each sealed value, every slot covered before any payload (rule L9).
-        self.queue.push(Item::Opened);
-        for seg in request {
-            match seg {
-                handshake::Seg::Bytes(bytes) => self.queue.write(bytes),
-                handshake::Seg::Sealed { slot, len } => {
-                    self.queue.push(Item::Sealed { slot, len });
-                }
-            }
-        }
         self.state = State::Dialling(Dial {
             expected,
             offered,
@@ -1462,11 +1480,31 @@ impl Session {
             in_message: false,
             closed: None,
         });
+        // Stage a combined BODY before publishing any request records. A rejected body
+        // leaves the dial idle, just as a rejected head does.
+        if let Some((flags, bytes)) = initial_body {
+            if let Err(fail) = self.body(h, flags, bytes) {
+                self.state = State::Idle;
+                return Err(fail);
+            }
+            self.given = self.given.saturating_add(bytes.len() as u64);
+        }
+        // STREAM_OPENED first (rule L2), then the request in wire order: control parts around the place
+        // of each sealed value, every slot covered before any payload (rule L9).
+        self.queue.push(Item::Opened);
+        for seg in request {
+            match seg {
+                handshake::Seg::Bytes(bytes) => self.queue.write(bytes),
+                handshake::Seg::Sealed { slot, len } => {
+                    self.queue.push(Item::Sealed { slot, len });
+                }
+            }
+        }
         Ok(())
     }
 
     /// `emit(E_BODY)`: a fragment of an outbound message.
-    fn body(&mut self, flags: u32, bytes: &[u8]) -> Result<(), Fail> {
+    fn body(&mut self, h: &impl Crypto, flags: u32, bytes: &[u8]) -> Result<(), Fail> {
         let max = self.max;
         let fin = flags & msg::FIN != 0;
         let text = flags & msg::TEXT != 0;
@@ -1512,29 +1550,21 @@ impl Session {
         if !fin {
             return Ok(());
         }
-        let mut whole = std::mem::take(message);
-        let text = *kind;
         *in_message = false;
+        let whole = Outbound::new(*kind, std::mem::take(message))?;
         if let State::Dialling(dial) = &mut self.state {
-            // Judged now, as an open conn judges it: a held message is sent by the call that reads the 101, and a
-            // refusal there would fail that read instead of this emit.
-            if text && std::str::from_utf8(&whole).is_err() {
-                wipe(&mut whole);
-                return Err(not_utf8());
-            }
-            let held_bytes = dial.held_bytes.saturating_add(whole.len());
+            let held_bytes = dial.held_bytes.saturating_add(whole.bytes.len());
             if dial.held.len() >= MAX_HELD_MESSAGES || held_bytes > held_byte_limit(max) {
-                wipe(&mut whole);
                 return Err(Fail::failed_because(
                     failed::F_LIMIT,
                     "ws: too many messages held before the upgrade answered",
                 ));
             }
             dial.held_bytes = held_bytes;
-            dial.held.push((text, whole));
+            dial.held.push(whole);
             return Ok(());
         }
-        self.send_message(text, whole)
+        self.send_message(h, whole, FRAME_MAX)
     }
 
     /// Send a close frame (once) with `code` and `reason`, if the machine is open and its inbound frames did
@@ -1678,29 +1708,6 @@ impl Session {
         }
         out
     }
-}
-
-fn validate_initial_body(max: usize, flags: u32, bytes: &[u8]) -> Result<(), Fail> {
-    let fin = flags & msg::FIN != 0;
-    let text = flags & msg::TEXT != 0;
-    if max > 0 && bytes.len() > max {
-        return Err(Fail::failed_because(
-            failed::F_LIMIT,
-            "ws: the message is over the ceiling",
-        ));
-    }
-    if fin {
-        if text && std::str::from_utf8(bytes).is_err() {
-            return Err(not_utf8());
-        }
-        if bytes.len() > held_byte_limit(max) {
-            return Err(Fail::failed_because(
-                failed::F_LIMIT,
-                "ws: too many messages held before the upgrade answered",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The nested head records of an answer: H_STATUS, then its lines as PAIR* (names lowercase).

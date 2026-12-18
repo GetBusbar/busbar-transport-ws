@@ -190,11 +190,11 @@ boot_core() {
     return 1
   fi
   jq -n --arg scope 'host target; kernel not present' --arg image "$1" --arg commit "$COMMIT" \
-    --arg core "$(cat "$REPO_ROOT/.busbar-ref")" --arg instrument "$AUTOBAHN" \
+    --arg core "${BUSBAR_PIN:-}" --arg sdk_ref "$(awk '{print $1; exit}' "$REPO_ROOT/.busbar-ref")" --arg instrument "$AUTOBAHN" \
     --arg fixture "$(sha256sum <"$BUSBAR_WS_NATIVE_TARGET" | cut -d' ' -f1)" \
     --arg package "$(sha256sum <"$BUSBAR_CONFORMANCE_SELF_PACK" | cut -d' ' -f1)" \
     --arg library "$BUSBAR_PLUGIN_CDYLIB_SHA256" \
-    '{scope:$scope,image:$image,commit:$commit,core:$core,instrument:$instrument,fixture_sha256:$fixture,package_sha256:$package,expected_library_sha256:$library}' \
+    '{scope:$scope,image:$image,commit:$commit,core:(if $core == "" then null else $core end),sdk_ref:$sdk_ref,instrument:$instrument,fixture_sha256:$fixture,package_sha256:$package,expected_library_sha256:$library}' \
     >"$REPORTS_DIR/$tag/inputs.json"
 }
 
@@ -271,8 +271,22 @@ selftest() {
   local tmp status
   tmp="$(mktemp -d)"
   work="$tmp"
-  # A GOOD report, armed, must render pass.
-  bash "$JUDGE" --report "$FIXTURES/autobahn-report-good.json" --armed true --out "$tmp/good.json" \
+  # The captured excerpt alone is incomplete. Fill the rest of the pinned cases for a passing run.
+  if bash "$JUDGE" --report "$FIXTURES/autobahn-report-good.json" --armed true; then
+    echo "FAIL: a partial case set passed" >&2; return 1
+  fi
+  jq -L "$ROOT/config" 'include "cases-25.10.1";
+    (case_ids | map({key:., value:{behavior:"OK"}}) | from_entries) as $all
+    | map_values($all + .)' "$FIXTURES/autobahn-report-good.json" >"$tmp/full.json"
+  jq 'map_values(map_values({behavior:"INFORMATIONAL"}))' "$tmp/full.json" >"$tmp/skipped.json"
+  if bash "$JUDGE" --report "$tmp/skipped.json" --armed true; then
+    echo "FAIL: a full but ungraded report passed" >&2; return 1
+  fi
+  jq 'map_values(del(."1.1.1") + {"99.1":{behavior:"OK"}})' "$tmp/full.json" >"$tmp/swapped.json"
+  if bash "$JUDGE" --report "$tmp/swapped.json" --armed true; then
+    echo "FAIL: an unexpected case replaced a required case" >&2; return 1
+  fi
+  bash "$JUDGE" --report "$tmp/full.json" --armed true --out "$tmp/good.json" \
     || { echo "FAIL: the good fixture report was refused" >&2; return 1; }
   status="$(jq -r .status "$tmp/good.json")"
   [ "$status" = pass ] || { echo "FAIL: good fixture rendered status=$status, want pass" >&2; return 1; }
@@ -286,7 +300,7 @@ selftest() {
   [ "$status" = fail ] || { echo "FAIL: bad fixture rendered status=$status, want fail" >&2; return 1; }
   echo "  ok: bad fixture -> status=fail"
   # UNARMED must never render pass, even over the good report -- the arm-state transition.
-  bash "$JUDGE" --report "$FIXTURES/autobahn-report-good.json" --armed false --out "$tmp/unarmed.json" || true
+  bash "$JUDGE" --report "$tmp/full.json" --armed false --out "$tmp/unarmed.json" || true
   status="$(jq -r .status "$tmp/unarmed.json")"
   [ "$status" = not-run ] || { echo "FAIL: unarmed run over a good report rendered status=$status, want not-run" >&2; return 1; }
   echo "  ok: unarmed + good report -> status=not-run (NOT pass)"

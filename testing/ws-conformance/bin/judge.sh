@@ -15,31 +15,41 @@
 # is correctly scored `UNIMPLEMENTED` there. Those cases are skipped and reported by name when the close grade
 # does not fail the case.
 #
-# FLOOR: an empty report (no agents, or any agent with zero cases) is RED. An unreadable report is RED.
+# Each agent must report the exact pinned case set and have at least one graded result.
+# Skipped cases count towards coverage only. An empty or unreadable report is RED.
 #
 # usage: judge.sh --report <index.json> [--armed true|false] [--commit sha] [--run-id id] [--evidence uri] [--out verdict.json]
 #        judge.sh --caught <index.json> <agent>   exit 0 iff <agent> has a FAILED echo/UTF-8/message-size case (1.*, 6.*, 9.*)
 #        judge.sh --selftest
 set -uo pipefail
 
+CONFIG="$(dirname "${BASH_SOURCE[0]}")/../config"
+
 # The judgement, over the parsed report: {ok, total, failures: [...], unimplemented: [...], non_strict: [...]}.
 JUDGE='
 def deflate: (.case | (startswith("12.") or startswith("13.")));
 def failed_close: (.behaviorClose == "FAILED" or .behaviorClose == "UNCLEAN" or .behaviorClose == "WRONG CODE");
 def unimplemented: (.behavior == "UNIMPLEMENTED" and deflate and (failed_close | not));
-def judge:
+def graded: (failed_close or (.behavior != "INFORMATIONAL" and (unimplemented | not)));
+def grade:
   (if type == "object" then . else {} end) as $r
   | [ $r | to_entries[] | .key as $a | (.value | if type == "object" then to_entries[] else empty end)
       | { agent: $a, case: .key, behavior: (.value.behavior // "MISSING"),
           duration: .value.duration, behaviorClose: .value.behaviorClose } ] as $all
-  | ([ $r[] | (if type == "object" then length else 0 end) == 0 ] | any) as $empty_agent
+  | [ $all[] | select(graded) ] as $graded
   | [ $all[] | select(.behavior == "NON-STRICT" and (failed_close | not)) | {agent, case, behavior} ] as $nonstrict
   | [ $all[] | select(failed_close or (.behavior != "OK" and .behavior != "INFORMATIONAL" and .behavior != "NON-STRICT")) ] as $bad
   | [ $bad[] | select(unimplemented) | {agent, case, behavior} ] as $unimpl
   | [ $bad[] | select(unimplemented | not) ] as $fail
-  | ($fail + (if ($r | length) == 0 or ($all | length) == 0 or $empty_agent
-              then [{ agent: "(none)", case: "(none)", behavior: "EMPTY_REPORT" }] else [] end)) as $f
-  | { ok: ($f | length == 0), total: ($all | length), failures: $f, unimplemented: $unimpl, non_strict: $nonstrict };
+  | [ $r | keys[] as $a | select(any($graded[]; .agent == $a) | not)
+      | {agent:$a, case:"(none)", behavior:"NO_GRADED_CASES"} ] as $empty
+  | ($fail + $empty + (if ($r | length) == 0
+      then [{agent:"(none)", case:"(none)", behavior:"EMPTY_REPORT"}] else [] end)) as $f
+  | {ok: ($f | length == 0), total: ($graded | length), failures:$f, unimplemented:$unimpl, non_strict:$nonstrict};
+def judge($expected):
+  [ to_entries[] | select((.value | type) != "object" or (.value | keys) != $expected)
+    | {agent:.key, case:"(inventory)", behavior:"CASE_SET_MISMATCH"} ] as $mismatch
+  | grade | .failures += $mismatch | .ok = (.failures | length == 0);
 '
 
 # decide <armed> <ok>: pass only when the run judged something AND the subject was armed.
@@ -47,9 +57,9 @@ decide() { if [ "$1" = true ] && [ "$2" = true ]; then echo pass; elif [ "$1" = 
 
 # judged <file>: the judgement of a report file; an unreadable one is UNREADABLE_REPORT.
 judged() {
-  if jq -e 'type == "object"' "$1" >/dev/null 2>&1; then
-    jq -c "$JUDGE judge" "$1"
-  else
+  if ! jq -L "$CONFIG" -sce 'include "cases-25.10.1";'"$JUDGE"'
+      if length == 1 and (.[0] | type == "object") then .[0] | judge(case_ids)
+      else error("expected one index") end' "$1" 2>/dev/null; then
     echo "could not read/parse $1 as a report" >&2
     echo '{"ok":false,"total":0,"failures":[{"agent":"(none)","case":"(none)","behavior":"UNREADABLE_REPORT"}],"unimplemented":[],"non_strict":[]}'
   fi
@@ -108,7 +118,8 @@ selftest() {
     checks=$((checks + 1))
     if [ "$1" = 0 ]; then echo "  ok: $2"; else echo "  MISS: $3"; misses=$((misses + 1)); fi
   }
-  j() { jq -c "$JUDGE judge" <<<"$1"; }
+  # Exercise individual grades on small inputs. The public report path also checks the inventory.
+  j() { jq -c "$JUDGE grade" <<<"$1"; }
   holds() { jq -e "$2" <<<"$1" >/dev/null 2>&1; echo $?; }
   local good bad unimpl close_report close_bad
   good="$(j '{"firefox":{
@@ -149,6 +160,8 @@ selftest() {
     "UNIMPLEMENTED outside groups 12/13 is a failure" "UNIMPLEMENTED on core (non-12/13) cases was accepted"
   check "$(holds "$(j '{"a":{"13.7.18":{"behavior":"UNIMPLEMENTED"},"12.1.1":{"behavior":"UNIMPLEMENTED"},"1.1.1":{"behavior":"OK"}}}')" '.ok and (.unimplemented | length) == 2')" \
     "UNIMPLEMENTED on groups 12/13 stays in its own bucket" "UNIMPLEMENTED on groups 12/13 was not kept in its own bucket"
+  check "$(holds "$(j '{"a":{"9.1.1":{"behavior":"INFORMATIONAL"},"12.1.1":{"behavior":"UNIMPLEMENTED"}}}')" '(.ok | not) and .total == 0')" \
+    "skipped cases do not count as graded" "a skipped-only report passed"
   local unarmed
   unarmed="$(decide false "$(jq -r .ok <<<"$good")")"
   [ "$unarmed" = not-run ]; check $? "an unarmed run over a good report is not-run, never pass" "an unarmed run over a good report decided status=$unarmed, want not-run"

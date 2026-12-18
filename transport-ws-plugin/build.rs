@@ -176,6 +176,49 @@ fn classify_section(header: &str, include_dev: bool) -> (DepSection, Option<Stri
     (DepSection::Other, None)
 }
 
+fn split_unquoted_dot(raw: &str) -> (&str, Option<&str>) {
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    for (idx, b) in raw.bytes().enumerate() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    escape = true;
+                } else if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'.' => {
+                    let rest = raw[idx + 1..].trim();
+                    return (
+                        raw[..idx].trim(),
+                        (!rest.is_empty()).then_some(rest.trim_matches('"').trim_matches('\'')),
+                    );
+                }
+                _ => {}
+            },
+        }
+    }
+    (raw, None)
+}
+
+fn extract_quoted_str(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let quote = trimmed.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let body = &trimmed[1..];
+    let end = body.find(quote)?;
+    Some(body[..end].to_owned())
+}
+
 fn extract_quoted_value(text: &str, key: &str) -> Option<String> {
     let mut rest = text;
     while let Some(pos) = rest.find(key) {
@@ -229,12 +272,17 @@ fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
             }
             DepSection::Table => {
                 if let Some((key, val)) = line.split_once('=') {
-                    let key_name = key.trim().trim_matches('"').trim_matches('\'');
+                    let raw_key = key.trim();
+                    let (crate_key, subkey) = split_unquoted_dot(raw_key);
+                    let key_name = crate_key.trim().trim_matches('"').trim_matches('\'');
                     if key_name.is_empty() {
                         continue;
                     }
-                    let real_name =
-                        extract_quoted_value(val, "package").unwrap_or_else(|| key_name.to_owned());
+                    let real_name = if subkey == Some("package") {
+                        extract_quoted_str(val).unwrap_or_else(|| key_name.to_owned())
+                    } else {
+                        extract_quoted_value(val, "package").unwrap_or_else(|| key_name.to_owned())
+                    };
                     deps.insert(real_name);
                 }
             }

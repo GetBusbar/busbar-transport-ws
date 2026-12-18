@@ -24,6 +24,49 @@ struct Bag {
 
 const KEY: &str = "limits.request_body_max_bytes";
 
+/// Exact `f64` value of `2^64`: any finite non-negative integral `f64` strictly below this fits
+/// in `u64` without saturation.
+const U64_UPPER_BOUND_F64: f64 = 18_446_744_073_709_551_616.0;
+
+struct JsonU64(u64);
+
+impl<'de> Deserialize<'de> for JsonU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JsonU64Visitor;
+
+        impl Visitor<'_> for JsonU64Visitor {
+            type Value = JsonU64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative integer")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<JsonU64, E> {
+                u64::try_from(v).map(JsonU64).map_err(|_| {
+                    de::Error::invalid_value(de::Unexpected::Signed(v), &"a non-negative integer")
+                })
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<JsonU64, E> {
+                Ok(JsonU64(v))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<JsonU64, E> {
+                if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v < U64_UPPER_BOUND_F64 {
+                    Ok(JsonU64(v as u64))
+                } else {
+                    Err(de::Error::invalid_value(
+                        de::Unexpected::Float(v),
+                        &"a non-negative integer within u64 range",
+                    ))
+                }
+            }
+        }
+
+        deserializer.deserialize_u64(JsonU64Visitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for Bag {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(BagVisitor)
@@ -48,7 +91,7 @@ impl<'de> Visitor<'de> for BagVisitor {
             if max.is_some() {
                 return Err(de::Error::duplicate_field(KEY));
             }
-            max = Some(map.next_value::<u64>()?);
+            max = Some(map.next_value::<JsonU64>()?.0);
         }
         Ok(Bag {
             max: max.unwrap_or(DEFAULT_MAX),
