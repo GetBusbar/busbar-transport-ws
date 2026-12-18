@@ -97,7 +97,9 @@ fn close_code(items: &[Item]) -> Option<u16> {
 
 #[test]
 fn an_upgrade_is_answered_with_the_101_and_the_supplied_lines() {
-    let bytes = head(&good(), &[("sec-websocket-protocol", "chat")]);
+    let mut lines = good();
+    lines.push(("sec-websocket-protocol", "chat"));
+    let bytes = head(&lines, &[("sec-websocket-protocol", "chat")]);
     let mut s = Session::accept(&Example, Head::of(&bytes), b"", 0).unwrap();
     let items = s.take();
     let [Item::Write(wire)] = items.as_slice() else {
@@ -279,7 +281,7 @@ fn a_protocol_break_fails_with_1002() {
 }
 
 #[test]
-fn a_message_core_sends_goes_out_as_one_frame() {
+fn a_message_within_the_frame_limit_goes_out_as_one_frame() {
     let mut s = accepted(0);
     s.emit(&Example, E_BODY, MSG_TEXT, &[b"he"]).unwrap();
     assert!(s.take().is_empty(), "held until its last fragment");
@@ -289,6 +291,47 @@ fn a_message_core_sends_goes_out_as_one_frame() {
     s.emit(&Example, E_BODY, MSG_BINARY | MSG_FIN, &[&[1, 2]])
         .unwrap();
     assert_eq!(wire_of(&s.take()), server_frame(2, &[1, 2]));
+}
+
+#[test]
+fn outgoing_frames_keep_one_message_and_account_for_each_payload() {
+    // A small frame limit exercises continuation frames without allocating a GiB.
+    let mut server = accepted(8);
+    let text = "a€bc".as_bytes();
+    server
+        .send_message(&Example, Outbound::new(true, text.to_vec()).unwrap(), 2)
+        .unwrap();
+    assert_eq!(
+        server.take(),
+        [
+            Item::Write(vec![0x01, 2]),
+            Item::Payload(text[..2].to_vec()),
+            Item::Write(vec![0x00, 2]),
+            Item::Payload(text[2..4].to_vec()),
+            Item::Write(vec![0x80, 2]),
+            Item::Payload(text[4..].to_vec()),
+        ]
+    );
+    assert_eq!(server.payload_out, text.len() as u64);
+
+    let mut client = Session::dialled_with(8, false);
+    client.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    client.ingest(&Example, &answer_101()).unwrap();
+    client.take();
+    client
+        .send_message(&Example, Outbound::new(false, vec![0xff, 2, 3]).unwrap(), 2)
+        .unwrap();
+    let wire = wire_of(&client.take());
+    assert_eq!((wire[0], wire[8]), (0x02, 0x80));
+    assert_ne!(read_masked(&wire).0, read_masked(&wire[8..]).0);
+    assert_eq!(server.ingest(&Example, &wire).unwrap(), wire.len());
+    assert_eq!(
+        server.take(),
+        [Item::Body {
+            flags: MSG_BINARY | MSG_FIN,
+            bytes: Bytes::from_static(&[0xff, 2, 3]),
+        }]
+    );
 }
 
 #[test]
@@ -1670,6 +1713,30 @@ fn small_message_limit_allows_control_frames_up_to_125_bytes() {
 }
 
 #[test]
+fn combined_head_and_text_stage_and_send_the_body_once() {
+    let mut s = Session::dialled(8);
+    let text = "a€".as_bytes();
+    s.emit(
+        &Example,
+        E_HEAD | E_BODY,
+        MSG_TEXT | MSG_FIN,
+        &[&dial_head(), text],
+    )
+    .unwrap();
+    assert_eq!(s.given, text.len() as u64);
+    assert_eq!(s.payload_out, 0);
+    assert!(matches!(
+        s.take().as_slice(),
+        [Item::Opened, Item::Write(_)]
+    ));
+    s.ingest(&Example, &answer_101()).unwrap();
+    let wire = wire_of(&s.take());
+    assert_eq!(wire[0], 0x81);
+    assert_eq!(read_masked(&wire).1, text);
+    assert_eq!(s.payload_out, s.given);
+}
+
+#[test]
 fn combined_head_and_invalid_body_leaves_idle_session_unchanged() {
     let mut s = Session::dialled(0);
     let fail = s
@@ -1687,6 +1754,22 @@ fn combined_head_and_invalid_body_leaves_idle_session_unchanged() {
 
     s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
     assert_eq!(s.take().first(), Some(&Item::Opened));
+}
+
+#[test]
+fn close_reason_matches_lossy_truncation_across_the_cutoff() {
+    for tail in ["🦀".as_bytes(), b"\xf0\x9f\x80", b"\xff"] {
+        for space in 0..=4 {
+            let mut input = vec![b'a'; REASON_MAX - space];
+            input.extend_from_slice(tail);
+            input.resize(4096, 0xff);
+            let full = String::from_utf8_lossy(&input);
+            assert_eq!(
+                cut(&input).as_str(),
+                &full[..full.floor_char_boundary(REASON_MAX)]
+            );
+        }
+    }
 }
 
 #[test]
