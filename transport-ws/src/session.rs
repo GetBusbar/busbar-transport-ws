@@ -656,11 +656,12 @@ struct Outbound {
 
 impl Outbound {
     fn new(text: bool, bytes: Vec<u8>) -> Result<Self, Fail> {
-        let kind = if text { Data::Text } else { Data::Binary };
-        let message = Self { kind, bytes };
-        if text && std::str::from_utf8(&message.bytes).is_err() {
-            return Err(not_utf8());
-        }
+        // Owned before it is judged: a refused message is wiped on drop.
+        let mut message = Self {
+            kind: Data::Binary,
+            bytes,
+        };
+        message.kind = judged_kind(text, &message.bytes)?;
         Ok(message)
     }
 }
@@ -769,6 +770,21 @@ fn protocol(text: &'static str) -> Fail {
 
 fn not_utf8() -> Fail {
     Fail::refused_because(refused::R_INVALID, "ws: a text message is not UTF-8")
+}
+
+fn over_ceiling() -> Fail {
+    Fail::failed_because(failed::F_LIMIT, "ws: the message is over the ceiling")
+}
+
+/// The frame kind of a whole message; a text message must be UTF-8.
+fn judged_kind(text: bool, bytes: &[u8]) -> Result<Data, Fail> {
+    if !text {
+        return Ok(Data::Binary);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => Ok(Data::Text),
+        Err(_) => Err(not_utf8()),
+    }
 }
 
 impl Session {
@@ -1288,23 +1304,33 @@ impl Session {
         }
     }
 
-    /// Split an already-validated message across frames, refreshing client masks between frames.
+    /// Split an owned, already-validated message across frames. It stays whole and its own: dropping it, sent or
+    /// not, wipes it.
     fn send_message(
         &mut self,
         h: &impl Crypto,
         message: Outbound,
         frame_max: usize,
     ) -> Result<(), Fail> {
+        let sent = self.send_payload(h, message.kind, &message.bytes, frame_max);
+        drop(message);
+        sent
+    }
+
+    /// Split an already-validated payload across frames, refreshing client masks between frames.
+    fn send_payload(
+        &mut self,
+        h: &impl Crypto,
+        mut kind: Data,
+        mut bytes: &[u8],
+        frame_max: usize,
+    ) -> Result<(), Fail> {
         debug_assert!(frame_max > 0);
-        let mut bytes = message.bytes.as_slice();
-        let mut kind = message.kind;
         loop {
             let (payload, rest) = bytes.split_at(bytes.len().min(frame_max));
             let fin = rest.is_empty();
             self.send_frame(kind, fin, payload)?;
             if fin {
-                // The message stayed whole and its own: dropping it, here or on an error, wipes it.
-                drop(message);
                 return Ok(());
             }
             self.stock(h)?;
@@ -1515,6 +1541,18 @@ impl Session {
         let max = self.max;
         let fin = flags & msg::FIN != 0;
         let text = flags & msg::TEXT != 0;
+        // A whole message in one piece is framed straight from the engine's bytes, with no plaintext copy to
+        // accumulate. `in_message` decides, not an empty buffer: an empty first fragment already fixed the kind.
+        let single = fin
+            && matches!(&self.state, State::Open(open)
+                if !(open.in_message || open.over || open.closing) && open.ws.can_write());
+        if single {
+            if max > 0 && bytes.len() > max {
+                return Err(over_ceiling());
+            }
+            let kind = judged_kind(text, bytes)?;
+            return self.send_payload(h, kind, bytes, FRAME_MAX);
+        }
         let (message, kind, in_message) = match &mut self.state {
             State::Dialling(dial) => {
                 if dial.closed.is_some() {
@@ -1548,10 +1586,7 @@ impl Session {
         if max > 0 && size > max {
             wipe_drop(message);
             *in_message = false;
-            return Err(Fail::failed_because(
-                failed::F_LIMIT,
-                "ws: the message is over the ceiling",
-            ));
+            return Err(over_ceiling());
         }
         message.extend_from_slice(bytes);
         if !fin {

@@ -2570,3 +2570,149 @@ fn refused_outbound_message_marks_subsequent_end_as_failed() {
         arg: 0,
     }));
 }
+
+fn client(max: usize) -> Session {
+    let mut s = Session::dialled_with(max, false);
+    s.emit(&Example, E_HEAD, 0, &[&dial_head()]).unwrap();
+    s.ingest(&Example, &answer_101()).unwrap();
+    s.take();
+    s
+}
+
+fn outbound_state(s: &Session) -> (bool, usize) {
+    let State::Open(open) = &s.state else {
+        panic!("still open")
+    };
+    (open.in_message, open.message.capacity())
+}
+
+#[test]
+fn a_single_piece_goes_out_byte_for_byte_as_the_accumulated_message() {
+    for open in [accepted as fn(usize) -> Session, client] {
+        for kind in [MSG_TEXT, MSG_BINARY] {
+            for len in [0, 1, 125, 126, PIECE, PIECE + 1, 65_535, 65_536] {
+                let payload = vec![b'a'; len];
+                let (mut single, mut gathered) = (open(0), open(0));
+                single
+                    .emit(&Example, E_BODY, kind | MSG_FIN, &[&payload])
+                    .unwrap();
+                gathered.emit(&Example, E_BODY, kind, &[b""]).unwrap();
+                assert!(outbound_state(&gathered).0, "the second path accumulates");
+                gathered
+                    .emit(&Example, E_BODY, kind | MSG_FIN, &[&payload])
+                    .unwrap();
+                assert_eq!(outbound_state(&single), (false, 0));
+                assert_eq!(single.queue.bytes, gathered.queue.bytes, "{len} bytes");
+                assert_eq!(
+                    (single.given, single.payload_out),
+                    (gathered.given, gathered.payload_out)
+                );
+                assert_eq!(single.payload_out, len as u64);
+                assert!(single.take() == gathered.take(), "{len} bytes differ");
+            }
+        }
+    }
+}
+
+#[test]
+fn single_pieces_keep_their_order_and_each_draws_a_fresh_mask() {
+    let mut s = client(0);
+    say(&mut s, b"one");
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b"t"]).unwrap();
+    say(&mut s, b"wo");
+    say(&mut s, b"three");
+    let wire = wire_of(&s.take());
+    let (first, payload) = read_masked(&wire);
+    assert_eq!(payload, b"one");
+    let (second, payload) = read_masked(&wire[9..]);
+    assert_eq!(payload, b"two");
+    let (third, payload) = read_masked(&wire[18..]);
+    assert_eq!(payload, b"three");
+    assert_eq!(wire.len(), 18 + 11, "three whole frames");
+    assert!(first != second && second != third && first != third);
+}
+
+#[test]
+fn a_piece_behind_an_empty_first_fragment_is_judged_by_that_fragments_kind() {
+    let mut s = accepted(0);
+    s.emit(&Example, E_BODY, MSG_TEXT, &[b""]).unwrap();
+    assert_eq!(outbound_state(&s), (true, 0), "in a message, nothing held");
+    let fail = s.emit(&Example, E_BODY, MSG_FIN, &[b"\xff"]).unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID, "the message is text");
+    assert!(s.take().is_empty());
+
+    s.emit(&Example, E_BODY, MSG_BINARY, &[b""]).unwrap();
+    s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[b"\xff"])
+        .unwrap();
+    assert_eq!(wire_of(&s.take()), server_frame(2, b"\xff"), "binary");
+}
+
+#[test]
+fn a_single_piece_is_held_to_the_message_ceiling_exactly() {
+    for open in [accepted as fn(usize) -> Session, client] {
+        for kind in [MSG_TEXT, MSG_BINARY] {
+            let mut s = open(4);
+            s.emit(&Example, E_BODY, kind | MSG_FIN, &[b"four"])
+                .unwrap();
+            assert!(!s.take().is_empty(), "at the ceiling");
+            let fail = s
+                .emit(&Example, E_BODY, kind | MSG_FIN, &[b"fives"])
+                .unwrap_err();
+            assert_eq!(fail.code(), failed::F_LIMIT, "one over");
+            assert!(s.take().is_empty());
+            assert_eq!(outbound_state(&s), (false, 0));
+            s.emit(&Example, E_BODY, kind | MSG_FIN, &[b"four"])
+                .unwrap();
+            assert!(!s.take().is_empty(), "the next message still goes out");
+        }
+    }
+}
+
+#[test]
+fn a_single_text_piece_that_is_not_utf8_leaves_the_session_as_it_was() {
+    for bad in [&b"\xff"[..], b"ok\xe2\x82", b"\xed\xa0\x80"] {
+        let mut s = accepted(0);
+        let fail = s
+            .emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[bad])
+            .unwrap_err();
+        assert_eq!(fail.code(), refused::R_INVALID, "{bad:?}");
+        assert!(s.take().is_empty(), "{bad:?}");
+        assert_eq!(outbound_state(&s), (false, 0));
+        assert_eq!(s.payload_out, 0);
+        say(&mut s, b"ok");
+        assert_eq!(wire_of(&s.take()), server_frame(1, b"ok"));
+    }
+}
+
+#[test]
+fn a_single_piece_after_our_close_is_dropped_unjudged() {
+    let mut s = accepted(4);
+    s.emit(&Example, E_REFUSE, 503, &[b"no"]).unwrap();
+    assert!(close_code(&s.take()).is_some());
+    let given = s.given;
+    for late in [&b"late"[..], b"over the ceiling", b"\xff"] {
+        s.emit(&Example, E_BODY, MSG_TEXT | MSG_FIN, &[late])
+            .unwrap();
+    }
+    assert!(s.take().is_empty(), "nothing follows the close frame");
+    assert_eq!((s.given, s.payload_out), (given, 0));
+}
+
+#[test]
+fn single_pieces_before_the_101_are_owned_and_go_out_first() {
+    let mut s = dialled_open();
+    let mut lent = b"one".to_vec();
+    say(&mut s, &lent);
+    lent.fill(b'x');
+    say(&mut s, b"two");
+    assert!(s.take().is_empty(), "nothing goes out before the 101");
+    let State::Dialling(dial) = &s.state else {
+        panic!("still dialling")
+    };
+    assert_eq!((dial.held.len(), dial.held_bytes), (2, 6));
+    s.ingest(&Example, &answer_101()).unwrap();
+    say(&mut s, b"six");
+    let wire = wire_of(&s.take());
+    let payloads: Vec<Vec<u8>> = wire.chunks(9).map(|f| read_masked(f).1).collect();
+    assert_eq!(payloads, [b"one", b"two", b"six"]);
+}
